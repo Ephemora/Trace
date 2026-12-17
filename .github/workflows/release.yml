@@ -167,7 +167,18 @@ jobs:
       # ---- bundle build --------------------------------------------------------
       - name: Build bundles (macOS)
         if: runner.os == 'macOS'
-        run: npm run tauri build -- --target ${{ matrix.rust-target }}
+        run: |
+          # ${{ secrets.* }} resolve to EMPTY STRINGS when a secret is absent,
+          # but the variable is still exported. tauri-bundler treats a set
+          # APPLE_SIGNING_IDENTITY as "sign with this identity" — even empty —
+          # and codesign dies with "no identity found" (exit 1). Unset every
+          # empty Apple signing/notarization var so the bundle builds unsigned;
+          # once the secrets exist they are non-empty, stay set, and signing
+          # engages as intended.
+          for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [ -z "${!v}" ]; then unset "$v"; fi
+          done
+          npm run tauri build -- --target ${{ matrix.rust-target }}
 
       - name: Build bundles (Windows)
         if: runner.os == 'Windows'
