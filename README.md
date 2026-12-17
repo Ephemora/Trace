@@ -1,29 +1,44 @@
+<div align="center">
+
+<img src="public/logo.svg" width="88" alt="EPHEMORA TRACE logo"/>
+
 # EPHEMORA TRACE
 
 ### Stop guessing which CVEs affect your software.
 
-**Local-first vulnerability intelligence for developers.**
+**Local-first vulnerability intelligence for developers.**  
 **Discover. Correlate. Remediate. Verify.**
 
 Local-first · Multi-engine · Live CVE Feed · Verified Remediation
 
+[![CI](https://github.com/Ephemora/Trace/actions/workflows/ci.yml/badge.svg)](https://github.com/Ephemora/Trace/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Ephemora/Trace)](https://github.com/Ephemora/Trace/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey)](docs/INSTALL.md)
+[![License: FSL-1.1-ALv2](https://img.shields.io/badge/license-FSL--1.1--ALv2-blue)](LICENSE.md)
+
 No mandatory account. No source-code upload by default. Source-available under FSL-1.1-ALv2.
 
-EPHEMORA TRACE is a Tauri 2 desktop application (Rust engine + React/TypeScript interface) with a built-in CLI and a loopback HTTP API. Everything is stored in one SQLite database on your machine. No account, no cloud, no telemetry — the only network traffic is the vulnerability intelligence you enable: the public feeds, the registries checked for newer versions and the vulnerability databases the optional scanners download.
+</div>
 
-### At a glance
+## What is EPHEMORA TRACE?
+
+EPHEMORA TRACE is a Tauri 2 desktop application (Rust engine + React/TypeScript interface) with a built-in CLI and a loopback HTTP API. Everything is stored in one SQLite database on your machine. No account, no cloud, no telemetry — the only network traffic is the vulnerability intelligence you enable: the public feeds, the registries checked for newer versions and the vulnerability databases the optional scanners download.
 
 - **What it is** — a local-first desktop app, CLI and loopback HTTP API that follows public vulnerability sources, correlates them with the components you ship, and verifies fixes with a rescan.
 - **Who it's for** — developers and small security/engineering teams that want an auditable, account-free view of their exposure on their own machine.
 - **What it is not** — not a hosted service, dashboard or autonomous fixer: it has no cloud backend, no telemetry, and never scans or edits your files unless you start it.
 
-```
-O  normal — nothing unread        O  new intelligence in the feed        O!  critical hit on one of your assets
-```
+## Why EPHEMORA TRACE?
 
-The tray icon carries the state (macOS template image + title `O` / `O!`), the dock badge shows the unread count, and native notifications fire only when something matters: a new feed item that affects an asset, a critical asset hit, a watchlist match, or a finished scan.
+- **Correlation instead of noise.** The live feed is matched against what you actually ship: every finding names the affected component, carries its evidence and explains what it means for you.
+- **Proof, not promises.** A fix only counts as *verified* when a fresh rescan confirms it — before/after evidence is recorded automatically.
+- **Your machine, your data.** No account, no cloud, no telemetry: one SQLite file you own, an API that binds to `127.0.0.1` only.
+- **Multi-engine, one picture.** Optional `syft`, `grype`, `trivy` and `osv-scanner` plus a built-in engine — results are deduplicated into one finding per component × vulnerability.
+- **Scriptable end to end.** The same engine behind the UI is exposed via CLI, a loopback HTTP API with SSE and a read-only MCP server.
 
-### Gallery
+## Demo
+
+A 30-second visual tour — from live feed to verified fix:
 
 | | |
 | --- | --- |
@@ -31,7 +46,7 @@ The tray icon carries the state (macOS template image + title `O` / `O!`), the d
 | ![My Exposure](docs/images/exposure.jpg) **My Exposure** — what of yours is affected | ![Verified finding](docs/images/finding-verified.jpg) **Verified fix** — before/after scan evidence |
 | ![Dependency graph](docs/images/graph.jpg) **Dependency graph** — components, vulnerabilities and edges | ![Reports](docs/images/reports.jpg) **Reports** — HTML, PDF, JSON, CSV |
 
-## What it does
+## Key features
 
 | Area | Detail |
 | --- | --- |
@@ -40,13 +55,13 @@ The tray icon carries the state (macOS template image + title `O` / `O!`), the d
 | **Inventory & SBOM** | Components with purl, ecosystem, direct/transitive flag, outdated check against registry metadata, and a recorded SBOM per scan. Export CycloneDX, SPDX, VEX or raw. |
 | **Dependency graph** | Interactive map of components, vulnerabilities and the edges between them from the SBOM and findings. Affected components and their CVEs are arranged on inner rings; "Affected only" isolates the risky part. |
 | **Scanners** | Optional external engines — `syft` (SBOM), `grype`, `osv-scanner`, `trivy` — plus a built-in lockfile advisory engine that works with no external tools. See [docs/SCANNERS.md](docs/SCANNERS.md) for versions, env overrides and progress steps. |
-| **Live scan progress** | A scan is never silent: every step — `inventory`, `syft`, `osv`, `grype`, `correlate` — appears live on the project page while the engine broadcasts `scan` events over SSE. The first `grype` run downloads its ~3 GB vulnerability database (10+ minutes); the page shows that hint before the wait, not after. |
+| **Live scan progress** | A scan is never silent: every step — `inventory`, `syft`, `osv`, `grype`, `correlate` — appears live on the project page while the engine broadcasts `scan` events over SSE. The first `grype` run downloads its vulnerability database (several GB); the page shows that hint before the wait, not after. |
 | **Correlation** | Findings are created per component × vulnerability, deduplicated across engines, and annotated with the project, fix versions, EPSS, KEV status and a plain-language explanation. Severity is derived from the best available CVSS score (v3.1 → v4.0 → v2). |
 | **Remediation** | One-click lockfile fixes for npm, PyPI, Cargo, Go, Composer, .NET, Ruby and Maven (with a preview; other formats get the exact manual command), tasks, priorities, notes, dispositions, and **rescan-verified fixes**: the engine records evidence before and after the change and only marks a finding *verified* when a fresh scan confirms the fix. |
 | **AI briefing** | Every finding folds into a compact Markdown brief — **Copy for AI** pastes it into any chat assistant, **Ask AI** sends it to your own model for real-world impact, a remediation plan or a ticket text. Local-first: the brief is built from local data, and nothing is sent unless the AI is enabled and you press Send. |
 | **Watchlists** | Keywords, products/vendors, CVE IDs, ecosystems; matches create notifications. Your projects' own components are watched automatically. |
 | **Reports** | Self-contained HTML, print-ready PDF, JSON and CSV (findings or feed rows) for exposure, findings, intelligence, remediation or everything — generated locally. |
-| **CLI + HTTP API** | The same engine is scriptable: `ephemora` commands for status, search, scans, fixes, verification, reports, doctor; HTTP API + SSE on `127.0.0.1` for the UI. |
+| **CLI + HTTP API** | The same engine is scriptable: `trace` commands for status, search, scans, fixes, verification, reports, doctor; HTTP API + SSE on `127.0.0.1` for the UI. |
 
 ## Screenshots
 
@@ -60,7 +75,23 @@ The tray icon carries the state (macOS template image + title `O` / `O!`), the d
 | ![Graph affected only](docs/images/graph-risky.jpg) **Affected only** — isolate the risky part of the graph | ![Dark theme](docs/images/overview-dark.jpg) **Dark theme** — same paper, at night |
 | ![SBOM](docs/images/sbom.jpg) **SBOM** — recorded bill of materials per scan | ![Watchlists](docs/images/watchlists.jpg) **Watchlists** — keywords, products, CVEs |
 
-## Download & install
+## How it works
+
+1. **Add an asset** — a local folder, a git repository, a container image, an SBOM file, or this computer with its installed software.
+2. **Scan** — manifests and lockfiles are read in place; optional external engines run alongside the built-in one; every step appears live on the project page.
+3. **Correlate** — findings are created per component × vulnerability, deduplicated across engines and annotated with fix versions, EPSS, KEV status and a plain-language explanation.
+4. **Decide & fix** — priorities, tasks, notes, dispositions; one-click lockfile fixes with a preview before anything is written.
+5. **Verify** — a rescan confirms the fix; only then does the finding flip to *verified*, with the before/after evidence attached.
+
+Between scans, the engine keeps watching in the background:
+
+```
+O  normal — nothing unread        O  new intelligence in the feed        O!  critical hit on one of your assets
+```
+
+The tray icon carries the state (macOS template image + title `O` / `O!`), the dock badge shows the unread count, and native notifications fire only when something matters: a new feed item that affects an asset, a critical asset hit, a watchlist match, or a finished scan.
+
+## Installation
 
 Prebuilt desktop bundles are attached to every GitHub release — **Download page:** `website/download.html` (self-contained, auto-detects your OS) or directly on the release page:
 
@@ -75,9 +106,7 @@ Prebuilt desktop bundles are attached to every GitHub release — **Download pag
 
 Releases are produced by [.github/workflows/release.yml](.github/workflows/release.yml) when a `v*` tag is pushed; assets are published only when tests pass on all four platforms.
 
-**Build from source:** see [docs/INSTALL.md](docs/INSTALL.md), or continue with Quick start below.
-
-## Quick start
+### Quick start (from source)
 
 Requirements: **Rust 1.77+**, **Node 20+**, and a Tauri 2 toolchain for your OS (see [docs/INSTALL.md](docs/INSTALL.md)). Optional scanners (`syft`, `grype`, `osv-scanner`, `trivy`, `git`) are detected automatically; the built-in engine works without them.
 
@@ -106,6 +135,17 @@ cargo build -p ephemora-core --bin trace --release
 ./target/release/trace status
 ./target/release/trace doctor
 ```
+
+## Supported integrations
+
+| Group | Details |
+| --- | --- |
+| **Scan engines** | Optional external: `syft` (SBOM), `grype`, `trivy`, `osv-scanner` — detected automatically; plus a built-in lockfile advisory engine that needs no external tools. See [docs/SCANNERS.md](docs/SCANNERS.md). |
+| **SBOM formats** | Import CycloneDX JSON/XML and SPDX JSON; export CycloneDX, SPDX, VEX or raw; a recorded SBOM per scan. |
+| **Intelligence feeds** | NVD CVE 2.0, CISA KEV, FIRST EPSS, OSV package advisories, GitHub Security Advisories, NVD vendor advisories, exploit intelligence (CISA VEX / NVD exploit references), patch & version updates. |
+| **Lockfile fixers** | npm, PyPI, Cargo, Go, Composer, .NET, Ruby, Maven — one-click with preview; other formats get the exact manual command. |
+| **AI assistants** | Any OpenAI-compatible endpoint — local (Ollama, LM Studio, llama.cpp, vLLM) or cloud (OpenAI, Mistral, Groq, …); plus a built-in read-only MCP server. |
+| **Automation** | `trace` CLI, HTTP API + SSE on `127.0.0.1`, tray/dock integration, SHA-256-verified release bundles. |
 
 ## Using AI assistants
 
@@ -141,6 +181,46 @@ Tools exposed: `list_projects`, `list_findings` (filter by project/severity/stat
 
 The server only ever reads the database file it was opened with — no network listener, no scans, no writes.
 
+## Privacy & local-first
+
+- **Local only.** The API binds to `127.0.0.1` only, the UI never talks to anything else, and all data lives in one SQLite file (`~/.ephemora-trace/trace.db`, override with `EPHEMORA_DATA_DIR` or `--db`). See [docs/SECURITY.md](docs/SECURITY.md) and [SECURITY.md](SECURITY.md).
+- **Read-only scanning of your code.** Manifests and lockfiles are parsed; nothing is built or executed except optional scanners and `git`/docker on the projects you explicitly add.
+- **Scans are explicit.** Nothing scans on its own: every scan starts because you started it (project page, Add-project dialog, CLI). Automatic rescans are off by default and only run if you opt in under Settings → Automatic rescans.
+- **Fixes are explicit.** Lockfile edits happen only when you press *Apply* / `--apply`; the engine shows a preview and records before/after evidence.
+- **No secrets in the repo.** Optional environment variables: `GITHUB_TOKEN` (lifts the GitHub advisories rate limit), `EPHEMORA_NVD_API_KEY` / `nvd_api_key` setting (lifts the NVD rate limit), `EPHEMORA_DATA_DIR`, `EPHEMORA_<ENGINE>_PATH`.
+
+## Remediation & verification
+
+- **Fix with one click.** For npm, PyPI, Cargo, Go, Composer, .NET, Ruby and Maven: open the finding, preview the proposed lockfile change, apply. Other formats get the exact command to run manually.
+- **Work it like tasks.** Every finding can carry a task, a priority, notes and a disposition.
+- **Verify, don't hope.** The engine records evidence before and after the change and reruns the scan — only a clean rescan marks the finding *verified*.
+
+```bash
+trace component fix <id> --apply    # smallest lockfile fix that upgrades past the vulnerable range
+trace finding verify <id>           # rescan and report whether the fix is verified
+```
+
+## Platform support
+
+| Platform | Bundles | Notes |
+| --- | --- | --- |
+| **macOS** | `aarch64.dmg` · `x64.dmg` | macOS 10.15+; tray state + dock badge; unsigned build → right-click → Open (once), see [docs/INSTALL.md](docs/INSTALL.md) |
+| **Windows** | `x64-setup.exe` · `x64.msi` | Windows 10+ |
+| **Linux** | `amd64.AppImage` · `amd64.deb` | x86_64 |
+| **From source** | `npm run tauri build` | builds for your current OS; CI builds and tests on all four platforms |
+
+## License
+
+Source-available under the [Functional Source License, Version 1.1, ALv2 Future License](LICENSE.md) (FSL-1.1-ALv2) — © 2026 Michael Soppa.
+
+FSL-1.1-ALv2 is **not an OSI-approved open-source license**. Each version becomes available under the Apache License 2.0 two years after its release date. Bundled third-party components and font licenses are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md); the project name and logo are governed by [TRADEMARK.md](TRADEMARK.md).
+
+## Security, support & contact
+
+- **Security** — see [SECURITY.md](SECURITY.md) for the data/network model and supported versions. Please report vulnerabilities privately via GitHub's **Report a vulnerability** (Security tab of this repository) instead of a public issue.
+- **Bugs & feature requests** — open a [GitHub issue](https://github.com/Ephemora/Trace/issues).
+- **Trademark** — the project name and logo are governed by [TRADEMARK.md](TRADEMARK.md).
+
 ## CLI at a glance
 
 ```text
@@ -168,38 +248,6 @@ trace settings list | get | set       engine preferences
 
 Full command reference: [docs/CLI.md](docs/CLI.md). The HTTP API every UI action uses is documented in [docs/API.md](docs/API.md).
 
-## Repository layout
-
-```text
-core/                 Rust library + CLI (ephemora-core, bin `ephemora`)
-  src/api.rs          axum HTTP API (127.0.0.1) + SSE event stream
-  src/engine.rs       background loop: source sync, scheduled scans, tray status, notifications
-  src/sources/        feed adapters: nvd, cisa_kev, epss, osv, github_advisories, nvd_keyword, exploit_intel, patch_updates
-  src/scanners/       syft, grype, trivy, osv-scanner wrappers + built-in engine + SBOM
-  src/scan.rs         project scan pipeline, correlation, dedupe, verification
-  src/findings.rs     findings, evidence, explanations, activity
-  src/fixers.rs       lockfile fixers (npm, PyPI, Cargo, Go, Composer, .NET, Ruby, Maven)
-  src/projects.rs     projects, manifests, inventory, advisories, outdated check, ignore rules
-  src/reports.rs      report builder (HTML, PDF, JSON, CSV)
-  src/bin/trace.rs      CLI
-src-tauri/            Tauri 2 desktop shell: tray (O / O!), notifications, autostart/LaunchAgent, commands
-src/                  React 18 + TypeScript UI (Vite)
-  pages/              Overview, Exposure, Feed, Watchlists, Cves, Assets, Findings, Finding, Remediation, Reports, System, Settings
-  components/         shell, tables, charts, modal, primitives
-  styles/app.css      the "paper archive" design system (light + dark)
-docs/                 documentation and screenshots
-examples/             sample projects/SBOMs to try
-scripts/              dev.sh, build.sh, smoke.sh
-```
-
-## Privacy and security
-
-- **Local only.** The API binds to `127.0.0.1` only, the UI never talks to anything else, and all data lives in one SQLite file (`~/.ephemora-trace/trace.db`, override with `EPHEMORA_DATA_DIR` or `--db`). See [docs/SECURITY.md](docs/SECURITY.md).
-- **Read-only scanning of your code.** Manifests and lockfiles are parsed; nothing is built or executed except optional scanners and `git`/docker on the projects you explicitly add.
-- **Scans are explicit.** Nothing scans on its own: every scan starts because you started it (project page, Add-project dialog, CLI). Automatic rescans are off by default and only run if you opt in under Settings → Automatic rescans.
-- **Fixes are explicit.** Lockfile edits happen only when you press *Apply* / `--apply`; the engine shows a preview and records before/after evidence.
-- **No secrets in the repo.** Optional environment variables: `GITHUB_TOKEN` (lifts the GitHub advisories rate limit), `EPHEMORA_NVD_API_KEY` / `nvd_api_key` setting (lifts the NVD rate limit), `EPHEMORA_DATA_DIR`, `EPHEMORA_<ENGINE>_PATH`.
-
 ## Development
 
 ```bash
@@ -214,9 +262,3 @@ cargo check -p ephemora-trace      # desktop shell
 The `examples/` folder contains a deliberately outdated npm project (`examples/sample-app`) and a CycloneDX SBOM (`examples/sample-sbom.cdx.json`) for trying imports, scans and fixes without touching a real project — see [examples/README.md](examples/README.md). CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the unit tests, the smoke test, the frontend build and a desktop-shell check.
 
 Contributions follow the architecture notes in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Design tokens and UI conventions are described in [docs/DESIGN.md](docs/DESIGN.md).
-
-## License
-
-Source-available under the [Functional Source License, Version 1.1, ALv2 Future License](LICENSE.md) (FSL-1.1-ALv2) — © 2026 Michael Soppa.
-
-FSL-1.1-ALv2 is **not an OSI-approved open-source license**. Each version becomes available under the Apache License 2.0 two years after its release date. Bundled third-party components and font licenses are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md); the project name and logo are governed by [TRADEMARK.md](TRADEMARK.md).
