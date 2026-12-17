@@ -48,7 +48,7 @@ export interface Finding {
   id: string; project_id: string; project_name: string; component_id: string; component_name: string; component_version?: string | null; ecosystem: string;
   cve_id?: string | null; vuln_id: string; engine: string; severity: Severity; score?: number | null; epss?: number | null; kev: boolean;
   status: FindingStatus; fix_versions: string[]; fix_state?: string | null; workaround?: string | null; priority: string; task_id?: string | null;
-  notes?: string | null; matched_rule?: string | null; vendor_resolved?: string | null;
+  notes?: string | null; matched_rule?: string | null; vendor_resolved?: string | null; aliases?: string[];
   first_seen: string; last_seen: string; status_changed_at: string; resolved_at?: string | null; verified_at?: string | null;
   resolved_in_scan?: string | null; verified_in_scan?: string | null; cve_title?: string | null; cve_summary?: string | null; component_latest?: string | null;
 }

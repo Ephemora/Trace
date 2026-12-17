@@ -6,8 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Findings record advisory aliases (JSON `aliases` column, filled from grype `relatedVulnerabilities` and OSV record aliases); CLI and UI show the canonical id (CVE preferred, otherwise GHSA/RUSTSEC) with the other ids secondary, and an `unknown` severity is presented as "Informational" (stored value unchanged).
+
 ### Fixed
 
+- Cross-engine dedup policy is now explicit and tested: matches merge only on identical asserted advisory identity per component; shared CVE aliases alone never merge different advisories (regression-tested on the path-to-regexp GHSA-37ch / CVE-2026-4867 case).
 - Scanner: npm package scopes are preserved in lockfile parsing.
 - Scanner: the manifest allowlist is case-normalized so Cargo, Pipfile and Gemfile lockfiles are recognized.
 - Scanner: direct/transitive flags are only refined for ecosystems with dependency-graph coverage.
