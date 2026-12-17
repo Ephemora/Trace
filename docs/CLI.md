@@ -1,10 +1,10 @@
-# Command-line interface (`ephemora`)
+# Command-line interface (`trace`)
 
 The CLI links the same engine library as the desktop app and works on the same SQLite database (`~/.ephemora-trace/trace.db`, or `--db PATH` / `EPHEMORA_DB`, or `$EPHEMORA_DATA_DIR/trace.db`). It does not need the desktop app or the HTTP server to be running: scans, fixes, reports and verification run in-process.
 
 ```bash
 cargo build -p ephemora-core --bin trace --release
-alias eph="$PWD/target/release/trace"
+alias trace="$PWD/target/release/trace"
 ```
 
 Every command accepts `--db <PATH>` (shown as a global option on each subcommand). Commands that print lists usually accept `--json` for machine-readable output.
@@ -15,18 +15,19 @@ Every command accepts `--db <PATH>` (shown as a global option on each subcommand
 | --- | --- |
 | `trace init` | Create the database if missing, seed sources/settings and print paths |
 | `trace status` | Tray state (`O` / `O!`), unread counts, next source sync and scheduled scan |
-| `trace doctor` | Check database, scanners, exposure totals and source state. Transient upstream rate limits (HTTP 429/403, timeouts) are warnings; real errors exit with code 2 |
+| `trace doctor` | Check database, scanners, exposure totals and source state. Transient upstream problems (rate limits, HTTP 5xx responses, timeouts, DNS failures, connection refused/reset) are warnings; real errors exit with code 2 |
 | `trace tools` | List external scanners with availability, version and role |
 | `trace serve [--addr 127.0.0.1:47820]` | Run the HTTP API, SSE and the background loop (source syncs, scheduled scans) in the foreground |
 | `trace settings list \| get <key> \| set <key> <value>` | Read or write settings (values parsed as JSON, falling back to string) |
 | `trace exposure [--json]` | My Exposure summary |
+| `trace mcp` | Run the read-only MCP server for AI assistants (JSON-RPC over stdio) — see [MCP server](#mcp-server-ai-assistants) |
 
 ## Live feed
 
 ```bash
 trace feed sources                       # sources, last run, next run, errors, stored items
 trace feed sync [SOURCE]                 # sync one source now (or all): nvd, cisa_kev, epss, osv, github_advisories, nvd_keyword, exploit_intel, patch_updates
-trace feed list [--kind K] [--severity S] [--source S] [--product P] [--since 24h|7d|30d|ISO] [--unread] [--affected] [--q TEXT] [--limit N] [--json]
+trace feed list [--kind K] [--severity S] [--source S] [--product P] [--since 24h|7d|30d|90d|ISO] [--unread] [--affected] [--q TEXT] [--limit N] [--json]
 trace feed show <ID> [--post] [--json]   # one entry with X-post text
 trace feed read [CVE] | --all            # mark entries read
 ```
@@ -43,7 +44,7 @@ trace vuln explain <ID> [--json]                 # plain-language risk explanati
 
 ```bash
 trace project list [--json]
-trace project add <NAME> [--type local|git|image|sbom] [--path DIR] [--git URL] [--image REF] [--sbom FILE] [--description TEXT] [--scan]
+trace project add <NAME> [--type local|git|image|sbom] [--path DIR] [--git URL] [--image REF] [--sbom FILE] [--machine] [--description TEXT] [--scan]
 trace project scan <ID> [--trigger cli] [--json]
 trace project schedule <ID> --enable|--disable [--every MINUTES]
 trace project graph <ID>                 # JSON nodes/edges (project, comp:*, cve:*)
@@ -53,6 +54,8 @@ trace project remove <ID>
 ```
 
 `project scan` resolves the project source (local folder, git clone/update, image pull, SBOM file), runs enabled scanners and the built-in engine, updates the component inventory, correlates findings, resolves findings that are no longer reported, verifies fixes against recorded evidence and prints a summary.
+
+`trace project add --machine` (no name, path or URL needed) creates the special **This computer** project — an installed-software inventory of this machine — and is idempotent: a repeated call finds and returns the existing project instead of creating a second one. Add `--scan` to scan it right away.
 
 ## Components
 
@@ -103,7 +106,22 @@ trace report [--scope exposure|projects|findings|remediation|intelligence|feed|f
                 [--format html|pdf|json|csv|feed_csv] [--project ID] [-o FILE]
 ```
 
-Without `-o` text formats print to stdout and binary formats (PDF) go to a file in the current directory. HTML is a self-contained document; PDF is paginated A4 with the scope's content; `csv` is findings rows for the `findings` scope and a `metric,value` summary table for the `exposure` scope (feed rows for the `feed` scope); `feed_csv` is always the feed table.
+Without `-o`, the text formats (`json`, `csv`, `feed_csv`) print to stdout; `pdf` and `html` are written to a file (the report's generated name) in the current directory. HTML is a self-contained document; PDF is paginated A4 with the scope's content; `csv` is findings rows for the `findings` scope and a `metric,value` summary table for the `exposure` scope (feed rows for the `feed` scope); `feed_csv` is always the feed table.
+
+## MCP server (AI assistants)
+
+```bash
+trace mcp
+```
+
+`trace mcp` starts a **read-only** Model Context Protocol server on stdio (JSON-RPC 2.0: `initialize`, `tools/list`, `tools/call`, `ping`) so an AI assistant can query the local database. There is no network listener and no background engine loop; log noise goes to stderr, stdout carries only the protocol. Four tools:
+
+- `list_projects` — projects with their aggregate counts
+- `list_findings` — findings (critical-first), optionally filtered by project, status or severity
+- `get_finding` — full detail for one finding by id
+- `search_advisories` — search the stored CVEs/advisories
+
+All data stays on this machine; the server never writes.
 
 ## Examples
 

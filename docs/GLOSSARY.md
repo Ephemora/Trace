@@ -47,7 +47,7 @@ English terms do. English is the source of truth; German is the first translatio
 | Severity | Schweregrad | Table column. |
 | Critical / High / Medium / Low | Kritisch / Hoch / Mittel / Niedrig | Severity badges. |
 | Exploited | Ausgenutzt | KEV/exploit badge; keep short. |
-| Open / Triaged / Fixed / Ignored | Offen / Eingestuft / Behoben / Ignoriert | Finding status. |
+| Open / In progress / Resolved / Verified / Ignored | Offen / In Arbeit / Behoben / Bestätigt / Ignoriert | Finding status. |
 | Project | Projekt | Generic noun. |
 | Task | Aufgabe | Generic noun. |
 | Note | Notiz | Generic noun. |
@@ -55,13 +55,6 @@ English terms do. English is the source of truth; German is the first translatio
 | Try again | Erneut versuchen | ErrorState retry button. |
 | Language | Sprache | Settings row label. |
 | System (default) | System (Standard) | Language picker option. |
-
-## Wave 2 candidates (do not start without review)
-
-- **French (fr-FR)** and **Japanese (ja-JP)**: same controlled-term list applies;
-  FR tends to translate more (Carte / Actifs) — needs a native review pass.
-- **Feed sync sub-labels**, **AI Adviser prose**, **Onboarding copy** beyond the
-  existing DE/EN TEXTS map.
 
 ## Engineering rules
 

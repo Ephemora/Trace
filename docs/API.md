@@ -20,15 +20,17 @@ curl -s -H "X-Ephemora-Token: $TOKEN" http://127.0.0.1:47820/api/status | jq
 | GET | `/status` | Engine status: `o_state` (`none`/`new`/`critical`), unread counts, `paused`, `pid`, `version`, `rss_mb`, `cpu_percent`, `uptime_seconds`, `next_source`, `next_scan`, `active`, `sources`, `timers` |
 | GET | `/bootstrap` | `{status, version, sources, tools, history}` — everything the UI needs at load |
 | GET | `/events` | Server-sent events stream. Each message is an unnamed event whose `data:` is the kind — `feed`, `projects`, `findings`, `components`, `settings` or `status` — except scan progress, which arrives as a JSON object (`{"kind":"scan","project_id":…,"step":…,"detail":…}`); a `ping` keep-alive in between |
-| GET | `/tools` | Scanner capability report (`engine`, `available`, `version`, `role`, `optional`) |
+| GET | `/tools` | Scanner capability report (`engine`, `role`, `available`, `version`, `path`, `enabled`) |
 | GET | `/sources` | Feed sources with state (`enabled`, `interval_minutes`, `last_run_at`, `last_success_at`, `last_error`, `items_total`, `state`) |
 | PATCH | `/sources/{id}` | `{enabled?, interval_minutes?}` |
 | POST | `/sources/{id}/sync` | Sync one source now |
 | POST | `/sources/sync-all` | Sync all enabled sources now |
-| GET | `/log?limit=N&level=info` | Activity log entries |
+| GET | `/log?limit=N` | Activity log entries (default 200) |
 | GET | `/settings` | All settings as a JSON object |
 | PATCH | `/settings` | Set any keys (`{"service_paused": true}`); `status` is ignored |
 | POST | `/engine/tick` | Run any due source syncs and scheduled scans immediately |
+| GET | `/update-check` | Proxy-fetch the update manifest configured in the `update_manifest_url` setting (https only, 10 s timeout, 64 KiB cap) → the manifest JSON, or `{"available": false}` on any failure (unset URL, non-https, network error, bad JSON) |
+| POST | `/engine/check` | "Check now": runs due feed sources synchronously (bounded wait) → per-source result (new items, affected assets, sources not due yet, already-running, timed-out); `{"paused": true}` without a running engine |
 | GET | `/system/launch-agent` | Informational status of the background launcher |
 
 ## Exposure
@@ -41,13 +43,13 @@ curl -s -H "X-Ephemora-Token: $TOKEN" http://127.0.0.1:47820/api/status | jq
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/feed` | Query: `kind`, `severity`, `source`, `product`, `since` (`24h`/`7d`/`30d`/ISO), `unread=true`, `affected=true`, `q`, `sort=recent\|severity`, `page`, `per_page` → `{items[], total, page, per_page}` |
+| GET | `/feed` | Query: `kind`, `severity`, `source`, `product`, `since` (`24h`/`7d`/`30d`/`90d`/ISO), `unread=true`, `affected=true`, `q` → `{items[], total}` |
 | GET | `/feed/stats` | Counts by kind/severity/source and unread total |
 | GET | `/feed/{id}` | `{item, cve}` — one feed entry with its CVE/advisory record |
 | POST | `/feed/{id}/read` | Mark read/unread (`{read?: bool}`, default true) |
-| POST | `/feed/read-all` | Mark all (or `{cve_id}`) read → `{updated}` |
+| POST | `/feed/read-all?cve_id=…` | Mark all entries read (or only those of one CVE) → `{ok, updated}` |
 | DELETE | `/feed/{id}` | Delete a feed entry |
-| GET | `/cves/search?q=&severity=&kev=&limit=` | Search CVEs and advisories by id or text → `Cve[]` |
+| GET | `/cves/search?q=&limit=` | Search CVEs and advisories by id or text → `Cve[]` |
 | GET | `/cves/{id}` | Full `Cve` detail: scores, EPSS, KEV fields, references, affected products, fix versions, timeline, asset hits, advisories |
 | GET | `/cves/{id}/explain` | Plain-language `Explanation`: `headline`, `risk_level`, `recommendation`, `sentences[]` |
 | GET | `/notifications?unread=true\|false&limit=N` | `Notification[]` |
@@ -79,32 +81,32 @@ curl -s -H "X-Ephemora-Token: $TOKEN" http://127.0.0.1:47820/api/status | jq
 | PUT | `/projects/{id}/schedule` | `{enabled, interval_minutes}` |
 | GET | `/projects/{id}/graph` | `{nodes[], edges[], note}` — nodes: `project:*`, `comp:*`, `cve:*`; edge kinds: `direct`, `dependency`, `vulnerability` |
 | GET | `/projects/{id}/sbom?format=cyclonedx\|spdx\|vex\|raw` | Recorded SBOM of the last scan |
-| GET | `/projects/{id}/components?q=&outdated=&vulnerable=` | Components of the project |
-| GET | `/projects/{id}/verification` | Verification summary: verified / awaiting / failed counts and rows |
-| POST | `/projects/{id}/ignore` | `{packages[]?, paths[]?, rules[]?}` — ignore rules applied at the next scan |
-| GET | `/components?project_id=&q=&outdated=true&vulnerable=true&page=&per_page=` | Inventory across projects → `{items[], total}` |
-| GET | `/components/{id}` | `{component, findings, project, latest_version}` |
-| POST | `/components/{id}/fix` | `{version?, apply?: bool}` → `FixResult {version, applied, changed[], skipped[], run?}` — edits lockfiles only when `apply` is true; with apply a verification rescan is queued |
-| GET | `/scans?project_id=&limit=` | Scan history |
+| GET | `/projects/{id}/components?q=&outdated_only=true&vulnerable_only=true` | Components of the project |
+| GET | `/components?project_id=&q=&outdated_only=true&vulnerable_only=true&page=&per_page=` | Inventory across projects → `{items[], total}` |
+| GET | `/components/{id}` | `{component, findings, depends_on, required_by}` |
+| POST | `/components/{id}/fix` | `{version?, command?}` — applies the fix immediately (edits supported lockfiles in the project's local folder; no preview/apply gate, no automatic verification rescan) → `{version, updated_files, skipped, command, manual, dry_run}` — `manual` is true when no lockfile could be edited (run `command` by hand); `dry_run` is a reserved echo field |
+| GET | `/scans?project_id=` | Scan history (most recent 200 runs) |
 | GET | `/scans/{id}` | Scan detail with per-engine outcomes |
 | POST | `/scans/{id}/cancel` | Mark a queued/running scan cancelled |
+| POST | `/scans/cancel` | Cancel whatever scan is currently running (no id; the route the web UI calls) |
 
 ## Findings, remediation, tasks
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/findings` | Query: `project_id`, `status` (comma separated: `open,in_progress,resolved,verified,ignored`; default all), `severity`, `kev=true`, `q`, `sort`, `limit`, `offset` → `Finding[]` |
+| GET | `/findings` | Query: `project_id`, `status` (comma separated: `open,in_progress,resolved,verified,ignored`; default all), `severity`, `kev=true`, `q` → `Finding[]` |
 | GET | `/findings/{id}` | `{finding, events, evidence, cve, explanation, suggested_fix}` |
 | PATCH | `/findings/{id}` | `{status?, priority?, notes?, task_id?}` — `status` only accepts `open`, `in_progress`, `ignored`; resolution is driven by scans |
 | POST | `/findings/{id}/comment` | `{text}` → adds an activity event |
-| POST | `/findings/{id}/verify` | Start a verification rescan (same as scanning the project) → `{run}` |
+| POST | `/findings/{id}/verify` | Runs a synchronous verification rescan of the project (network on) → `{verified, finding, evidence, run}`; if the finding is already verified → `{verified: true, evidence, note}` |
 | GET | `/findings/{id}/aipack` | `{pack}` — canonical Markdown AI brief (finding, component, vulnerability, evidence, task; `technical_details` capped at 1500 chars, at most 5 references). Assembled from local data only, no network. `404` for unknown ids |
 | POST | `/findings/{id}/ai-advise` | `{prompt?: "impact"\|"plan"\|"ticket"\|custom instruction, text?: extra context}` → `{answer, sent_to}` — sends the pack as the system prompt to the configured OpenAI-compatible endpoint (`ai_base_url`, default local Ollama; 120 s timeout). `400` `{"error": "AI is not configured — enable it under Settings → AI and choose a model."}` while `ai_enabled` is off. Every request is manual |
+| POST | `/ai/test` | Probe an AI endpoint for the Settings → AI "Test connection" button: optional `{base_url?, model?, api_key?}` (empty fields fall back to the stored settings, then to the built-in Ollama default) → `{ok, models, base_url, latency_ms, model_known, error}`. Does not require `ai_enabled`; never echoes the API key |
 | GET | `/remediation-events?limit=` | Recent finding events across projects |
 | GET | `/tasks` | Remediation tasks with finding progress |
-| POST | `/tasks` | `{title, description?, priority?, owner?, due_at?, finding_ids[]?}` |
-| GET | `/tasks/{id}` | `{task, findings}` |
-| PATCH | `/tasks/{id}` | `{title?, description?, status?, priority?, owner?, due_at?}` |
+| POST | `/tasks` | `{title, description?, priority?, owner?, due_date?, finding_ids[]?}` |
+| GET | `/tasks/{id}` | The task object |
+| PATCH | `/tasks/{id}` | `{title?, description?, status?, priority?, owner?, due_date?}` |
 | DELETE | `/tasks/{id}` | Delete the task (findings are unlinked) |
 
 ## Reports

@@ -6,7 +6,7 @@ EPHEMORA TRACE consists of three parts that share one codebase:
 | --- | --- | --- |
 | **Desktop app** (`EPHEMORA TRACE.app`) | Tauri 2 shell: window, tray icon (`O` / `O!`), native notifications, autostart, local API on a random loopback port | `src-tauri/` + `src/` |
 | **Engine** | Rust library that runs inside the desktop app, or standalone via `trace serve` | `core/` |
-| **CLI** (`ephemora`) | Scriptable front end to the same engine and database | `core/src/bin/ephemora.rs` |
+| **CLI** (`trace`) | Scriptable front end to the same engine and database | `core/src/bin/trace.rs` |
 
 All three read the same SQLite database, so you can scan from the CLI, fix from the desktop app, and verify from either.
 
@@ -17,7 +17,8 @@ No toolchain needed: grab a ready-made bundle from the releases page and skip to
 - **Releases:** `https://github.com/Ephemora/trace/releases/latest`
 - **Hosted download page:** `website/download.html` — self-contained page that auto-detects your OS and links the right asset
 - **Assets:** `EPHEMORA-TRACE_<version>_aarch64.dmg` (macOS Apple Silicon), `…_x64.dmg` (macOS Intel), `…_x64-setup.exe` / `…_x64.msi` (Windows 10+), `…_amd64.AppImage` / `…_amd64.deb` (Linux x86_64), plus `SHA256SUMS.txt`
-- **macOS first launch (unsigned build):** right-click `EPHEMORA TRACE.app` → **Open** → **Open** again (Gatekeeper), or allow it under *System Settings → Privacy & Security* → "Open Anyway"
+- **Verify before opening:** `cd` to the download folder and run `shasum -a 256 -c SHA256SUMS.txt` — every line should report `OK`. Do this before bypassing Gatekeeper.
+- **macOS first launch (unsigned build):** open the app once; when macOS blocks it, allow it under *System Settings → Privacy & Security* → **"Open Anyway"** (admin authentication required; the button appears for about an hour after the blocked attempt). On macOS 14 or older, right-click `EPHEMORA TRACE.app` → **Open** → **Open** again also works.
 
 Everything below describes building from source.
 
@@ -125,7 +126,7 @@ Settings live in the `settings` table and are editable from **Settings** in the 
 | `scanner_timeout_seconds` | `900` | Per-scanner timeout |
 | `engines` | `{"syft":true,"grype":true,"osv":true,"trivy":true}` | Enable/disable scanners |
 | `ai_enabled` | `false` | AI assistant on/off. Off by default — with it off, no request ever leaves the machine |
-| `ai_base_url` | `http://127.0.0.1:11434` | OpenAI-compatible chat endpoint (`/chat/completions`): local Ollama default; LM Studio, vLLM or a cloud provider work too |
+| `ai_base_url` | `http://127.0.0.1:11434/v1` | OpenAI-compatible chat endpoint (`/chat/completions`): local Ollama default; LM Studio, vLLM or a cloud provider work too (enter with or without the `/v1` suffix — both are detected) |
 | `ai_model` | — | Model name sent to the endpoint (e.g. `llama3.2`); required when AI is enabled |
 | `ai_api_key` | — | Optional API key for the endpoint, sent only as a Bearer header; masked in the UI, `GET /api/settings` and the CLI |
 | `nvd_api_key` | — | NVD API key (raises the rate limit from 5 to 50 requests / 30 s) |
@@ -135,7 +136,6 @@ Environment variables read by the engine:
 - `EPHEMORA_DATA_DIR` — base data directory (database + cache)
 - `EPHEMORA_DB` — explicit database path for the CLI (equivalent to `--db`)
 - `GITHUB_TOKEN` — optional token for the GitHub advisories source (anonymous limit is 60 requests/hour, which is usually exhausted quickly)
-- `EPHEMORA_NVD_API_KEY` — equivalent of the `nvd_api_key` setting
 - `EPHEMORA_API_TOKEN` — fixed session token for `trace serve` (without it a fresh token is generated and printed at startup)
 - `EPHEMORA_SYFT_PATH`, `EPHEMORA_GRYPE_PATH`, `EPHEMORA_TRIVY_PATH`, `EPHEMORA_OSV_SCANNER_PATH` — explicit scanner binaries
 

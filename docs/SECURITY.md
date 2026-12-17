@@ -62,8 +62,8 @@ The AI brief (**Copy for AI** on the finding page, `trace finding aipack`) is as
 
 ## Secrets
 
-- Optional tokens are read from the environment (`GITHUB_TOKEN`, `EPHEMORA_NVD_API_KEY`) or the `nvd_api_key` setting (stored unencrypted in SQLite — keep it out of shared backups if that matters).
-- Tokens are never sent anywhere except the corresponding API host and are never logged (the activity log records error messages, not headers).
+- Optional tokens are read from the environment (`GITHUB_TOKEN`) or the `nvd_api_key` setting (stored unencrypted in SQLite — keep it out of shared backups if that matters).
+- Tokens are never sent anywhere except their corresponding API host, and never logged (the activity log records error messages, not headers). The one exception is the AI assistant: when you explicitly send a finding — or test a connection under Settings → AI, including any base URL you enter there — the configured `ai_api_key` is sent as a Bearer header to that AI endpoint, so point `ai_base_url` only at servers you trust.
 
 ## Reporting a vulnerability
 

@@ -51,7 +51,7 @@ A 30-second visual tour — from live feed to verified fix:
 | Area | Detail |
 | --- | --- |
 | **Live vulnerability feed** | NVD CVE 2.0 (new + updated CVEs), CISA KEV, FIRST EPSS, OSV package advisories, GitHub Security Advisories, NVD vendor advisories, exploit intelligence (CISA VEX / NVD exploit references), patch & version updates. One chronological feed with filters, full-text search, a detail drawer and "what this means for you". |
-| **Projects & assets** | Add a local folder, a git repository (cloned/pulled into the local cache), a container image, an SBOM file (CycloneDX JSON/XML, SPDX JSON) — or **this computer** (EN) / *Dieser Rechner* (DE): the software installed on the machine — apps, Homebrew/deb/rpm packages, global npm/Python/Ruby/Cargo tools — collected on demand, with your explicit start. Nothing is built or executed; manifests and lockfiles are read in place. |
+| **Projects & assets** | Add a local folder, a git repository (cloned/pulled into the local cache), a container image, an SBOM file (CycloneDX JSON, SPDX JSON) — or **this computer** (EN) / *Dieser Rechner* (DE): the software installed on the machine — apps, Homebrew/deb/rpm packages, global npm/Python/Ruby/Cargo tools — collected on demand, with your explicit start. Nothing is built or executed; manifests and lockfiles are read in place. |
 | **Inventory & SBOM** | Components with purl, ecosystem, direct/transitive flag, outdated check against registry metadata, and a recorded SBOM per scan. Export CycloneDX, SPDX, VEX or raw. |
 | **Dependency graph** | Interactive map of components, vulnerabilities and the edges between them from the SBOM and findings. Affected components and their CVEs are arranged on inner rings; "Affected only" isolates the risky part. |
 | **Scanners** | Optional external engines — `syft` (SBOM), `grype`, `osv-scanner`, `trivy` — plus a built-in lockfile advisory engine that works with no external tools. See [docs/SCANNERS.md](docs/SCANNERS.md) for versions, env overrides and progress steps. |
@@ -141,7 +141,7 @@ cargo build -p ephemora-core --bin trace --release
 | Group | Details |
 | --- | --- |
 | **Scan engines** | Optional external: `syft` (SBOM), `grype`, `trivy`, `osv-scanner` — detected automatically; plus a built-in lockfile advisory engine that needs no external tools. See [docs/SCANNERS.md](docs/SCANNERS.md). |
-| **SBOM formats** | Import CycloneDX JSON/XML and SPDX JSON; export CycloneDX, SPDX, VEX or raw; a recorded SBOM per scan. |
+| **SBOM formats** | Import CycloneDX JSON and SPDX JSON; export CycloneDX, SPDX, VEX or raw; a recorded SBOM per scan. |
 | **Intelligence feeds** | NVD CVE 2.0, CISA KEV, FIRST EPSS, OSV package advisories, GitHub Security Advisories, NVD vendor advisories, exploit intelligence (CISA VEX / NVD exploit references), patch & version updates. |
 | **Lockfile fixers** | npm, PyPI, Cargo, Go, Composer, .NET, Ruby, Maven — one-click with preview; other formats get the exact manual command. |
 | **AI assistants** | Any OpenAI-compatible endpoint — local (Ollama, LM Studio, llama.cpp, vLLM) or cloud (OpenAI, Mistral, Groq, …); plus a built-in read-only MCP server. |
@@ -187,7 +187,7 @@ The server only ever reads the database file it was opened with — no network l
 - **Read-only scanning of your code.** Manifests and lockfiles are parsed; nothing is built or executed except optional scanners and `git`/docker on the projects you explicitly add.
 - **Scans are explicit.** Nothing scans on its own: every scan starts because you started it (project page, Add-project dialog, CLI). Automatic rescans are off by default and only run if you opt in under Settings → Automatic rescans.
 - **Fixes are explicit.** Lockfile edits happen only when you press *Apply* / `--apply`; the engine shows a preview and records before/after evidence.
-- **No secrets in the repo.** Optional environment variables: `GITHUB_TOKEN` (lifts the GitHub advisories rate limit), `EPHEMORA_NVD_API_KEY` / `nvd_api_key` setting (lifts the NVD rate limit), `EPHEMORA_DATA_DIR`, `EPHEMORA_<ENGINE>_PATH`.
+- **No secrets in the repo.** Optional environment variables: `GITHUB_TOKEN` (lifts the GitHub advisories rate limit), the `nvd_api_key` setting under Settings → Data (lifts the NVD rate limit), `EPHEMORA_DATA_DIR`, `EPHEMORA_<ENGINE>_PATH`.
 
 ## Remediation & verification
 
@@ -207,7 +207,7 @@ trace finding verify <id>           # rescan and report whether the fix is verif
 | **macOS** | `aarch64.dmg` · `x64.dmg` | macOS 10.15+; tray state + dock badge; unsigned build → right-click → Open (once), see [docs/INSTALL.md](docs/INSTALL.md) |
 | **Windows** | `x64-setup.exe` · `x64.msi` | Windows 10+ |
 | **Linux** | `amd64.AppImage` · `amd64.deb` | x86_64 |
-| **From source** | `npm run tauri build` | builds for your current OS; CI builds and tests on all four platforms |
+| **From source** | `npm run tauri build` | builds for your current OS; release bundles for all four platforms come from the release workflow |
 
 ## License
 

@@ -46,14 +46,14 @@ The remaining devDependencies (`typescript`, `vite`, `@vitejs/plugin-react`, `@t
 
 ## Rust crates
 
-EPHEMORA TRACE links **531 third-party Rust crates** into the engine, CLI and desktop shell (workspace members `ephemora-core` and `ephemora-trace` are first-party and excluded). The list covers every crate reachable from the workspace in `Cargo.lock` and `cargo metadata` across all supported targets (macOS, Windows, Linux); platform-specific crates are only linked on their respective targets.
+EPHEMORA TRACE links **529 third-party Rust crates** into the engine, CLI and desktop shell (workspace members `ephemora-core` and `ephemora-trace` are first-party and excluded). The list covers every crate reachable from the workspace in `Cargo.lock` and `cargo metadata` across all supported targets (macOS, Windows, Linux); platform-specific crates are only linked on their respective targets (`sqlite-wasm-rs` and `rsqlite-vfs` are only built for wasm32 targets and are not linked on desktop platforms).
 
 ### License summary
 
 | Crates | SPDX license expression |
 | ---: | --- |
-| 237 | `MIT OR Apache-2.0` |
-| 132 | `MIT` |
+| 235 | `MIT OR Apache-2.0` |
+| 134 | `MIT` |
 | 52 | `Apache-2.0 OR MIT` |
 | 20 | `Zlib OR Apache-2.0 OR MIT` |
 | 18 | `Unicode-3.0` |
@@ -67,7 +67,6 @@ EPHEMORA TRACE links **531 third-party Rust crates** into the engine, CLI and de
 | 3 | `MIT OR Apache-2.0 OR Zlib` |
 | 2 | `Apache-2.0` |
 | 2 | `Apache-2.0 OR ISC OR MIT` |
-| 2 | `BSD-2-Clause OR Apache-2.0 OR MIT` |
 | 2 | `BSD-3-Clause OR Apache-2.0` |
 | 2 | `BSD-3-Clause OR MIT OR Apache-2.0` |
 | 2 | `MIT OR Apache-2.0 OR LGPL-2.1-or-later` |
@@ -92,15 +91,14 @@ EPHEMORA TRACE links **531 third-party Rust crates** into the engine, CLI and de
 - **MIT / Apache-2.0 dual licensing:** most crates offer a choice (`MIT OR Apache-2.0`, `Apache-2.0 OR MIT`, `MIT/Apache-2.0`, etc.). EPHEMORA TRACE uses them under either of the offered permissive licenses.
 - **MPL-2.0 (5 crates):** `cssparser`, `cssparser-macros`, `dtoa-short`, `option-ext`, `selectors`. These are unmodified file-level weak copyleft dependencies (transitively via Tauri/GTK/WebKit bindings); their source is available from crates.io. No source files of EPHEMORA TRACE are derived from them.
 - **Alternative copyleft options:** `r-efi` (two versions) is offered as `MIT OR Apache-2.0 OR LGPL-2.1-or-later`; EPHEMORA TRACE uses it under MIT or Apache-2.0, not LGPL. No crate in the dependency tree is GPL/AGPL-only or otherwise copyleft-only.
-- **Other licenses:** `webpki-roots` is `CDLA-Permissive-2.0` (permissive data license); `ryu` is `Apache-2.0 OR BSL-1.0`; `dunce` is `CC0-1.0 OR MIT-0 OR Apache-2.0`; `Unicode-3.0` covers Unicode data tables; `Zlib`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `0BSD` and `Unlicense` appear in permissive expressions.
-- **SQLite:** `rusqlite` (`bundled` feature) compiles SQLite through `libsqlite3-sys` (MIT). SQLite itself is in the public domain. The current `libsqlite3-sys` version and its RustSec status are tracked in the release-readiness audit; the crate license is unaffected.
+- **Other licenses:** `webpki-roots` is `CDLA-Permissive-2.0` (permissive data license); `ryu` is `Apache-2.0 OR BSL-1.0`; `dunce` is `CC0-1.0 OR MIT-0 OR Apache-2.0`; `Unicode-3.0` covers Unicode data tables; `Zlib`, `BSD-3-Clause`, `ISC`, `0BSD` and `Unlicense` appear in permissive expressions.
+- **SQLite:** `rusqlite` (`bundled` feature) compiles SQLite through `libsqlite3-sys` (MIT). SQLite itself is in the public domain. The bundled `libsqlite3-sys` 0.39.1 resolves RUSTSEC-2026-0459 (CVE-2026-119375 in the bundled C SQLite, patched in `libsqlite3-sys` 0.39.0 and later).
 
 ### Complete crate list
 
 | Crate | Version | License |
 | --- | --- | --- |
 | `adler2` | 2.0.1 | 0BSD OR MIT OR Apache-2.0 |
-| `ahash` | 0.8.17 | MIT OR Apache-2.0 |
 | `aho-corasick` | 1.1.5 | Unlicense OR MIT |
 | `alloc-no-stdlib` | 3.0.0 | BSD-3-Clause |
 | `alloc-stdlib` | 0.3.0 | BSD-3-Clause |
@@ -259,9 +257,8 @@ EPHEMORA TRACE links **531 third-party Rust crates** into the engine, CLI and de
 | `gtk-sys` | 0.19.0 | MIT |
 | `gtk3-macros` | 0.19.0 | MIT |
 | `hashbrown` | 0.12.3 | MIT OR Apache-2.0 |
-| `hashbrown` | 0.14.5 | MIT OR Apache-2.0 |
 | `hashbrown` | 0.17.2 | MIT OR Apache-2.0 |
-| `hashlink` | 0.9.1 | MIT OR Apache-2.0 |
+| `hashlink` | 0.12.3 | MIT OR Apache-2.0 |
 | `heck` | 0.5.0 | MIT OR Apache-2.0 |
 | `hermit-abi` | 0.5.3 | MIT OR Apache-2.0 |
 | `hex` | 0.4.3 | MIT OR Apache-2.0 |
@@ -314,7 +311,7 @@ EPHEMORA TRACE links **531 third-party Rust crates** into the engine, CLI and de
 | `libdbus-sys` | 0.2.7 | Apache-2.0/MIT |
 | `libloading` | 0.9.1 | ISC |
 | `libredox` | 0.1.25 | MIT |
-| `libsqlite3-sys` | 0.30.1 | MIT |
+| `libsqlite3-sys` | 0.39.1 | MIT |
 | `link-section` | 0.19.4 | Apache-2.0 OR MIT |
 | `linux-raw-sys` | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | `litemap` | 0.8.3 | Unicode-3.0 |
@@ -413,7 +410,8 @@ EPHEMORA TRACE links **531 third-party Rust crates** into the engine, CLI and de
 | `reqwest` | 0.13.5 | MIT OR Apache-2.0 |
 | `rfd` | 0.18.0 | MIT |
 | `ring` | 0.17.14 | Apache-2.0 AND ISC |
-| `rusqlite` | 0.32.1 | MIT |
+| `rsqlite-vfs` | 0.2.0 | MIT |
+| `rusqlite` | 0.41.1 | MIT |
 | `rustc-hash` | 2.1.5 | Apache-2.0 OR MIT |
 | `rustc_version` | 0.4.1 | MIT OR Apache-2.0 |
 | `rustix` | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
@@ -456,6 +454,7 @@ EPHEMORA TRACE links **531 third-party Rust crates** into the engine, CLI and de
 | `socket2` | 0.6.7 | MIT OR Apache-2.0 |
 | `soup3` | 0.9.0 | MIT |
 | `soup3-sys` | 0.9.0 | MIT |
+| `sqlite-wasm-rs` | 0.6.3 | MIT |
 | `stable_deref_trait` | 1.2.1 | MIT OR Apache-2.0 |
 | `static_vcruntime` | 3.0.0 | MIT OR Apache-2.0 OR Zlib |
 | `string_cache` | 0.11.0 | MIT OR Apache-2.0 |
@@ -615,8 +614,6 @@ EPHEMORA TRACE links **531 third-party Rust crates** into the engine, CLI and de
 | `zbus_names` | 4.3.5 | MIT |
 | `zbus_utils` | 6.2.0 | MIT |
 | `zcheapstr` | 1.4.0 | MIT |
-| `zerocopy` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT |
-| `zerocopy-derive` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT |
 | `zerofrom` | 0.1.8 | Unicode-3.0 |
 | `zerofrom-derive` | 0.1.8 | Unicode-3.0 |
 | `zeroize` | 1.9.2 | Apache-2.0 OR MIT |
