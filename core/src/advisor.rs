@@ -149,6 +149,9 @@ pub async fn probe_endpoint(base_url: &str, api_key: Option<&str>) -> ProbeResul
         .user_agent(format!("EphemoraTrace/{} (+ai probe)", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(10))
+        // M-03: never follow redirects — a probe target could otherwise bounce
+        // the request (and its Bearer key) past the scheme/host gate.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
     {
         Ok(c) => c,

@@ -664,14 +664,17 @@ async fn run(cli: Cli) -> Result<()> {
                     println!("note: {} is older than installed {} — explicit downgrade requested via --version", target, installed);
                 }
                 let root = projects::get_project(&db, &comp.project_id)?.and_then(|p| p.local_path).filter(|p| std::path::Path::new(p).is_dir());
+                // M-01: fixes are bounded to the canonical project folder —
+                // every apply_fix below re-checks its target against this root.
+                let root = root.and_then(|p| std::fs::canonicalize(p).ok());
                 println!("Update {} {} → {}", comp.name, comp.version.clone().unwrap_or_default(), target);
                 let mut fixable = false; // at least one manifest can be rewritten automatically
                 if let Some(root) = &root {
-                    for m in scan::find_manifests(std::path::Path::new(root)) {
+                    for m in scan::find_manifests(root) {
                         if fixers::is_auto_fixable(&m, &comp.ecosystem) {
                             fixable = true;
                             if apply {
-                                let r = fixers::apply_fix(&m, &comp.ecosystem, &comp.name, comp.purl.as_deref(), &target)?;
+                                let r = fixers::apply_fix(root, &m, &comp.ecosystem, &comp.name, comp.purl.as_deref(), &target)?;
                                 if r.changed { println!("  updated {}", r.path); }
                                 else if r.skipped.is_empty() { println!("  no change in {}", r.path); }
                                 for s in r.skipped { println!("  manual: {s}"); }
@@ -681,7 +684,7 @@ async fn run(cli: Cli) -> Result<()> {
                         } else {
                             let hints: Vec<String> = if apply {
                                 // apply_fix reports "manual:" hints for known range manifests (unchanged behaviour)
-                                fixers::apply_fix(&m, &comp.ecosystem, &comp.name, comp.purl.as_deref(), &target)?.skipped
+                                fixers::apply_fix(root, &m, &comp.ecosystem, &comp.name, comp.purl.as_deref(), &target)?.skipped
                             } else {
                                 // dry run: same hints, without opening or writing any file
                                 fixers::manual_hint(&m).into_iter().collect()

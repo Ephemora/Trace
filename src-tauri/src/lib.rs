@@ -17,7 +17,9 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_notification::NotificationExt as _;
-use tauri_plugin_opener::OpenerExt as _;
+// tauri-plugin-opener is initialized below for the webview's JS `open_url`
+// command, which enforces the plugin scope. No Rust code calls the unchecked
+// `Opener` methods (`OpenerExt` is deliberately not imported) — see audit M-04.
 
 struct Shell {
     db: Arc<Db>,
@@ -444,11 +446,10 @@ fn shell_window(app: AppHandle, action: String) -> Result<(), String> {
     }
 }
 
-#[tauri::command]
-fn shell_api_token(state: State<'_, Arc<Shell>>) -> String {
-    state.token.lock().unwrap().clone()
-}
-
+/// No `shell_api_token` command: the per-process session token reaches the
+/// webview only through the `initialization_script` injected before any page
+/// script runs (see setup below). No invoke handler may hand the token to JS —
+/// audit M-04.
 #[tauri::command]
 fn shell_meta(state: State<'_, Arc<Shell>>) -> Value {
     json!({
@@ -540,7 +541,7 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![shell_tools, shell_platform, shell_autostart_get, shell_autostart_set, shell_notify_test, shell_window, shell_meta, shell_api_token, shell_background_get, shell_background_set, shell_keep_running_set])
+        .invoke_handler(tauri::generate_handler![shell_tools, shell_platform, shell_autostart_get, shell_autostart_set, shell_notify_test, shell_window, shell_meta, shell_background_get, shell_background_set, shell_keep_running_set])
         .setup(move |app| {
             let handle = app.handle().clone();
             // pick a free port on loopback for the local API

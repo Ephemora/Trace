@@ -192,6 +192,7 @@ function AiTab({ s, set }: { s: Record<string, unknown>; set: (patch: Record<str
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState<AiTestResult | null>(null);
   const [testError, setTestError] = useState<string | null>(null); // transport-level failure (thrown request error)
+  const [typedApiKey, setTypedApiKey] = useState(""); // the key currently entered in the key field (sent to /ai/test)
   const [keyHot, setKeyHot] = useState(false); // a cloud preset was clicked → highlight the API key block
   const [enableHint, setEnableHint] = useState(false); // enable pressed with nothing configured
   const baseUrlRef = useRef<HTMLInputElement>(null);
@@ -226,7 +227,9 @@ function AiTab({ s, set }: { s: Record<string, unknown>; set: (patch: Record<str
   const runTest = async () => {
     setTesting(true); setTestError(null); setResult(null); setEnableHint(false);
     try {
-      const r = await api.aiTest({ base_url: baseUrl, model });
+      // M-03: the connection test may only use a key the user typed for this
+      // test — the stored ai_api_key is never sent anywhere from this endpoint.
+      const r = await api.aiTest({ base_url: baseUrl, model, api_key: typedApiKey || keyRef.current?.value || undefined });
       setResult(r);
       if (r.ok && r.models.length) { setServerModels(r.models); setCustomModel(false); }
     } catch (e: any) {
@@ -304,7 +307,7 @@ function AiTab({ s, set }: { s: Record<string, unknown>; set: (patch: Record<str
       </SettingRow>
 
       <SettingRow icon={<KeyRound size={15} />} title={t("set.ai.apiKey")} desc={t("set.ai.apiKeyDesc")} className={keyHot ? "set-ai-key-hot" : undefined}>
-        <AiKeyField inputRef={keyRef} hasKey={!!str(s.ai_api_key)} onSave={(v) => { set({ ai_api_key: v }); setKeyHot(false); }} />
+        <AiKeyField inputRef={keyRef} hasKey={!!str(s.ai_api_key)} onValueChange={setTypedApiKey} onSave={(v) => { set({ ai_api_key: v }); setKeyHot(false); }} />
       </SettingRow>
 
       <SettingRow icon={<PlugZap size={15} />} title={t("set.ai.test")} desc={t("set.ai.testDesc")}>
@@ -490,8 +493,8 @@ function AiTextField({ value, placeholder, label, onSave, inputRef }: { value: s
   );
 }
 
-/** Masked AI API key: the stored key is never shown (the API returns it masked); a write only happens when the user types one. */
-function AiKeyField({ hasKey, onSave, inputRef }: { hasKey: boolean; onSave: (v: string) => void; inputRef?: React.Ref<HTMLInputElement> }) {
+/** Masked AI API key: the stored key is never shown (the API returns it masked); a write only happens when the user types one. The live value is reported via `onValueChange` so the connection test can send exactly the typed key. */
+function AiKeyField({ hasKey, onSave, inputRef, onValueChange }: { hasKey: boolean; onSave: (v: string) => void; inputRef?: React.Ref<HTMLInputElement>; onValueChange?: (v: string) => void }) {
   const { t } = useI18n();
   const [v, setV] = useState("");
   const commit = () => {
@@ -509,7 +512,7 @@ function AiKeyField({ hasKey, onSave, inputRef }: { hasKey: boolean; onSave: (v:
       placeholder={hasKey ? t("set.ai.keyStored") : t("set.ai.keyOptional")}
       aria-label={t("set.ai.keyAria")}
       autoComplete="new-password"
-      onChange={(e) => setV(e.target.value)}
+      onChange={(e) => { setV(e.target.value); onValueChange?.(e.target.value); }}
       onBlur={commit}
       onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
     />

@@ -45,15 +45,16 @@ The cache folder `~/.ephemora-trace/cache/` holds raw scanner outputs (SBOMs) an
 ## Scanning safety
 
 - Manifests, lockfiles and SBOMs are **parsed, never executed**. No build scripts, hooks or package managers run during a scan.
-- The project folder is read in place. Directory walking skips `node_modules`, `.git`, `vendor`, `target`, `dist`, `build`, virtualenvs and similar, stops at depth 5 and 400 manifest files.
+- The project folder is read in place. Directory walking skips `node_modules`, `.git`, `vendor`, `target`, `dist`, `build`, virtualenvs and similar, stops at depth 5 and 400 manifest files, and **never follows symbolic links** — a link pointing at a directory or manifest outside the project folder is skipped, so content of other projects is neither inventoried nor offered to the fixers.
 - External scanners are invoked as child processes with absolute arguments and a timeout (`scanner_timeout_seconds`). Container images are inspected through docker/podman/skopeo/syft/trivy — the tool's normal behaviour applies.
 - Git projects are cloned with `--depth 1` into the cache; updates are fast-forward pulls. Adding a git URL means you trust that host's content as input data for parsing.
 
 ## Remediation safety
 
-- Lockfile edits happen **only** on explicit action (`Apply` in the UI, `trace component fix --apply`) and **only inside the project's local folder**. Git projects cloned into the cache and container images are never modified; the user gets the manual command instead.
+- Lockfile edits happen **only** on explicit action (`Apply` in the UI / `apply: true` on `POST /components/{id}/fix`, `trace component fix --apply`) and **only inside the project's local folder**. Git projects cloned into the cache and container images are never modified; the user gets the manual command instead.
 - Fixers edit the specific package entry in `package-lock.json`/`npm-shrinkwrap.json`, `requirements.txt`, `Cargo.lock`, `go.mod`, `composer.lock`, `packages.lock.json`, `Gemfile.lock` and `pom.xml`, skip files they cannot edit safely (yarn/pnpm/poetry/Pipfile locks, `package.json` ranges, `*.csproj`, Gradle) and the CLI prints the manual command for those.
-- The preview (`apply` omitted / `Apply` unchecked) shows exactly which files would change.
+- Every fix is bounded to the canonical project folder: the walk never follows symlinks, and before each write the target is re-resolved against the canonical project root — a lockfile that is itself a symlink or resolves outside the project folder is reported as skipped and left untouched.
+- The preview (`apply` omitted / `Apply` unchecked / "Prepare the update") writes nothing — it shows exactly which files *would* change, the command and the manual hints. A client-supplied `version` must be a semantic version and a real upgrade over the installed one; downgrades and free text are rejected.
 - Every fix is followed by a rescan; a finding is marked **verified** only when the evidence shows the component version at or above the fixed version and the identifier no longer matched in the after-scan. A rescan that finds the vulnerability still present records a verification failure event and reopens the finding.
 
 ## AI assistants
@@ -63,7 +64,7 @@ The AI brief (**Copy for AI** on the finding page, `trace finding aipack`) is as
 ## Secrets
 
 - Optional tokens are read from the environment (`GITHUB_TOKEN`) or the `nvd_api_key` setting (stored unencrypted in SQLite — keep it out of shared backups if that matters).
-- Tokens are never sent anywhere except their corresponding API host, and never logged (the activity log records error messages, not headers). The one exception is the AI assistant: when you explicitly send a finding — or test a connection under Settings → AI, including any base URL you enter there — the configured `ai_api_key` is sent as a Bearer header to that AI endpoint, so point `ai_base_url` only at servers you trust.
+- Tokens are never sent anywhere except their corresponding API host, and never logged (the activity log records error messages, not headers). The one exception is the AI assistant: when you explicitly send a finding, the configured `ai_api_key` is sent as a Bearer header to the configured AI endpoint (`ai_base_url`), so point it only at servers you trust. The connection test under Settings → AI (`POST /ai/test`) is separate: it only ever sends an API key that was typed into the test request itself — the stored `ai_api_key` is never used by that endpoint — and while the AI is disabled it probes only `https` targets or plain-`http` loopback hosts (127.0.0.1, localhost, ::1), without following redirects.
 
 ## Reporting a vulnerability
 

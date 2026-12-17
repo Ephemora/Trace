@@ -17,6 +17,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Dependencies (own release): vite 5.4.21 → 6.4.6 (fixes GHSA-p4f5-76q4-ffq7 / CVE-2026-140097 critical dev-server RCE plus 8 further vite/launch-editor advisories, and bundles esbuild ≥ 0.25 fixing GHSA-67mh-4wv8-2f99), rusqlite 0.32 → 0.41 (bundles libsqlite3-sys 0.39.1 with SQLite 3.54.1, fixing RUSTSEC-2026-0459 / CVE-2026-119375 uninitialized page-cache memory disclosure).
 
+### Security
+
+- Manifest walk and lockfile fixes are now bounded to the project folder (audit M-01): the manifest walk never follows symbolic links, the project root is canonicalized before fixing, and every fix write re-verifies that the target resolves inside the canonical project folder — a symlinked or outside-project lockfile is reported as skipped and never read or written.
+- `POST /components/{id}/fix` gained a real preview/apply gate (audit M-02): without `apply: true` nothing is written and the response lists the files that would change, the command and manual hints (`dry_run: true`, `applied: false`); a client-supplied `version` must parse as a semantic version and be a real upgrade over the installed version (downgrades and free text are rejected with 400); without `version` the smallest recorded fix version that upgrades the installed one is used (CLI parity). The UI's "Prepare the update" is now a preview with an explicit Apply step.
+- `POST /ai/test` no longer forwards the stored `ai_api_key` (audit M-03): only an API key supplied in the request body is sent as Bearer, the target URL is restricted to https or plain-http loopback (127.0.0.1/localhost/::1) unless `ai_enabled` is set, and the probe client no longer follows redirects. The Settings → AI connection test now sends the currently entered key.
+
 ## [0.1.0] - 2026-12-17
 
 Initial public release.

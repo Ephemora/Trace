@@ -1,9 +1,14 @@
 //! Dependency fixers: rewrite lockfiles/requirements to a fixed version.
 //! Only exact version pins are edited. Range-only manifests are reported as
 //! "manual" so the user runs their package manager — we never guess.
+//!
+//! M-01: every fix is bounded to the project folder. Manifests are resolved
+//! against the canonical project root and never reached through a symlink —
+//! a lockfile that resolves outside the project folder (e.g. via a symlinked
+//! directory inside the project) is reported in `skipped` and left untouched.
 
 use anyhow::Result;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct FixResult {
@@ -14,7 +19,38 @@ pub struct FixResult {
 
 fn fname(p: &Path) -> String { p.file_name().and_then(|f| f.to_str()).unwrap_or("").to_lowercase() }
 
-pub fn apply_fix(path: &Path, ecosystem: &str, name: &str, purl: Option<&str>, version: &str) -> Result<FixResult> {
+/// Containment guard: resolve `path` for a fix run against the project root.
+///
+/// Returns the canonicalized file path when it stays inside the canonical
+/// project folder; `Err(Ok(reason))`-style as `Ok(Err(reason))` when the file
+/// must be skipped (it is itself a symbolic link, or it resolves outside the
+/// project folder); or a plain io error when the file cannot be inspected
+/// (missing, unreadable — the same error surface the fixers always had).
+fn resolve_for_fix(project_root: &Path, path: &Path) -> std::io::Result<Result<PathBuf, String>> {
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Ok(Err(format!(
+            "{}: symbolic link — skipped (lockfile edits never follow links out of the project folder)",
+            path.display()
+        )));
+    }
+    let root = std::fs::canonicalize(project_root)?;
+    match std::fs::canonicalize(path) {
+        // The canonical path must stay inside the canonical project folder;
+        // a link chain escaping the folder resolves outside and is skipped.
+        Ok(c) if c.starts_with(&root) => Ok(Ok(c)),
+        Ok(c) => Ok(Err(format!(
+            "{}: outside the project folder — skipped (lockfile edits are restricted to the project folder)",
+            c.display()
+        ))),
+        Err(e) => Err(e),
+    }
+}
+
+/// Read `path` and compute the updated content for `name` → `version`.
+/// Returns the per-file result plus the new content when (and only when) the
+/// fix would change the file. Writing is the caller's decision: `apply_fix`
+/// writes, `preview_fix` never does.
+fn compute_fix(path: &Path, ecosystem: &str, name: &str, purl: Option<&str>, version: &str) -> Result<(FixResult, Option<String>)> {
     let mut res = FixResult { path: path.to_string_lossy().to_string(), changed: false, skipped: vec![] };
     let f = fname(path);
     let content = std::fs::read_to_string(path)?;
@@ -39,12 +75,49 @@ pub fn apply_fix(path: &Path, ecosystem: &str, name: &str, purl: Option<&str>, v
         }
         _ => None,
     };
+    let new_content = updated.filter(|u| u != &content);
+    if new_content.is_some() { res.changed = true; }
+    Ok((res, new_content))
+}
+
+/// Rewrite one lockfile/manifest in place for `name` → `version`. The write is
+/// bounded by `project_root` (M-01): the manifest must resolve inside the
+/// canonical project folder and is never followed through a symlink —
+/// otherwise it is reported in `skipped` and nothing is read or written.
+pub fn apply_fix(project_root: &Path, path: &Path, ecosystem: &str, name: &str, purl: Option<&str>, version: &str) -> Result<FixResult> {
+    let canonical = match resolve_for_fix(project_root, path)? {
+        Ok(c) => c,
+        Err(reason) => return Ok(FixResult { path: path.to_string_lossy().to_string(), changed: false, skipped: vec![reason] }),
+    };
+    let (mut res, updated) = compute_fix(&canonical, ecosystem, name, purl, version)?;
+    // keep the caller-facing (discovered) path, not the canonical one
+    res.path = path.to_string_lossy().to_string();
     if let Some(u) = updated {
-        if u != content {
-            std::fs::write(path, u)?;
-            res.changed = true;
+        // TOCTOU re-check right before the write: if the file was swapped for
+        // a symlink after the containment check, refuse instead of following.
+        if std::fs::symlink_metadata(&canonical).map(|m| m.file_type().is_symlink()).unwrap_or(true) {
+            res.skipped.push(format!("{}: replaced by a symbolic link — not written", path.display()));
+            return Ok(res);
         }
+        std::fs::write(&canonical, u)?;
+        res.changed = true;
     }
+    Ok(res)
+}
+
+/// Compute the fix for one manifest WITHOUT writing anything (the M-02
+/// preview): `changed` marks the files that would be edited and `skipped`
+/// carries the same manual hints and containment skips as `apply_fix`.
+/// Reading the file is necessary to know whether it would change; the file is
+/// never written and a symlinked/outside-project path is skipped like in
+/// `apply_fix`.
+pub fn preview_fix(project_root: &Path, path: &Path, ecosystem: &str, name: &str, purl: Option<&str>, version: &str) -> Result<FixResult> {
+    let canonical = match resolve_for_fix(project_root, path)? {
+        Ok(c) => c,
+        Err(reason) => return Ok(FixResult { path: path.to_string_lossy().to_string(), changed: false, skipped: vec![reason] }),
+    };
+    let (mut res, _) = compute_fix(&canonical, ecosystem, name, purl, version)?;
+    res.path = path.to_string_lossy().to_string();
     Ok(res)
 }
 
@@ -281,7 +354,7 @@ mod tests {
             let p = dir.join(fname);
             std::fs::write(&p, content).unwrap();
             assert!(is_auto_fixable(&p, eco), "is_auto_fixable should accept {fname} ({eco})");
-            let r = apply_fix(&p, eco, name, None, fixver).unwrap();
+            let r = apply_fix(&dir, &p, eco, name, None, fixver).unwrap();
             assert!(r.changed, "apply_fix should change {fname} ({eco})");
             let _ = std::fs::remove_file(&p);
         }
@@ -289,7 +362,7 @@ mod tests {
             let p = dir.join(fname);
             std::fs::write(&p, "placeholder\n").unwrap();
             assert!(!is_auto_fixable(&p, eco), "is_auto_fixable must reject {fname} ({eco})");
-            let r = apply_fix(&p, eco, "whatever", None, "9.9.9").unwrap();
+            let r = apply_fix(&dir, &p, eco, "whatever", None, "9.9.9").unwrap();
             assert!(!r.changed, "apply_fix must not change {fname} ({eco})");
             assert_eq!(r.skipped, manual_hint(&p).into_iter().collect::<Vec<_>>(), "manual_hint must mirror apply_fix's skipped hints for {fname} ({eco})");
             let _ = std::fs::remove_file(&p);
@@ -305,11 +378,14 @@ mod fix_chain {
 
     #[test]
     fn apply_fix_on_missing_file_is_a_clean_error() {
+        let dir = std::env::temp_dir().join(format!("ephemora-fix-missing-root-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
         let p = std::env::temp_dir().join(format!("ephemora-fix-missing-{}", uuid::Uuid::new_v4()));
-        let err = apply_fix(&p, "npm", "lodash", None, "4.17.21").unwrap_err();
+        let err = apply_fix(&dir, &p, "npm", "lodash", None, "4.17.21").unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("os error 2") || msg.contains("No such file"), "unexpected error: {msg}");
         assert!(!p.exists(), "no file must be created by a failed fix");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -324,10 +400,10 @@ mod fix_chain {
         for (fname, eco, content, name, ver) in cases {
             let p = dir.join(fname);
             std::fs::write(&p, content).unwrap();
-            let r1 = apply_fix(&p, eco, name, None, ver).unwrap();
+            let r1 = apply_fix(&dir, &p, eco, name, None, ver).unwrap();
             assert!(r1.changed, "first fix must change {fname}");
             let after1 = std::fs::read_to_string(&p).unwrap();
-            let r2 = apply_fix(&p, eco, name, None, ver).unwrap();
+            let r2 = apply_fix(&dir, &p, eco, name, None, ver).unwrap();
             assert!(!r2.changed, "second identical fix must not rewrite {fname}");
             assert_eq!(std::fs::read_to_string(&p).unwrap(), after1, "{fname} must be byte-identical after the second fix");
             let _ = std::fs::remove_file(&p);
@@ -341,15 +417,100 @@ mod fix_chain {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("package-lock.json");
         std::fs::write(&p, "{ not json at all").unwrap();
-        let r = apply_fix(&p, "npm", "lodash", None, "4.17.21").unwrap();
+        let r = apply_fix(&dir, &p, "npm", "lodash", None, "4.17.21").unwrap();
         assert!(!r.changed, "a corrupt lockfile must not be rewritten");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "{ not json at all");
         // composer.lock with broken JSON: same — clean None path, no panic, no write
         let p2 = dir.join("composer.lock");
         std::fs::write(&p2, "}}garbage{{").unwrap();
-        let r2 = apply_fix(&p2, "composer", "foo/bar", None, "1.0.1").unwrap();
+        let r2 = apply_fix(&dir, &p2, "composer", "foo/bar", None, "1.0.1").unwrap();
         assert!(!r2.changed);
         assert_eq!(std::fs::read_to_string(&p2).unwrap(), "}}garbage{{");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// M-01 regression checklist: symlink traversal and project-folder containment.
+/// A lockfile outside the project folder — reachable directly, via a symlinked
+/// file or via a symlinked directory — must be reported as skipped and never
+/// read or written; `preview_fix` additionally never writes anything.
+#[cfg(test)]
+mod containment {
+    use super::*;
+
+    const OLD_LOCK: &str = r#"{"name":"o","lockfileVersion":3,"packages":{"node_modules/lodash":{"version":"4.17.20","integrity":"sha512-x"}}}"#;
+
+    #[test]
+    fn apply_fix_refuses_file_outside_project_root() {
+        let outside = tempfile::tempdir().unwrap();
+        let outside_lock = outside.path().join("package-lock.json");
+        std::fs::write(&outside_lock, OLD_LOCK).unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let r = apply_fix(project.path(), &outside_lock, "npm", "lodash", None, "4.17.21").unwrap();
+        assert!(!r.changed, "a manifest outside the project root must not be written");
+        assert!(r.skipped.iter().any(|s| s.contains("outside the project folder")), "skip reason must be recorded: {:?}", r.skipped);
+        assert_eq!(std::fs::read_to_string(&outside_lock).unwrap(), OLD_LOCK, "outside lockfile must be byte-identical");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_fix_refuses_symlinked_lockfile() {
+        let outside = tempfile::tempdir().unwrap();
+        let outside_lock = outside.path().join("package-lock.json");
+        std::fs::write(&outside_lock, OLD_LOCK).unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&outside_lock, project.path().join("package-lock.json")).unwrap();
+        let r = apply_fix(project.path(), &project.path().join("package-lock.json"), "npm", "lodash", None, "4.17.21").unwrap();
+        assert!(!r.changed, "a symlinked lockfile must not be followed");
+        assert!(r.skipped.iter().any(|s| s.contains("symbolic link")), "skip reason must be recorded: {:?}", r.skipped);
+        assert_eq!(std::fs::read_to_string(&outside_lock).unwrap(), OLD_LOCK, "the link target must be untouched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_fix_refuses_lockfile_behind_symlinked_directory() {
+        // the audit repro: project/escape -> /elsewhere with a lockfile inside
+        let outside = tempfile::tempdir().unwrap();
+        let outside_lock = outside.path().join("package-lock.json");
+        std::fs::write(&outside_lock, OLD_LOCK).unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), project.path().join("escape")).unwrap();
+        let via_escape = project.path().join("escape").join("package-lock.json");
+        let r = apply_fix(project.path(), &via_escape, "npm", "lodash", None, "4.17.21").unwrap();
+        assert!(!r.changed);
+        assert!(r.skipped.iter().any(|s| s.contains("outside the project folder")), "{:?}", r.skipped);
+        assert_eq!(std::fs::read_to_string(&outside_lock).unwrap(), OLD_LOCK);
+    }
+
+    #[test]
+    fn preview_fix_reports_the_change_but_never_writes() {
+        let project = tempfile::tempdir().unwrap();
+        let lock = project.path().join("package-lock.json");
+        std::fs::write(&lock, OLD_LOCK).unwrap();
+        let r = preview_fix(project.path(), &lock, "npm", "lodash", None, "4.17.21").unwrap();
+        assert!(r.changed, "preview must report the file that WOULD change");
+        assert!(r.skipped.is_empty(), "no skips expected: {:?}", r.skipped);
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), OLD_LOCK, "preview must not write the lockfile");
+        // same for a file the fixer cannot change: preview reports manual hints, no write
+        let pj = project.path().join("package.json");
+        std::fs::write(&pj, r#"{"dependencies":{"lodash":"^4.17.20"}}"#).unwrap();
+        let r2 = preview_fix(project.path(), &pj, "npm", "lodash", None, "4.17.21").unwrap();
+        assert!(!r2.changed);
+        assert_eq!(r2.skipped, manual_hint(&pj).into_iter().collect::<Vec<_>>());
+        assert_eq!(std::fs::read_to_string(&pj).unwrap(), r#"{"dependencies":{"lodash":"^4.17.20"}}"#);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_fix_skips_outside_and_symlinked_files_without_reading_them_in() {
+        let outside = tempfile::tempdir().unwrap();
+        let outside_lock = outside.path().join("package-lock.json");
+        std::fs::write(&outside_lock, OLD_LOCK).unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&outside_lock, project.path().join("package-lock.json")).unwrap();
+        let r = preview_fix(project.path(), &project.path().join("package-lock.json"), "npm", "lodash", None, "4.17.21").unwrap();
+        assert!(!r.changed, "a symlinked lockfile must not be offered as a change");
+        assert!(r.skipped.iter().any(|s| s.contains("symbolic link")));
+        assert_eq!(std::fs::read_to_string(&outside_lock).unwrap(), OLD_LOCK);
     }
 }

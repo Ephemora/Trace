@@ -113,7 +113,9 @@ export interface GraphNode { id: string; type: "project" | "component" | "cve"; 
 export interface GraphEdge { id: string; source: string; target: string; kind: string; data?: Record<string, any> }
 export interface Graph { project_id: string; nodes: GraphNode[]; edges: GraphEdge[]; note: string }
 export interface LogEntry { id: number; ts: string; level: string; message: string }
-export interface FixResult { version: string; updated_files: string[]; skipped: string[]; command: string; manual: boolean; dry_run: boolean }
+// POST /components/{id}/fix — apply gate: `applied`/`dry_run` tell whether
+// lockfiles were actually edited (apply: true) or only proposed (preview).
+export interface FixResult { version: string; updated_files: string[]; skipped: string[]; command: string; manual: boolean; dry_run: boolean; applied: boolean }
 export type RemediationEventRow = [FindingEvent, string, string]
 export interface TaskDetail extends RemediationTask { events?: FindingEvent[] }
 

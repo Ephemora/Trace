@@ -549,9 +549,15 @@ export function ComponentPage({ projectId, id }: { projectId: string; id: string
   const { component: c, findings, depends_on, required_by } = data;
   const outdated = isOutdated(c);
 
-  const runFix = async () => {
+  const runFix = async (apply: boolean) => {
     setBusy(true);
-    try { const r = await api.componentFix(id, {}); setResult(r); if (r.updated_files.length) toast(r.updated_files.length > 1 ? t("assets.toastUpdatedFilesMany", { n: r.updated_files.length, name: c.name, version: r.version ?? "" }) : t("assets.toastUpdatedFilesOne", { name: c.name, version: r.version ?? "" }), "ok"); }
+    try {
+      // Apply gate (M-02): "Prepare the update" is a preview and writes nothing;
+      // only the explicit Apply in the preview result edits lockfiles.
+      const r = await api.componentFix(id, { apply });
+      setResult(r);
+      if (apply && r.updated_files.length) toast(r.updated_files.length > 1 ? t("assets.toastUpdatedFilesMany", { n: r.updated_files.length, name: c.name, version: r.version ?? "" }) : t("assets.toastUpdatedFilesOne", { name: c.name, version: r.version ?? "" }), "ok");
+    }
     catch (e: any) { toast(e.message ?? t("assets.toastFixFailed"), "error"); }
     finally { setBusy(false); }
   };
@@ -601,8 +607,27 @@ export function ComponentPage({ projectId, id }: { projectId: string; id: string
             {findings.some((f) => f.fix_versions.some((v) => v !== "*")) ? (
               <>
                 <p style={{ fontSize: 13, color: "var(--ink-2)", margin: "0 0 10px" }}>{t("assets.updatePara")}</p>
-                <Button variant="primary" icon={<Play />} busy={busy} onClick={runFix}>{t("assets.prepareUpdate")}</Button>
+                <Button variant="primary" icon={<Play />} busy={busy} onClick={() => runFix(false)}>{t("assets.prepareUpdate")}</Button>
                 {result ? (
+                  !result.applied ? (
+                    // Preview (M-02 apply gate): what WOULD change, nothing written yet.
+                    <div className="box quiet" style={{ marginTop: 12 }}>
+                      <div className="box-k">{t("assets.previewTitle")}</div>
+                      {result.updated_files.length ? (
+                        <div style={{ marginTop: 6 }}>
+                          <div style={{ fontSize: 12.5, marginBottom: 4 }}>{t("assets.previewWouldEdit")}</div>
+                          {result.updated_files.map((f: string) => <div key={f} className="mono" style={{ fontSize: 11.5, wordBreak: "break-all" }}>{f}</div>)}
+                        </div>
+                      ) : (
+                        <div className="muted" style={{ fontSize: 12.5, marginTop: 6 }}>{t("assets.previewNoEdit")}</div>
+                      )}
+                      <div style={{ marginTop: 8 }}><CodeLine command={result.command} /></div>
+                      {result.skipped?.length ? <div className="muted" style={{ fontSize: 12, marginTop: 8 }}>{t("assets.manualSteps")}<ul className="prose" style={{ margin: "4px 0 0", paddingLeft: 16 }}>{result.skipped.map((s: string, i: number) => <li key={i}>{s}</li>)}</ul></div> : null}
+                      <div style={{ marginTop: 10 }}>
+                        <Button variant="primary" icon={<Play />} busy={busy} onClick={() => runFix(true)}>{t("assets.applyNow")}</Button>
+                      </div>
+                    </div>
+                  ) : (
                   <div style={{ marginTop: 12 }}>
                     {result.updated_files.length ? (
                       <div className="box ok">
@@ -619,6 +644,7 @@ export function ComponentPage({ projectId, id }: { projectId: string; id: string
                       </div>
                     )}
                   </div>
+                  )
                 ) : null}
               </>
             ) : (

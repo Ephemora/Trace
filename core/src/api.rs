@@ -1238,27 +1238,69 @@ fn component_neighbors(c: &rusqlite::Connection, comp: &crate::models::Component
 }
 
 #[derive(Deserialize, Default)]
-struct FixBody { version: Option<String>, command: Option<String> }
+struct FixBody { version: Option<String>, apply: Option<bool> }
 
+/// POST /components/{id}/fix — compute the fix for one component.
+///
+/// M-02 apply gate: without `apply: true` in the body this is a pure preview —
+/// nothing is written, and the response lists the files that WOULD change
+/// (`updated_files`), the command and the manual hints, with `dry_run: true`
+/// and `applied: false`. Only `apply: true` edits lockfiles.
+///
+/// M-01 path containment: the project root is canonicalized once and every
+/// fix (preview or apply) resolves its manifest against that canonical folder;
+/// symlinked or outside-project files are reported in `skipped`, never written.
+///
+/// Version rule: a client-supplied `version` must parse as a semantic version
+/// AND be a real upgrade over the installed version — downgrades and free
+/// strings are rejected with 400. Without `version`, the smallest recorded fix
+/// version that upgrades the installed one is used (same rule as the CLI).
 async fn component_fix(State(st): State<AppState>, Path(id): Path<String>, Json(b): Json<FixBody>) -> ApiResult {
     let Some((comp, findings)) = crate::projects::component_detail(&st.db, &id)? else { return Err(ApiError(StatusCode::NOT_FOUND, "component not found".into())); };
-    let mut version = b.version.clone();
-    if version.is_none() {
-        let mut vs: Vec<String> = findings.iter().filter_map(|f| f.fix_versions.iter().find(|v| *v != "*").cloned()).collect();
-        vs.sort_by(|a, b| crate::version::compare(a, b));
-        version = vs.last().cloned();
-    }
-    let Some(version) = version else { return Err(bad("No fix version is recorded for this component. Check the vendor advisory.")); };
+    let version = match b.version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => {
+            if !crate::version::is_semver(v) {
+                return Err(bad(format!("Invalid version \"{v}\": it must be a semantic version like 4.17.21 — free text is never written into lockfiles.")));
+            }
+            if let Some(installed) = comp.version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if crate::version::compare(v, installed) == std::cmp::Ordering::Less {
+                    return Err(bad(format!("Refusing downgrade: {v} is older than the installed {installed}.")));
+                }
+            }
+            v.to_string()
+        }
+        None => {
+            let installed = comp.version.clone().unwrap_or_default();
+            let mut vs: Vec<String> = findings.iter().flat_map(|f| f.fix_versions.iter().cloned()).filter(|v| v != "*" && !v.trim().is_empty()).collect();
+            vs.sort_by(|a, b| crate::version::compare(a, b));
+            vs.dedup();
+            let pick = if installed.trim().is_empty() {
+                vs.first().cloned() // no installed version recorded: smallest recorded fix
+            } else {
+                vs.iter().find(|v| crate::version::compare(v, &installed) == std::cmp::Ordering::Greater).cloned()
+            };
+            let Some(v) = pick else { return Err(bad("No fix version is recorded for this component that upgrades the installed one. Check the vendor advisory.")); };
+            v
+        }
+    };
     let root = {
         let c = st.db.lock();
         c.query_row("SELECT local_path FROM projects WHERE id = ?1", rusqlite::params![comp.project_id], |r| r.get::<_, Option<String>>(0)).ok().flatten()
     };
-    let root = root.filter(|r| std::path::Path::new(r).is_dir());
+    // M-01: canonicalize the project root once — the walk below only ever sees
+    // paths under the canonical folder, and every fix re-checks containment.
+    let root = root.filter(|r| std::path::Path::new(r).is_dir()).and_then(|r| std::fs::canonicalize(r).ok());
+    let apply = b.apply.unwrap_or(false);
     let mut updated_files: Vec<String> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     if let Some(root) = &root {
-        for m in crate::scan::find_manifests(std::path::Path::new(root)) {
-            if let Ok(res) = crate::fixers::apply_fix(&m, &comp.ecosystem, &comp.name, comp.purl.as_deref(), &version) {
+        for m in crate::scan::find_manifests(root) {
+            let res = if apply {
+                crate::fixers::apply_fix(root, &m, &comp.ecosystem, &comp.name, comp.purl.as_deref(), &version)
+            } else {
+                crate::fixers::preview_fix(root, &m, &comp.ecosystem, &comp.name, comp.purl.as_deref(), &version)
+            };
+            if let Ok(res) = res {
                 if res.changed { updated_files.push(res.path); }
                 for s in res.skipped { skipped.push(s); }
             }
@@ -1271,7 +1313,7 @@ async fn component_fix(State(st): State<AppState>, Path(id): Path<String>, Json(
         "go" => format!("go get {}@{}", comp.name, version),
         _ => format!("Update {} to {}", comp.name, version),
     };
-    ok(json!({"version": version, "updated_files": updated_files, "skipped": skipped, "command": command, "manual": updated_files.is_empty(), "dry_run": b.command.is_some()}))
+    ok(json!({"version": version, "updated_files": updated_files, "skipped": skipped, "command": command, "manual": updated_files.is_empty(), "dry_run": !apply, "applied": apply}))
 }
 
 // ---------------- findings ----------------
@@ -1351,23 +1393,57 @@ async fn finding_ai_advise(State(st): State<AppState>, Path(id): Path<String>, J
 #[serde(default)]
 struct AiTestBody { base_url: Option<String>, model: Option<String>, api_key: Option<String> }
 
+/// M-03: loopback hosts the connection test may probe over plain http while
+/// `ai_enabled` is false — the local model servers (Ollama, LM Studio, …).
+/// IPv6 hosts arrive bracketed ("[::1]") from the URL parser.
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1")
+}
+
+/// M-03 target gate for the connection test: https to any host, and plain
+/// http only on the loopback interface — unless the user has explicitly
+/// enabled the AI (`ai_enabled`), which also unlocks remote http targets.
+/// Every other scheme is refused. This keeps the pre-enable "Test connection"
+/// button working for local servers and https cloud endpoints while the test
+/// can no longer be pointed at arbitrary machines.
+fn ai_test_target_allowed(db: &Db, base: &str) -> Result<(), String> {
+    let url = reqwest::Url::parse(base.trim()).map_err(|_| format!("Connection test refused: \"{base}\" is not a valid URL."))?;
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            let host = url.host_str().unwrap_or_default();
+            if is_loopback_host(host) { return Ok(()); }
+            if db.setting_bool("ai_enabled", false) { return Ok(()); }
+            Err("Connection test refused: plain http is only allowed for loopback hosts (127.0.0.1, localhost, ::1) unless the AI is enabled under Settings → AI. Use https for remote endpoints.".into())
+        }
+        other => Err(format!("Connection test refused: \"{other}\" is not a testable scheme — only http and https.")),
+    }
+}
+
 /// Probe an AI endpoint for the Settings → AI "Test connection" button. Tests
 /// exactly what is passed in; empty fields fall back to the stored settings (and
 /// then to the built-in Ollama default). Never echoes the API key. This route
 /// does NOT require `ai_enabled` — it is the tool to check a configuration
 /// before enabling it.
+///
+/// M-03: the probe only ever sends an `api_key` that was supplied in the
+/// request body for this test — the stored `ai_api_key` is never attached to a
+/// request-provided target — and the target URL is gated by
+/// `ai_test_target_allowed` (https anywhere, http only on loopback unless
+/// `ai_enabled`).
 async fn ai_test(State(st): State<AppState>, body: Option<Json<AiTestBody>>) -> ApiResult {
     let b = body.map(|Json(b)| b).unwrap_or_default();
-    let pick = |v: Option<&String>, setting: &str| -> String {
-        v.map(|s| s.trim()).filter(|s| !s.is_empty()).map(|s| s.to_string())
-            .unwrap_or_else(|| st.db.setting_str(setting, ""))
-    };
-    let base = pick(b.base_url.as_ref(), "ai_base_url");
+    let base = b.base_url.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()).map(|s| s.to_string())
+        .unwrap_or_else(|| st.db.setting_str("ai_base_url", ""));
     let base = if base.is_empty() { "http://127.0.0.1:11434/v1".to_string() } else { base };
-    let model = pick(b.model.as_ref(), "ai_model");
-    let key = pick(b.api_key.as_ref(), "ai_api_key");
-    let key_opt = if key.is_empty() { None } else { Some(key.as_str()) };
-    let res = crate::advisor::probe_endpoint(&base, key_opt).await;
+    let model = b.model.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()).map(|s| s.to_string())
+        .unwrap_or_else(|| st.db.setting_str("ai_model", ""));
+    ai_test_target_allowed(&st.db, &base).map_err(bad)?;
+    // M-03: only a key explicitly supplied for this test is sent as Bearer —
+    // the stored `ai_api_key` is never forwarded anywhere from this endpoint.
+    let key = b.api_key.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()).map(|s| s.to_string());
+    let res = crate::advisor::probe_endpoint(&base, key.as_deref()).await;
     let model_known = if model.is_empty() { None } else { Some(res.models.iter().any(|m| m.as_str() == model)) };
     ok(json!({
         "ok": res.ok,
@@ -1554,11 +1630,18 @@ mod fix_route_tests {
         if with_lockfile {
             std::fs::write(dir.path().join("package-lock.json"), r#"{"name":"app","lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/lodash":{"version":"4.17.20"}}}"#).unwrap();
         }
+        let comp = seed_component_in(db, dir.path(), "lodash", "4.17.20", if with_fix { Some("4.17.21") } else { None });
+        (comp, dir)
+    }
+
+    /// Register one project (local_path = `dir`) with one npm component
+    /// `name` @ `version` and one open finding carrying `fixver`.
+    fn seed_component_in(db: &Arc<Db>, dir: &std::path::Path, name: &str, version: &str, fixver: Option<&str>) -> String {
         let ts = crate::db::now();
         let p = crate::projects::create_project(db, &crate::projects::NewProject {
             name: "fix route project".into(),
             source_type: "local".into(),
-            local_path: Some(dir.path().to_string_lossy().to_string()),
+            local_path: Some(dir.to_string_lossy().to_string()),
             ..Default::default()
         })
         .unwrap();
@@ -1566,13 +1649,13 @@ mod fix_route_tests {
         let comps = vec![Component {
             id: comp_id.clone(),
             project_id: p.id.clone(),
-            name: "lodash".into(),
-            version: Some("4.17.20".into()),
+            name: name.into(),
+            version: Some(version.into()),
             ecosystem: "npm".into(),
             ..Default::default()
         }];
         crate::projects::store_inventory(db, &p.id, None, &comps, &[], Some("test")).unwrap();
-        let fixes = if with_fix { r#"["4.17.21"]"# } else { r#"[]"# };
+        let fixes = fixver.map(|v| format!("[\"{v}\"]")).unwrap_or_else(|| "[]".into());
         {
             let c = db.lock();
             c.execute(
@@ -1581,7 +1664,7 @@ mod fix_route_tests {
             )
             .unwrap();
         }
-        (comp_id, dir)
+        comp_id
     }
 
     /// A fix for a component that was never recorded (no scan ever produced it)
@@ -1622,23 +1705,120 @@ mod fix_route_tests {
         assert!(dir.path().read_dir().unwrap().next().is_none(), "no lockfile was created");
     }
 
-    /// The same fix applied twice: the first call rewrites the lockfile, the
+    /// The same fix applied twice: the first apply rewrites the lockfile, the
     /// second is a clean no-op with unchanged file content.
     #[tokio::test]
     async fn fix_twice_is_idempotent() {
         let st = test_state(None);
         let (comp, dir) = seed(&st.db, true, true);
         let app = router(st);
-        let (code1, body1) = post_fix(app.clone(), &comp, "{}").await;
+        let (code1, body1) = post_fix(app.clone(), &comp, r#"{"apply":true}"#).await;
         assert_eq!(code1, StatusCode::OK, "{body1}");
         assert_eq!(body1["updated_files"].as_array().map(|a| a.len()), Some(1), "{body1}");
         let lockfile = dir.path().join("package-lock.json");
         let after_first = std::fs::read_to_string(&lockfile).unwrap();
         assert!(after_first.contains("4.17.21"));
-        let (code2, body2) = post_fix(app, &comp, "{}").await;
+        let (code2, body2) = post_fix(app, &comp, r#"{"apply":true}"#).await;
         assert_eq!(code2, StatusCode::OK, "{body2}");
         assert_eq!(body2["updated_files"], json!([]), "second fix must not rewrite");
         assert_eq!(std::fs::read_to_string(&lockfile).unwrap(), after_first, "file byte-identical after second fix");
+    }
+
+    /// M-02 apply gate: without `apply` (or with `apply: false`) the route is a
+    /// pure preview — it names the lockfile that WOULD change, reports
+    /// dry_run/applied accordingly, and writes nothing.
+    #[tokio::test]
+    async fn fix_preview_writes_nothing_and_lists_files_that_would_change() {
+        let st = test_state(None);
+        let (comp, dir) = seed(&st.db, true, true);
+        let lockfile = dir.path().join("package-lock.json");
+        let before = std::fs::read_to_string(&lockfile).unwrap();
+        let app = router(st);
+        for body in ["{}", r#"{"apply":false}"#] {
+            let (code, body) = post_fix(app.clone(), &comp, body).await;
+            assert_eq!(code, StatusCode::OK, "{body}");
+            assert_eq!(body["applied"], json!(false), "preview must report applied=false: {body}");
+            assert_eq!(body["dry_run"], json!(true), "preview must report dry_run=true: {body}");
+            assert_eq!(body["version"], json!("4.17.21"));
+            let files = body["updated_files"].as_array().expect("updated_files array");
+            assert_eq!(files.len(), 1, "preview must name the file that would change: {body}");
+            assert!(files[0].as_str().unwrap().ends_with("package-lock.json"), "{body}");
+            assert_eq!(std::fs::read_to_string(&lockfile).unwrap(), before, "preview must not write the lockfile");
+        }
+    }
+
+    /// M-02: `apply: true` is the only way the route writes — the lockfile is
+    /// rewritten in place and the response reports the applied state.
+    #[tokio::test]
+    async fn fix_apply_true_writes_the_lockfile() {
+        let st = test_state(None);
+        let (comp, dir) = seed(&st.db, true, true);
+        let lockfile = dir.path().join("package-lock.json");
+        let app = router(st);
+        let (code, body) = post_fix(app, &comp, r#"{"apply":true}"#).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["applied"], json!(true));
+        assert_eq!(body["dry_run"], json!(false));
+        assert_eq!(body["updated_files"].as_array().map(|a| a.len()), Some(1), "{body}");
+        let after = std::fs::read_to_string(&lockfile).unwrap();
+        assert!(after.contains("4.17.21"), "apply must write the fixed version: {after}");
+        assert!(!after.contains("4.17.20"));
+    }
+
+    /// M-02 version validation: a client-supplied version must be a semantic
+    /// version and a real upgrade — downgrades and free strings are 400s and
+    /// never touch the lockfile.
+    #[tokio::test]
+    async fn fix_rejects_downgrades_and_non_semver_versions() {
+        let st = test_state(None);
+        let (comp, dir) = seed(&st.db, true, true);
+        let lockfile = dir.path().join("package-lock.json");
+        let before = std::fs::read_to_string(&lockfile).unwrap();
+        let app = router(st);
+        for (payload, expect) in [
+            (r#"{"version":"4.17.19","apply":true}"#, "downgrade"),
+            (r#"{"version":"0.0.0-not-from-advisory","apply":true}"#, "downgrade"), // valid semver, but older than installed
+            (r#"{"version":"not-a-version","apply":true}"#, "semantic version"),
+            (r#"{"version":"latest","apply":true}"#, "semantic version"),
+            (r#"{"version":"1.2.3; rm -rf /","apply":true}"#, "semantic version"),
+        ] {
+            let (code, body) = post_fix(app.clone(), &comp, payload).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{payload} must be rejected: {body}");
+            let msg = body["error"].as_str().unwrap_or_default();
+            assert!(msg.contains(expect), "{payload}: expected {expect:?} in {msg:?}");
+        }
+        assert_eq!(std::fs::read_to_string(&lockfile).unwrap(), before, "rejected versions must never touch the lockfile");
+        // a real upgrade supplied by the client is still honored on apply
+        let (code, body) = post_fix(app, &comp, r#"{"version":"4.17.21","apply":true}"#).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert!(std::fs::read_to_string(&lockfile).unwrap().contains("4.17.21"));
+    }
+
+    /// M-01 regression (audit repro): a project containing a symlink to a
+    /// directory outside the project folder — whose lockfile pins another
+    /// package — must not get that outside lockfile written, even on apply.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn fix_never_reaches_outside_project_via_symlink() {
+        let outside = tempfile::tempdir().unwrap();
+        let outside_lock = outside.path().join("package-lock.json");
+        const OUTSIDE_BEFORE: &str = r#"{"name":"outside","lockfileVersion":3,"packages":{"node_modules/left-pad":{"version":"1.3.0"}}}"#;
+        std::fs::write(&outside_lock, OUTSIDE_BEFORE).unwrap();
+
+        let st = test_state(None);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("package-lock.json"), r#"{"name":"app","lockfileVersion":3,"packages":{"node_modules/lodash":{"version":"4.17.20"}}}"#).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("escape")).unwrap();
+        // the component only reachable through the symlink, as the old walk
+        // would have inventoried it
+        let comp = seed_component_in(&st.db, dir.path(), "left-pad", "1.3.0", Some("1.3.1"));
+        let app = router(st);
+        let (code, body) = post_fix(app, &comp, r#"{"apply":true}"#).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["updated_files"], json!([]), "the outside lockfile must not be rewritten: {body}");
+        assert_eq!(std::fs::read_to_string(&outside_lock).unwrap(), OUTSIDE_BEFORE, "the lockfile outside the project folder must be byte-identical");
+        // the project's own lockfile is equally untouched (left-pad is not in it)
+        assert!(std::fs::read_to_string(dir.path().join("package-lock.json")).unwrap().contains("4.17.20"));
     }
 }
 
@@ -1702,5 +1882,146 @@ mod sync_route_tests {
         // Let the spawned (fast-failing) sync finish so end() runs before the test process ends.
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert!(!eng.active_tasks().await.iter().any(|k| k == "source:sync-test"), "flag must be released after the sync");
+    }
+}
+
+/// Checklist: POST /api/ai/test must never forward the stored `ai_api_key`
+/// (only a key from the request body) and must gate the target URL
+/// (https anywhere; plain http only on loopback unless `ai_enabled`) — M-03.
+#[cfg(test)]
+mod ai_test_route_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    fn test_state(token: Option<&str>) -> AppState {
+        let dir = std::env::temp_dir().join(format!("ephemora-api-aitest-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Db::open(&dir.join("trace.db")).unwrap());
+        AppState { db, engine: None, token: token.map(|t| t.to_string()) }
+    }
+
+    async fn post_ai_test(app: axum::Router, body: &str) -> (axum::http::StatusCode, Value) {
+        let res = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/ai/test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let code = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        (code, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    /// The target gate in isolation: https everywhere, plain http only on
+    /// loopback (127.0.0.1 / localhost / ::1) while `ai_enabled` is false;
+    /// with `ai_enabled` remote http is allowed too; other schemes never.
+    #[test]
+    fn ai_test_target_gate_allows_https_and_loopback_http_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        assert!(ai_test_target_allowed(&db, "https://api.openai.com/v1").is_ok(), "https must be testable without ai_enabled (cloud presets)");
+        assert!(ai_test_target_allowed(&db, "http://127.0.0.1:11434/v1").is_ok(), "loopback http (Ollama default) must be testable");
+        assert!(ai_test_target_allowed(&db, "http://LOCALHOST:1234/v1").is_ok(), "localhost is loopback, case-insensitive");
+        assert!(ai_test_target_allowed(&db, "http://[::1]:8080/v1").is_ok(), "::1 is loopback");
+        assert!(ai_test_target_allowed(&db, "http://203.0.113.7:8080/v1").is_err(), "remote plain http must be refused without ai_enabled");
+        assert!(ai_test_target_allowed(&db, "http://intranet.example/v1").is_err(), "remote plain http must be refused without ai_enabled");
+        assert!(ai_test_target_allowed(&db, "file:///etc/passwd").is_err(), "non-http(s) schemes must be refused");
+        assert!(ai_test_target_allowed(&db, "ftp://host").is_err(), "non-http(s) schemes must be refused");
+        assert!(ai_test_target_allowed(&db, "not a url at all").is_err(), "garbage must be refused");
+        db.set_setting("ai_enabled", &json!(true)).unwrap();
+        assert!(ai_test_target_allowed(&db, "http://203.0.113.7:8080/v1").is_ok(), "ai_enabled unlocks remote http");
+        assert!(ai_test_target_allowed(&db, "ftp://host").is_err(), "ai_enabled must not unlock non-http(s) schemes");
+    }
+
+    /// A tiny one-shot HTTP listener that captures the Authorization header of
+    /// the first request it receives and answers with a minimal /models list.
+    fn capture_listener() -> (u16, Arc<std::sync::Mutex<Option<String>>>, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+        let captured2 = captured.clone();
+        let handle = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            // read until the end of the request headers (no request body expected)
+            loop {
+                let n = sock.read(&mut chunk).unwrap_or(0);
+                if n == 0 { break; }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 64 * 1024 { break; }
+            }
+            let req = String::from_utf8_lossy(&buf).to_string();
+            let auth = req.lines().find(|l| l.to_ascii_lowercase().starts_with("authorization:")).map(|l| l.trim().to_string());
+            *captured2.lock().unwrap() = auth;
+            let body = br#"{"data":[{"id":"test-model"}]}"#;
+            let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
+            let _ = sock.write_all(body);
+        });
+        (port, captured, handle)
+    }
+
+    /// M-03 core regression: with a STORED `ai_api_key` in the settings, the
+    /// probe must send only the key supplied in the request body — the stored
+    /// one must never leave the machine via /ai/test.
+    #[tokio::test]
+    async fn ai_test_sends_only_the_body_supplied_key_never_the_stored_one() {
+        let st = test_state(None);
+        st.db.set_setting("ai_api_key", &json!("stored-secret-9876")).unwrap();
+        let (port, captured, server) = capture_listener();
+        let app = router(st);
+        let (code, body) = post_ai_test(app, &format!(r#"{{"base_url":"http://127.0.0.1:{port}/v1","api_key":"body-supplied-key"}}"#)).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], json!(true), "the loopback http probe must be allowed without ai_enabled: {body}");
+        assert_eq!(body["models"], json!(["test-model"]), "{body}");
+        server.join().unwrap();
+        let auth = captured.lock().unwrap().clone().expect("the probe must have sent a request");
+        assert_eq!(auth.to_ascii_lowercase(), "authorization: bearer body-supplied-key", "only the body-supplied key may be sent as Bearer");
+        assert!(!auth.contains("stored-secret"), "the stored ai_api_key must never be sent: {auth}");
+    }
+
+    /// M-03: without `ai_enabled` the test refuses non-loopback plain http
+    /// targets (and never probes them) — the audit's SSRF vector.
+    #[tokio::test]
+    async fn ai_test_refuses_remote_plain_http_without_ai_enabled() {
+        let st = test_state(None);
+        st.db.set_setting("ai_api_key", &json!("stored-secret-9876")).unwrap();
+        let app = router(st);
+        for target in ["http://203.0.113.7:8080/v1", "http://intranet.example/v1", "file:///etc/passwd"] {
+            let (code, body) = post_ai_test(app.clone(), &format!(r#"{{"base_url":"{target}"}}"#)).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{target} must be refused: {body}");
+            let msg = body["error"].as_str().unwrap_or_default();
+            assert!(msg.contains("refused"), "{target}: clear refusal expected, got {msg:?}");
+        }
+        // the advise path keeps its 400-without-ai_enabled behaviour (covered in
+        // ai_advise_without_configuration_is_400_with_clear_text) — this route's
+        // gate must not have changed that.
+    }
+
+    /// M-03: with `ai_enabled` a remote plain http target may be probed (the
+    /// user explicitly turned the AI on), and a stored key still never rides along.
+    #[tokio::test]
+    async fn ai_test_allows_remote_http_when_ai_enabled_and_still_never_sends_stored_key() {
+        let st = test_state(None);
+        st.db.set_setting("ai_enabled", &json!(true)).unwrap();
+        st.db.set_setting("ai_api_key", &json!("stored-secret-9876")).unwrap();
+        let (port, captured, server) = capture_listener();
+        let app = router(st);
+        let (code, body) = post_ai_test(app, &format!(r#"{{"base_url":"http://127.0.0.1:{port}/v1","api_key":"typed-key"}}"#)).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], json!(true), "{body}");
+        server.join().unwrap();
+        let auth = captured.lock().unwrap().clone().unwrap_or_default();
+        assert_eq!(auth.to_ascii_lowercase(), "authorization: bearer typed-key");
+        assert!(!auth.contains("stored-secret"));
     }
 }

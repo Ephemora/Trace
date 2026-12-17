@@ -62,15 +62,6 @@ export function apiToken(): string | null {
   return null;
 }
 
-/** Desktop shell bridge asked for the token (async, Tauri only). */
-export async function initTokenFromShell(cmd: (c: string) => Promise<string>): Promise<void> {
-  if (apiToken()) return;
-  try {
-    const t = await cmd("shell_api_token");
-    if (t) { memoryToken = t; tokenListener?.(); }
-  } catch { /* not in shell */ }
-}
-
 export function isShell(): boolean {
   return typeof window !== "undefined" && (!!window.__EPHEMORA_SHELL__ || !!window.__TAURI_INTERNALS__);
 }
@@ -254,7 +245,10 @@ export const api = {
 
   components: (p: Record<string, unknown>) => request<{ items: Component[]; total: number }>("GET", `/components${qs(p)}`),
   component: (id: string) => request<ComponentDetail>("GET", `/components/${id}`),
-  componentFix: (id: string, body: { version?: string; command?: string }) => request<FixResult>("POST", `/components/${id}/fix`, body),
+  /** POST /components/{id}/fix. Apply gate (security): `apply: true` is the only
+   *  way lockfiles get edited — without it the endpoint answers with a preview
+   *  (files that would change, command, manual hints) and writes nothing. */
+  componentFix: (id: string, body: { version?: string; apply?: boolean }) => request<FixResult>("POST", `/components/${id}/fix`, body),
 
   findings: (p: Record<string, unknown>) => request<Finding[]>("GET", `/findings${qs(p)}`),
   finding: (id: string) => request<FindingDetail>("GET", `/findings/${id}`),
@@ -266,7 +260,9 @@ export const api = {
   /** Manual one-shot AI request: prompt is one of impact | plan | ticket, optional free-form extra context. */
   aiAdvise: (id: string, prompt: AiPrompt, text?: string) => request<AiAdvise>("POST", `/findings/${id}/ai-advise`, { prompt, text }),
   /** Probe an AI model server: POST /ai/test. Empty fields are omitted, so the engine
-   *  tests the stored settings; api_key is write-only and never returned. Needs no ai_enabled. */
+   *  tests the stored base URL/model; the API key sent as Bearer is ONLY the one
+   *  passed here in the body — the stored ai_api_key is never used by this endpoint.
+   *  Needs no ai_enabled; without it only https targets and plain-http loopback are allowed. */
   aiTest: (input?: { base_url?: string; model?: string; api_key?: string }) => {
     const body: Record<string, string> = {};
     if (input?.base_url?.trim()) body.base_url = input.base_url.trim();

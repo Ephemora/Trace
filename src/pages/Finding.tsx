@@ -87,7 +87,7 @@ export function FindingPage({ id }: { id: string }) {
     } catch (e: any) { setVerifyState("idle"); toast(e.message ?? t("fd.toastVerifyFailed"), "error"); }
   };
 
-  const startFixFlow = async () => {
+  const startFixFlow = async (apply: boolean) => {
     // mark in progress, then attempt the automatic update if a fix version is known
     if (!fixVer.length) {
       await patch({ status: "in_progress" }, t("fd.toastInProgress"));
@@ -96,10 +96,16 @@ export function FindingPage({ id }: { id: string }) {
     }
     setFixBusy(true);
     try {
-      await api.findingUpdate(id, { status: "in_progress" });
-      const r = await api.componentFix(f.component_id, { version: targetVer || fixVer[fixVer.length - 1] });
-      setFixResult(r); reload(); bump();
-      if (r.updated_files.length) toast(t("fd.toastUpdatedFiles", { name: f.component_name, v: r.version, n: r.updated_files.length }), "ok");
+      // Apply gate (M-02): only the explicit "Fix it for me" action edits
+      // lockfiles; the preview path ("Prepare the update command") writes
+      // nothing anywhere — not even the status bump.
+      if (apply) await api.findingUpdate(id, { status: "in_progress" });
+      const r = await api.componentFix(f.component_id, { version: targetVer || fixVer[fixVer.length - 1], apply });
+      setFixResult(r);
+      if (apply) {
+        reload(); bump();
+        if (r.updated_files.length) toast(t("fd.toastUpdatedFiles", { name: f.component_name, v: r.version, n: r.updated_files.length }), "ok");
+      }
     } catch (e: any) { toast(e.message ?? t("fd.toastFixFailed"), "error"); }
     finally { setFixBusy(false); }
   };
@@ -212,9 +218,29 @@ export function FindingPage({ id }: { id: string }) {
                     {f.component_latest && f.component_latest !== f.component_version ? <div className="muted" style={{ fontSize: 12.5, marginBottom: 8 }}>{t("fd.latestRelease", { name: f.component_name, v: f.component_latest })}</div> : null}
                     {!fixResult ? (
                       <div className="row gap-8 wrap">
-                        <Button variant="primary" icon={<Wrench />} busy={fixBusy} onClick={startFixFlow}>{t("fd.fixForMe")}</Button>
-                        <Button icon={<Terminal />} onClick={() => startFixFlow()} busy={fixBusy}>{t("fd.prepareCmd")}</Button>
+                        <Button variant="primary" icon={<Wrench />} busy={fixBusy} onClick={() => startFixFlow(true)}>{t("fd.fixForMe")}</Button>
+                        <Button icon={<Terminal />} onClick={() => startFixFlow(false)} busy={fixBusy}>{t("fd.prepareCmd")}</Button>
                         <span className="muted" style={{ fontSize: 12.5 }}>{t("fd.fixEditsHint")}</span>
+                      </div>
+                    ) : !fixResult.applied ? (
+                      // Preview (M-02 apply gate): exactly what WOULD change, nothing written yet.
+                      <div className="box quiet" style={{ marginBottom: 10 }}>
+                        <div className="box-k">{t("fd.previewTitle")}</div>
+                        {fixResult.updated_files.length ? (
+                          <div style={{ marginTop: 6 }}>
+                            <div style={{ fontSize: 12.5, marginBottom: 4 }}>{t("fd.previewWouldEdit")}</div>
+                            {fixResult.updated_files.map((p: string) => <div key={p} className="mono" style={{ fontSize: 11.5, wordBreak: "break-all" }}>{p}</div>)}
+                          </div>
+                        ) : (
+                          <div className="muted" style={{ fontSize: 12.5, marginTop: 6 }}>{t("fd.previewNoEdit")}</div>
+                        )}
+                        <div style={{ marginTop: 8 }}><CodeLine command={fixResult.command} /></div>
+                        {fixResult.skipped?.length ? <div className="muted" style={{ fontSize: 12.5, marginTop: 8 }}><b>{t("assets.manualSteps")}</b><ul className="prose" style={{ margin: "4px 0 0", paddingLeft: 16 }}>{fixResult.skipped.map((s: string, i: number) => <li key={i}>{s}</li>)}</ul></div> : null}
+                        {fixResult.manual ? <div className="muted" style={{ fontSize: 12.5, marginTop: 8 }}>{t("fd.noLockfile", { name: f.component_name })}</div> : null}
+                        <div className="row gap-8 wrap" style={{ marginTop: 10 }}>
+                          <Button variant="primary" icon={<Wrench />} busy={fixBusy} onClick={() => startFixFlow(true)}>{t("fd.applyNow")}</Button>
+                          <Button icon={<Terminal />} variant="ghost" onClick={() => setFixResult(null)}>{t("fd.showOptionsAgain")}</Button>
+                        </div>
                       </div>
                     ) : (
                       <div>

@@ -55,6 +55,11 @@ fn record_git_path(db: &Db, project_id: &str, path: &str) {
 
 /// Collect dependency manifests inside a directory (bounded depth, skipping
 /// dependency and build directories).
+///
+/// M-01: the walk never follows symbolic links. A link pointing at a directory
+/// or manifest outside the project folder is skipped entirely, so an outside
+/// lockfile is neither inventoried for scanning nor offered to the fixers —
+/// a "fix" click can therefore never rewrite files of other projects.
 pub fn find_manifests(root: &Path) -> Vec<PathBuf> {
     let skip = ["node_modules", ".git", "vendor", "target", "dist", "build", ".venv", "venv", "__pycache__", "site-packages", ".next", ".gradle", "test-fixtures"];
     let mut out = Vec::new();
@@ -64,7 +69,12 @@ pub fn find_manifests(root: &Path) -> Vec<PathBuf> {
         for e in rd.flatten() {
             let p = e.path();
             let fname = e.file_name().to_string_lossy().to_string();
-            if p.is_dir() {
+            // DirEntry::file_type() does not follow symlinks: an entry that is
+            // a link (to a directory or to a manifest) is never descended into
+            // and never inventoried.
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_symlink() { continue; }
+            if ft.is_dir() {
                 if skip.contains(&fname.as_str()) || fname.starts_with('.') && fname != "." { continue; }
                 walk(&p, depth + 1, skip, out);
             } else if crate::manifests::is_manifest(&fname) {
@@ -1005,6 +1015,42 @@ mod tests {
     }
 
     // --- local path --------------------------------------------------------
+
+    /// M-01 regression (mirrors the audit repro): a project containing a
+    /// symlink to a directory outside — and a symlink to a single manifest
+    /// file outside — must have neither of them inventoried. The outside
+    /// lockfile stays untouched; only the project's own manifests are found.
+    #[test]
+    fn find_manifests_never_follows_symlinks() {
+        let outside = tempfile::tempdir().unwrap();
+        let outside_dir = outside.path().join("elsewhere");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_lock = outside_dir.join("package-lock.json");
+        const OUTSIDE_CONTENT: &str = r#"{"name":"outside","lockfileVersion":3,"packages":{"node_modules/left-pad":{"version":"1.3.0"}}}"#;
+        std::fs::write(&outside_lock, OUTSIDE_CONTENT).unwrap();
+        let outside_req = outside.path().join("requirements.txt");
+        std::fs::write(&outside_req, "flask==2.3.2\n").unwrap();
+
+        let project_dir = tempfile::tempdir().unwrap();
+        std::fs::write(project_dir.path().join("package-lock.json"), r#"{"name":"app","lockfileVersion":3,"packages":{"node_modules/lodash":{"version":"4.17.20"}}}"#).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_dir, project_dir.path().join("escape")).unwrap();
+            std::os::unix::fs::symlink(&outside_req, project_dir.path().join("requirements.txt")).unwrap();
+        }
+
+        let found = find_manifests(project_dir.path());
+        assert!(found.iter().any(|p| p.file_name().and_then(|f| f.to_str()) == Some("package-lock.json") && p.starts_with(project_dir.path())), "the project's own lockfile must be inventoried: {found:?}");
+        assert!(found.iter().all(|p| !p.starts_with(outside.path())), "no manifest outside the project folder may be inventoried: {found:?}");
+        #[cfg(unix)]
+        {
+            assert!(found.iter().all(|p| p.components().all(|c| c.as_os_str() != "escape")), "the symlinked directory must not be walked into: {found:?}");
+            assert!(!found.iter().any(|p| p.file_name().and_then(|f| f.to_str()) == Some("requirements.txt")), "the symlinked manifest file must not be inventoried: {found:?}");
+            // and the outside files are byte-identical after the walk
+            assert_eq!(std::fs::read_to_string(&outside_lock).unwrap(), OUTSIDE_CONTENT);
+            assert_eq!(std::fs::read_to_string(&outside_req).unwrap(), "flask==2.3.2\n");
+        }
+    }
 
     #[tokio::test]
     async fn local_scan_on_vanished_path_fails_cleanly() {

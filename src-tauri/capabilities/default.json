@@ -10,7 +10,8 @@
     "core:window:allow-show",
     "core:window:allow-set-focus",
     "dialog:default",
-    "opener:default",
+    "opener:allow-open-url",
+    "opener:allow-default-urls",
     "notification:default",
     "autostart:default"
   ]
