@@ -223,15 +223,59 @@ export function GraphView({ graph, projectId }: { graph: Graph | null; projectId
   // Neighbouring labels alternate a few pixels vertically so long names don't touch.
   const labelScale = 1 / Math.max(scale, 0.05);
   const labelDy = (r: number, side: number) => ((r * scale + (side > 0 ? 11 : 5)) * side) / scale;
+  const radiusOf = (n: GraphNode) => (n.type === "project" ? RADIUS.project : n.type === "cve" ? RADIUS.cve : Math.min(14, 5 + Math.sqrt(Number(n.data.open_findings ?? 0)) * 3 + (n.data.direct ? 1.5 : 0)));
   const labelRow = new Map<string, number>();
-  const markRows = (arr: GraphNode[]) => {
-    arr.slice().sort((a, b) => {
-      const pa = pos[a.id], pb = pos[b.id];
-      return Math.atan2(pa?.y ?? 0, pa?.x ?? 0) - Math.atan2(pb?.y ?? 0, pb?.x ?? 0);
-    }).forEach((n, i) => labelRow.set(n.id, i % 2 === 0 ? 3 : 15));
-  };
-  markRows(risky);
-  markRows(cves);
+  {
+    // Label lanes with decluttering. Labels are counter-scaled (constant on
+    // screen), so in graph units they grow as you zoom out — fixed rows would
+    // collide. Walk the nodes in ring order; each label gets the first lane
+    // (default, below, above, further below, further above) whose parked label
+    // overlaps neither horizontally nor vertically. A label that fits nowhere
+    // is hidden (NaN) — its diamond stays, the name shows on hover/selection.
+    const rowGap = 13; // screen px: 10px font + breathing room
+    const laneOffsets = [0, rowGap, -rowGap, 2 * rowGap, -2 * rowGap];
+    const textOf = (n: GraphNode) => {
+      const raw = n.type === "project" ? String(n.data.label ?? "") : n.type === "cve" ? String(n.data.vuln_id ?? n.data.label ?? "") : String(n.data.name ?? n.data.label ?? "").split("\n")[0];
+      return raw.length > 21 ? raw.slice(0, 20) + "…" : raw;
+    };
+    const markRows = (arr: GraphNode[]) => {
+      const lanes = laneOffsets.map(() => ({ side: 0, x0: 0, x1: 0, y0: 0, y1: 0 }));
+      const sorted = arr.slice().sort((a, b) => {
+        const pa = pos[a.id], pb = pos[b.id];
+        return Math.atan2(pa?.y ?? 0, pa?.x ?? 0) - Math.atan2(pb?.y ?? 0, pb?.x ?? 0);
+      });
+      for (const n of sorted) {
+        const p = pos[n.id];
+        if (!p) { labelRow.set(n.id, 3); continue; }
+        const r = radiusOf(n);
+        const shown = textOf(n);
+        const dir = p.x >= 0 ? 1 : -1;
+        const inner = n.type === "component" && n.data.open_findings > 0;
+        const dxg = ((inner ? -dir : dir) * (r * scale + (n.type === "cve" ? 5 : 7))) / scale;
+        const w = shown.length * (n.type === "cve" ? 6.2 : 6.6) * labelScale;
+        const side = inner ? -dir : dir;
+        const x0 = side > 0 ? p.x + dxg : p.x + dxg - w;
+        const x1 = x0 + w;
+        const glyphH = 13 * labelScale;
+        let k = -1;
+        let placed: { x0: number; x1: number; y0: number; y1: number } | null = null;
+        for (let i = 0; i < lanes.length; i++) {
+          const l = lanes[i];
+          if (l.side !== 0 && l.side !== side) continue;
+          const row = 3 + laneOffsets[i];
+          const yMid = p.y + row / scale;
+          const cand = { x0, x1, y0: yMid - glyphH, y1: yMid + 2 };
+          const clash = l.side !== 0 && x0 < l.x1 - 2 && l.x0 < x1 - 2 && cand.y0 < l.y1 - 1 && l.y0 < cand.y1 - 1;
+          if (!clash) { k = i; placed = cand; break; }
+        }
+        if (k < 0) { labelRow.set(n.id, NaN); continue; } // declutter: hide, hover shows it
+        labelRow.set(n.id, 3 + laneOffsets[k]);
+        lanes[k] = { side, x0: placed!.x0, x1: placed!.x1, y0: placed!.y0, y1: placed!.y1 };
+      }
+    };
+    markRows(risky);
+    markRows(cves);
+  }
   // draw order: edges, then more important nodes last
   const nodes = [...comps, ...cves, ...graph.nodes.filter((n) => n.type === "project")];
   const connectedTo = (id: string) => new Set(graph.edges.filter((e) => e.source === id || e.target === id).flatMap((e) => [e.source, e.target]));
@@ -286,7 +330,7 @@ export function GraphView({ graph, projectId }: { graph: Graph | null; projectId
             {nodes.map((n) => {
               const p = pos[n.id]; if (!p) return null;
               if (onlyRisky && n.type === "component" && !n.data.open_findings) return null;
-              const r = n.type === "project" ? RADIUS.project : n.type === "cve" ? RADIUS.cve : Math.min(14, 5 + Math.sqrt(Number(n.data.open_findings ?? 0)) * 3 + (n.data.direct ? 1.5 : 0));
+              const r = radiusOf(n);
               const dim = hilite && !hilite.has(n.id);
               const isSel = selected === n.id;
               const label = n.type === "project" ? String(n.data.label ?? "") : n.type === "cve" ? String(n.data.vuln_id ?? n.data.label ?? "") : String(n.data.name ?? n.data.label ?? "").split("\n")[0];
@@ -319,7 +363,9 @@ export function GraphView({ graph, projectId }: { graph: Graph | null; projectId
                         const anchor = inner ? (dir > 0 ? "end" : "start") : (dir > 0 ? "start" : "end");
                         const maxLen = 21;
                         const shown = label.length > maxLen ? label.slice(0, maxLen - 1) + "…" : label;
-                        const row = isSel ? 3 : (labelRow.get(n.id) ?? 3);
+                        const laneRow = labelRow.get(n.id);
+                        if (!isSel && (laneRow == null || Number.isNaN(laneRow))) return null; // decluttered — hover/selection shows the name
+                        const row = isSel ? 3 : laneRow!;
                         return (
                           <text textAnchor={anchor} transform={`translate(${(dx / scale).toFixed(1)} ${(row / scale).toFixed(1)}) scale(${labelScale})`} style={{ fontSize: n.type === "cve" ? 10 : 10.5, fill: n.data.open_findings > 0 || n.type === "cve" || isSel ? "var(--ink)" : "var(--ink-2)", fontFamily: n.type === "cve" ? "var(--font-mono)" : "var(--font-sans)", fontWeight: n.type === "cve" ? 550 : n.data.open_findings > 0 ? 620 : 450, pointerEvents: "none", paintOrder: "stroke", stroke: "var(--surface)", strokeWidth: 3.6, strokeLinejoin: "round" }}>{shown}</text>
                         );

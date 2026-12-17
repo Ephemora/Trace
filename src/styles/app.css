@@ -466,13 +466,18 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .prose code { font-family: var(--font-mono); font-size: 0.88em; background: var(--paper-3); padding: 1px 4px; border-radius: 2px; }
 .prose a { word-break: break-all; }
 
-.risk-strip { display: flex; align-items: center; gap: 0; border-top: 1px solid var(--rule-2); border-bottom: 1px solid var(--rule); margin: 4px 0 18px; }
-.risk-strip .rs { padding: 9px 16px; border-right: 1px solid var(--rule); display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.risk-strip { display: flex; align-items: center; flex-wrap: wrap; row-gap: 2px; border-top: 1px solid var(--rule-2); border-bottom: 1px solid var(--rule); margin: 4px 0 18px; }
+.risk-strip .rs { padding: 9px 16px; border-right: 1px solid var(--rule); display: flex; flex-direction: column; gap: 1px; min-width: 0; max-width: 100%; }
 .risk-strip .rs:first-child { padding-left: 0; }
 .risk-strip .rs:last-child { border-right: 0; padding-right: 0; }
 .risk-strip .rs .k { font-size: 11px; color: var(--ink-muted); letter-spacing: 0.02em; }
-.risk-strip .rs .v { font-size: 13px; font-weight: 550; white-space: nowrap; }
+.risk-strip .rs .v { font-size: 13px; font-weight: 550; white-space: nowrap; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .risk-strip .rs .v.mono { font-size: 12px; font-weight: 500; }
+/* Compound values (score badge + CVSS vector): the long tail clips with an
+   ellipsis inside its own cell — it must never bleed across the neighbours. */
+.risk-strip .rs .v .row { min-width: 0; max-width: 100%; gap: 6px; }
+.risk-strip .rs .v .row > * { flex: 0 0 auto; }
+.risk-strip .rs .v .row > .mono { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
 .box { border: 1px solid var(--rule); border-radius: 4px; padding: 13px 15px; background: var(--surface); }
 .box.alert { border-color: var(--red); background: color-mix(in srgb, var(--red-wash) 55%, var(--surface)); }
