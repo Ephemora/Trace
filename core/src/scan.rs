@@ -61,7 +61,7 @@ fn record_git_path(db: &Db, project_id: &str, path: &str) {
 /// lockfile is neither inventoried for scanning nor offered to the fixers —
 /// a "fix" click can therefore never rewrite files of other projects.
 pub fn find_manifests(root: &Path) -> Vec<PathBuf> {
-    let skip = ["node_modules", ".git", "vendor", "target", "dist", "build", ".venv", "venv", "__pycache__", "site-packages", ".next", ".gradle", "test-fixtures"];
+    let skip = crate::manifests::WALK_SKIP_DIRS;
     let mut out = Vec::new();
     fn walk(dir: &Path, depth: usize, skip: &[&str], out: &mut Vec<PathBuf>) {
         if depth > 5 || out.len() > 400 { return; }
@@ -398,6 +398,36 @@ fn manifest_covered(root: &Path, manifest: &Path, comps: &[Component]) -> bool {
     hit * 100 / pkgs.len() >= 90
 }
 
+/// Set `direct` on cargo components that any Cargo.toml of the project tree
+/// declares ([dependencies], [dev-dependencies], [build-dependencies], incl.
+/// `target.*` variants). A Cargo.lock carries no direct information, and the
+/// no-incoming-edge heuristic in `mark_direct` only catches direct dependencies
+/// that no other crate depends on — serde, tokio & co. would stay indirect even
+/// though the workspace declares them. Only ever sets the flag: the inventory
+/// itself is metadata-neutral here.
+///
+/// When the lockfile records several versions of one declared crate, only the
+/// version the workspace members actually depend on is direct; a second,
+/// transitively pulled version of the same crate stays indirect.
+fn apply_cargo_direct_flags(comps: &mut [Component], root: &Path) {
+    let direct = crate::manifests::cargo_direct_names(root);
+    if direct.is_empty() { return; }
+    let member_purls = crate::manifests::cargo_lock_member_purls(root);
+    let pinned_names: std::collections::HashSet<&str> = member_purls.iter().filter_map(|p| {
+        p.split('/').nth(1).map(|n| n.split('@').next().unwrap_or(""))
+    }).filter(|n| !n.is_empty()).collect();
+    for c in comps.iter_mut() {
+        if c.ecosystem != "cargo" || !direct.contains(c.name.as_str()) { continue; }
+        if pinned_names.contains(c.name.as_str()) {
+            if let Some(purl) = &c.purl {
+                if member_purls.contains(purl) { c.direct = true; }
+                continue;
+            }
+        }
+        c.direct = true;
+    }
+}
+
 /// Build a CycloneDX document from our own manifest parsers.
 fn build_manual_sbom(db: &Db, project: &Project, root: &Path, manifests: &[PathBuf]) -> Result<(String, i64, Vec<String>, Vec<String>)> {
     let ts = now();
@@ -579,6 +609,12 @@ async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRe
     let parsed = sbom::parse_sbom(&prepared.sbom_text, &project.id).map_err(|e| (run.clone(), e))?;
     let mut comps = parsed.components;
     sbom::mark_direct(&mut comps, &parsed.edges);
+    // Cargo lockfiles record no direct/indirect distinction; the workspace
+    // manifests do. Only real project trees (local directory / git clone)
+    // have manifests to read — never SBOM/image/machine sources.
+    if !is_image && !is_sbom_import && !is_machine {
+        apply_cargo_direct_flags(&mut comps, &prepared.path);
+    }
     // Container image scanning by Syft marks the image itself as a component; it is the subject, not a dependency.
     let comps: Vec<Component> = if is_image { comps.into_iter().filter(|c| c.ecosystem != "oci").collect() } else { comps };
     let edge_ids: Vec<(String, String)> = parsed.edges.clone();
@@ -1050,6 +1086,38 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&outside_lock).unwrap(), OUTSIDE_CONTENT);
             assert_eq!(std::fs::read_to_string(&outside_req).unwrap(), "flask==2.3.2\n");
         }
+    }
+
+    /// The direct flag for cargo components is derived from the workspace
+    /// manifests: declared crates flip to direct, undeclared ones, first-party
+    /// members and other ecosystems stay untouched. When the lockfile records
+    /// several versions of a declared crate, only the member-pinned version is
+    /// direct.
+    #[test]
+    fn apply_cargo_direct_flags_uses_manifests_as_source_of_truth() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"first-party\"\n\n[dependencies]\nserde = \"1\"\n\n[dev-dependencies]\ntempfile = \"3\"\n").unwrap();
+        std::fs::write(dir.path().join("Cargo.lock"), "[[package]]\nname = \"serde\"\nversion = \"1.0.100\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.99\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"first-party\"\nversion = \"0.1.0\"\ndependencies = [\n \"serde 1.0.100\",\n]\n").unwrap();
+        let comp = |name: &str, version: &str, eco: &str| Component { id: format!("{name}@{version}"), name: name.into(), version: Some(version.into()), ecosystem: eco.into(), purl: Some(format!("pkg:{eco}/{name}@{version}")), ..Default::default() };
+        let mut comps = vec![
+            comp("serde", "1.0.100", "cargo"),
+            comp("serde", "1.0.99", "cargo"),
+            comp("undeclared-crate", "1.0.0", "cargo"),
+            comp("first-party", "0.1.0", "cargo"),
+            comp("lodash", "4.17.20", "npm"),
+        ];
+        apply_cargo_direct_flags(&mut comps, dir.path());
+        assert!(comps[0].direct, "the member-pinned version must be direct");
+        assert!(!comps[1].direct, "a second, transitively locked version of the same crate stays indirect");
+        assert!(!comps[2].direct, "undeclared crate must stay indirect");
+        assert!(!comps[3].direct, "first-party member must never be marked");
+        assert!(!comps[4].direct, "other ecosystems must be untouched");
+
+        // No manifests in the tree: nothing changes, nothing panics.
+        let empty = tempfile::tempdir().unwrap();
+        let mut comps2 = vec![comp("serde", "1.0.100", "cargo")];
+        apply_cargo_direct_flags(&mut comps2, empty.path());
+        assert!(!comps2[0].direct);
     }
 
     #[tokio::test]
