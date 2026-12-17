@@ -1,6 +1,13 @@
 # EPHEMORA TRACE
 
-**Local-first vulnerability intelligence — a desktop app that watches live vulnerability sources, scans your own software inventory, correlates every finding with the components you actually ship, and proves remediation with a verification rescan.**
+### Stop guessing which CVEs affect your software.
+
+**Local-first vulnerability intelligence for developers.**
+**Discover. Correlate. Remediate. Verify.**
+
+Local-first · Multi-engine · Live CVE Feed · Verified Remediation
+
+No mandatory account. No source-code upload by default. Source-available under FSL-1.1-ALv2.
 
 EPHEMORA TRACE is a Tauri 2 desktop application (Rust engine + React/TypeScript interface) with a built-in CLI and a loopback HTTP API. Everything is stored in one SQLite database on your machine. No account, no cloud, no telemetry — the only network traffic is the vulnerability intelligence you enable: the public feeds, the registries checked for newer versions and the vulnerability databases the optional scanners download.
 
