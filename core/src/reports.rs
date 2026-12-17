@@ -209,10 +209,12 @@ table{width:100%;border-collapse:collapse;font-size:12px} th{text-align:left;fon
                 _ if f.status == "resolved" => "resolved — not verified".into(),
                 _ => "".into(),
             };
+            let also: Vec<String> = f.aliases.iter().filter(|a| a.as_str() != f.vuln_id.as_str()).cloned().collect();
             h.push_str(&format!(
-                "<tr><td><span class=\"badge sev-{}\">{}</span></td><td><b>{}</b>{}<div class=\"small\">{}</div></td><td>{}<br><span class=\"small\">{} {}</span></td><td>{}</td><td>{}</td><td>{}</td><td class=\"small\">{}</td></tr>",
-                esc(&f.severity), esc(&f.severity), esc(f.cve_id.as_deref().unwrap_or(&f.vuln_id)),
+                "<tr><td><span class=\"badge sev-{}\">{}</span></td><td><b>{}</b>{}{}<div class=\"small\">{}</div></td><td>{}<br><span class=\"small\">{} {}</span></td><td>{}</td><td>{}</td><td>{}</td><td class=\"small\">{}</td></tr>",
+                esc(&f.severity), esc(crate::models::severity_display(&f.severity)), esc(f.cve_id.as_deref().unwrap_or(&f.vuln_id)),
                 if f.cve_id.is_some() && f.cve_id.as_deref() != Some(f.vuln_id.as_str()) { format!(" <span class=\"small\">({})</span>", esc(&f.vuln_id)) } else { String::new() },
+                if also.is_empty() { String::new() } else { format!(" <span class=\"small\">also {}</span>", esc(&also.join(", "))) },
                 esc(&f.id),
                 esc(&f.project_name), esc(&f.component_name), esc(f.component_version.as_deref().unwrap_or("")), esc(&f.engine), esc(&f.status),
                 esc(&f.fix_versions.join(", ")), ver

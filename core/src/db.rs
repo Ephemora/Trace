@@ -141,6 +141,7 @@ CREATE TABLE IF NOT EXISTS findings (
   notes TEXT,
   matched_rule TEXT,
   vendor_resolved TEXT,
+  aliases TEXT NOT NULL DEFAULT '[]',
   task_id TEXT,
   first_seen TEXT NOT NULL,
   last_seen TEXT NOT NULL,
@@ -378,6 +379,35 @@ impl Drop for DbGuard<'_> {
     }
 }
 
+/// Forward migrations for databases created by older app versions.
+/// `SCHEMA` only contains `CREATE TABLE IF NOT EXISTS`, so columns added later
+/// need an explicit, idempotent `ALTER TABLE` here. Adding a column with a
+/// `DEFAULT` keeps older app versions working against the upgraded database:
+/// their named-column queries and inserts are unaffected by the extra column.
+fn migrate(c: &Connection) {
+    let has_column = |table: &str, column: &str| -> bool {
+        let mut stmt = match c.prepare(&format!("PRAGMA table_info({table})")) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        stmt.query_map([], |r| r.get::<_, String>(1)).map(|rows| {
+            rows.filter_map(Result::ok).any(|name| name == column)
+        }).unwrap_or(false)
+    };
+    // WP3: per-finding advisory aliases (JSON array of other identifiers the
+    // engines report for the same advisory, e.g. GHSA/CVE/RUSTSEC ids).
+    if !has_column("findings", "aliases") {
+        if let Err(e) = c.execute("ALTER TABLE findings ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]'", []) {
+            // A concurrent process may have added the column between the check
+            // and the ALTER; "duplicate column name" then means the migration
+            // already ran, which is fine.
+            if !e.to_string().contains("duplicate column name") {
+                let _ = c.execute("INSERT INTO engine_log (ts, level, message) VALUES (?1, ?2, ?3)", params![now(), "error", &format!("migration aliases column failed: {e}")]);
+            }
+        }
+    }
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -393,6 +423,7 @@ impl Db {
         let (events, _) = tokio::sync::broadcast::channel(128);
         let db = Db { conn: Mutex::new(conn), events };
         db.conn.lock().execute_batch(SCHEMA)?;
+        migrate(&db.conn.lock());
         // WAL/SHM sidecar files hold the same data as the main database.
         restrict_file_permissions(&db_sidecar(path, "-wal"));
         restrict_file_permissions(&db_sidecar(path, "-shm"));
@@ -407,6 +438,7 @@ impl Db {
         let (events, _) = tokio::sync::broadcast::channel(128);
         let db = Db { conn: Mutex::new(conn), events };
         db.conn.lock().execute_batch(SCHEMA)?;
+        migrate(&db.conn.lock());
         db.backfill_severity()?;
         db.seed()?;
         Ok(db)
@@ -915,6 +947,77 @@ mod tests {
         assert_eq!(get_scan_progress(&db, "p-legacy").unwrap()["step"], "correlate");
         delete_scan_progress(&db, "p-legacy");
         assert!(get_scan_progress(&db, "p-legacy").is_none());
+    }
+
+    /// A findings table from before the `aliases` column must migrate forward
+    /// in place: `ALTER TABLE ADD COLUMN` runs idempotently on open, keeps
+    /// every existing row and value, and defaults the new column to `[]`.
+    /// Older app versions keep working against the upgraded file because they
+    /// only use named columns (the column carries a DEFAULT).
+    #[test]
+    fn findings_aliases_column_migrates_legacy_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE projects (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'repo',
+                    source_type TEXT NOT NULL DEFAULT 'local', source_uri TEXT, local_path TEXT,
+                    description TEXT, tags TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 CREATE TABLE components (
+                    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL, version TEXT, ecosystem TEXT NOT NULL DEFAULT '',
+                    purl TEXT, cpe TEXT, license TEXT, found_by TEXT,
+                    direct INTEGER NOT NULL DEFAULT 0, is_container INTEGER NOT NULL DEFAULT 0,
+                    latest_version TEXT, latest_check_at TEXT,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 CREATE TABLE findings (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    component_id TEXT NOT NULL REFERENCES components(id) ON DELETE CASCADE,
+                    vuln_id TEXT NOT NULL,
+                    cve_id TEXT,
+                    engine TEXT NOT NULL,
+                    severity TEXT NOT NULL DEFAULT 'unknown',
+                    score REAL, epss REAL, kev INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    fix_versions TEXT NOT NULL DEFAULT '[]',
+                    fix_state TEXT,
+                    workaround TEXT,
+                    priority TEXT NOT NULL DEFAULT 'none',
+                    notes TEXT,
+                    matched_rule TEXT,
+                    vendor_resolved TEXT,
+                    task_id TEXT,
+                    first_seen TEXT NOT NULL,
+                    last_seen TEXT NOT NULL,
+                    status_changed_at TEXT NOT NULL,
+                    resolved_at TEXT, verified_at TEXT,
+                    resolved_in_scan TEXT, verified_in_scan TEXT,
+                    UNIQUE(project_id, component_id, vuln_id, engine));
+                 INSERT INTO projects VALUES ('p1', 'Legacy', 'repo', 'local', NULL, NULL, NULL, '[]', '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z');
+                 INSERT INTO components VALUES ('c1', 'p1', 'path-to-regexp', '0.1.7', 'npm', NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z');
+                 INSERT INTO findings (id, project_id, component_id, vuln_id, cve_id, engine, severity, status, first_seen, last_seen, status_changed_at)
+                   VALUES ('f1', 'p1', 'c1', 'CVE-2026-4867', 'CVE-2026-4867', 'grype', 'high', 'open', '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        {
+            let c = db.lock();
+            // legacy row intact, new column present with its default
+            let (vuln, engine, severity): (String, String, String) = c.query_row("SELECT vuln_id, engine, severity FROM findings WHERE id = 'f1'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+            assert_eq!((vuln.as_str(), engine.as_str(), severity.as_str()), ("CVE-2026-4867", "grype", "high"));
+            let aliases: String = c.query_row("SELECT aliases FROM findings WHERE id = 'f1'", [], |r| r.get(0)).unwrap();
+            assert_eq!(aliases, "[]");
+        }
+        // opening the same file again is a no-op (idempotent migration)
+        let db2 = Db::open(&path).unwrap();
+        let c2 = db2.lock();
+        let count: i64 = c2.query_row("SELECT COUNT(*) FROM findings", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1, "migration must not duplicate or lose rows");
     }
 
     /// The database file (and its directory) must be restricted to the owner:

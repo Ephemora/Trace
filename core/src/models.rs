@@ -40,6 +40,21 @@ pub fn severity_from_label(label: &str) -> &'static str {
     }
 }
 
+/// Presentation label for a stored severity. The database keeps the raw value
+/// (`unknown` for advisories without a CVSS score, e.g. RUSTSEC
+/// "unmaintained" notices); every user-facing surface maps it to
+/// "Informational" so an unclassified advisory is never shown as an error
+/// state. Presentation-only: filtering and ranking still use the stored value.
+pub fn severity_display(sev: &str) -> &'static str {
+    match sev {
+        "critical" => "Critical",
+        "high" => "High",
+        "medium" => "Medium",
+        "low" => "Low",
+        _ => "Informational",
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Cve {
@@ -256,6 +271,11 @@ pub struct Finding {
     pub notes: Option<String>,
     pub matched_rule: Option<String>,
     pub vendor_resolved: Option<String>,
+    /// Other identifiers the engines report for the same advisory (GHSA /
+    /// CVE / RUSTSEC ids), excluding the canonical id. Advisory aliases are
+    /// informational: they never merge findings on their own (see
+    /// `scan::dedupe_correlated`).
+    pub aliases: Vec<String>,
     pub first_seen: String,
     pub last_seen: String,
     pub status_changed_at: String,
@@ -266,6 +286,18 @@ pub struct Finding {
     pub cve_title: Option<String>,
     pub cve_summary: Option<String>,
     pub component_latest: Option<String>,
+}
+
+impl Finding {
+    /// Canonical vulnerability id for display: the CVE when the advisory has
+    /// one (CVE ids are the cross-engine reference), otherwise the native
+    /// advisory id (GHSA/RUSTSEC/…). The remaining ids are `aliases`.
+    pub fn canonical_id(&self) -> &str {
+        match &self.cve_id {
+            Some(cve) if !cve.is_empty() => cve,
+            _ => &self.vuln_id,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

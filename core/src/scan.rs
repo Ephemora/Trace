@@ -624,12 +624,35 @@ async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRe
 
 /// Multiple engines often report the same vulnerability for the same component
 /// (e.g. OSV-Scanner and Grype). Merge them into one correlated finding.
+///
+/// # Dedup policy (cross-engine)
+///
+/// Two raw findings merge into one finding iff they are about the same
+/// component and have the **same asserted advisory identity**:
+///
+/// - The asserted advisory identity of a raw finding is the canonical CVE the
+///   engine asserts for its match (grype: the match's CVE, derived from its
+///   own id or `relatedVulnerabilities`; OSV-Scanner: the first CVE listed in
+///   the advisory record's `aliases`), or the native advisory id (GHSA /
+///   RUSTSEC / …) when the engine asserts no CVE.
+/// - Identifiers that appear only inside an alias list are **not** identities.
+///   Different advisories can cross-list each other's ids (real OSV data does:
+///   e.g. path-to-regexp has the separate advisories GHSA-37ch-88jc-xwx2 and
+///   GHSA-9wv6-86v2-598j, which both list CVE-2024-45296 and CVE-2026-4867 in
+///   their alias sets). A shared alias therefore never merges findings on its
+///   own — no alias transitivity, no alias-set intersection.
+///
+/// Consequence for the path-to-regexp case: OSV's GHSA-9wv6 record (asserted
+/// identity CVE-2024-45296) merges with the other matches asserting
+/// CVE-2024-45296, while grype's separate CVE-2026-4867 match stays its own
+/// finding. The merged finding keeps the first reporter's `vuln_id`/`engine`;
+/// the losing engines are recorded in `matched_rule` ("also reported by …")
+/// and their identifier sets are unioned into the finding's `aliases`.
 fn dedupe_correlated(items: Vec<Correlated>) -> Vec<Correlated> {
     let mut out: Vec<Correlated> = Vec::new();
-    let key_of = |r: &RawFinding| r.primary_cve().unwrap_or_else(|| r.vuln_id.clone());
     for item in items {
-        let k = key_of(&item.raw);
-        if let Some(existing) = out.iter_mut().find(|e| e.component_id == item.component_id && key_of(&e.raw) == k) {
+        let k = advisory_identity(&item.raw);
+        if let Some(existing) = out.iter_mut().find(|e| e.component_id == item.component_id && advisory_identity(&e.raw) == k) {
             let r = &mut existing.raw;
             for f in &item.raw.fixed_versions { if !r.fixed_versions.contains(f) { r.fixed_versions.push(f.clone()); } }
             for a in &item.raw.aliases { if !r.aliases.contains(a) { r.aliases.push(a.clone()); } }
@@ -647,6 +670,24 @@ fn dedupe_correlated(items: Vec<Correlated>) -> Vec<Correlated> {
         } else {
             out.push(item);
         }
+    }
+    out
+}
+
+/// The asserted advisory identity of a raw finding — the merge key of
+/// `dedupe_correlated`. See its doc comment for the full policy.
+fn advisory_identity(r: &RawFinding) -> String {
+    r.primary_cve().unwrap_or_else(|| r.vuln_id.clone())
+}
+
+/// Alias set stored on the finding: every identifier the engines assert for
+/// this advisory (native id, CVE and aliases), minus the canonical id that is
+/// displayed as the finding's primary identity.
+fn finding_aliases(raw: &RawFinding) -> Vec<String> {
+    let canonical = advisory_identity(raw);
+    let mut out: Vec<String> = Vec::new();
+    for id in raw.all_ids() {
+        if id != canonical && !out.contains(&id) { out.push(id); }
     }
     out
 }
@@ -820,8 +861,8 @@ pub fn reconcile_findings(db: &Db, project_id: &str, run_id: &str, correlated: &
                 None => {
                     let id = new_id();
                     tx.execute(
-                        "INSERT INTO findings (id, project_id, component_id, vuln_id, cve_id, engine, severity, score, epss, kev, status, fix_versions, fix_state, matched_rule, first_seen, last_seen, status_changed_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'open',?11,?12,?13,?14,?14,?14)",
-                        params![id, project_id, cor.component_id, raw.vuln_id, raw.primary_cve(), raw.engine, sev, score, epss, kev as i64, fix_json, fix_state, raw.matched_rule, ts],
+                        "INSERT INTO findings (id, project_id, component_id, vuln_id, cve_id, engine, severity, score, epss, kev, status, fix_versions, fix_state, matched_rule, aliases, first_seen, last_seen, status_changed_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'open',?11,?12,?13,?14,?15,?15,?15)",
+                        params![id, project_id, cor.component_id, raw.vuln_id, raw.primary_cve(), raw.engine, sev, score, epss, kev as i64, fix_json, fix_state, raw.matched_rule, to_json(&finding_aliases(raw)), ts],
                     )?;
                     tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'detected', ?2, 'engine', ?3)", params![id, format!("Detected by {} · severity {}", raw.engine, sev), ts])?;
                     new_finding_ids.push(id.clone());
@@ -842,7 +883,7 @@ pub fn reconcile_findings(db: &Db, project_id: &str, run_id: &str, correlated: &
                         }
                     }
                 }
-                Some((fid, _, _, _, status, cve_id, _)) => {
+                Some((fid, _, _, _, status, cve_id, row_vid)) => {
                     kept.push(fid.clone());
                     if status == "resolved" {
                         if fix_state.as_deref() == Some("fixed") {
@@ -855,7 +896,19 @@ pub fn reconcile_findings(db: &Db, project_id: &str, run_id: &str, correlated: &
                             stats.reopened += 1;
                         }
                     } else if status != "ignored" {
-                        tx.execute("UPDATE findings SET last_seen = ?2, severity = ?3, score = COALESCE(?4, score), fix_versions = ?5, fix_state = ?6, matched_rule = COALESCE(?7, matched_rule) WHERE id = ?1", params![fid, ts, sev, score, fix_json, fix_state, raw.matched_rule])?;
+                        // Union the new scan's alias set into the stored one:
+                        // an engine may learn further identifiers for the same
+                        // advisory between scans. Row identity (vuln_id, cve_id,
+                        // engine) never changes here; the row's canonical id
+                        // stays excluded from the alias set.
+                        let row_canonical = if cve_id.is_empty() { row_vid.clone() } else { cve_id.clone() };
+                        let mut merged_aliases = finding_aliases(raw);
+                        merged_aliases.retain(|a| a != &row_canonical);
+                        let stored: Vec<String> = json_vec(Some(tx.query_row("SELECT aliases FROM findings WHERE id = ?1", params![fid], |r| r.get::<_, String>(0)).unwrap_or_else(|_| "[]".into())));
+                        for a in stored {
+                            if a != row_canonical && !merged_aliases.contains(&a) { merged_aliases.push(a); }
+                        }
+                        tx.execute("UPDATE findings SET last_seen = ?2, severity = ?3, score = COALESCE(?4, score), fix_versions = ?5, fix_state = ?6, matched_rule = COALESCE(?7, matched_rule), aliases = ?8 WHERE id = ?1", params![fid, ts, sev, score, fix_json, fix_state, raw.matched_rule, to_json(&merged_aliases)])?;
                     }
                     let _ = cve_id;
                 }
@@ -1236,5 +1289,91 @@ mod tests {
             reconcile_findings(&db, &pid, &new_id(), &correlated(&cid_high, &cid_crit, "3")).unwrap();
             assert_eq!(kinds(&db), vec!["asset_critical".to_string(), "asset_hit".to_string()], "fallback to legacy default must keep notifications on");
         }
+    }
+
+    // --- Cross-engine dedup policy ------------------------------------------
+    //
+    // Modeled on the real path-to-regexp 0.1.7 data: OSV publishes the two
+    // separate advisories GHSA-37ch-88jc-xwx2 and GHSA-9wv6-86v2-598j, whose
+    // records cross-list each other and both carry CVE-2024-45296 and
+    // CVE-2026-4867 in their alias sets. Grype additionally reports the CVE ids
+    // directly. Merging must follow the asserted advisory identity only —
+    // never alias transitivity.
+
+    fn raw(engine: &str, vuln_id: &str, cve_id: Option<&str>, aliases: &[&str]) -> RawFinding {
+        RawFinding {
+            engine: engine.into(),
+            vuln_id: vuln_id.into(),
+            cve_id: cve_id.map(|c| c.into()),
+            aliases: aliases.iter().map(|a| a.to_string()).collect(),
+            severity: "high".into(),
+            kind: scanners::RawKind::Component,
+            ..Default::default()
+        }
+    }
+
+    fn corr(component: &str, raw: RawFinding) -> Correlated {
+        Correlated { component_id: component.into(), raw }
+    }
+
+    #[test]
+    fn same_advisory_from_two_engines_merges_into_one_finding() {
+        // (a) grype reports CVE-2026-4867; OSV-Scanner reports the same
+        // advisory as GHSA-9wv6-86v2-598j asserting CVE-2026-4867.
+        let out = dedupe_correlated(vec![
+            corr("c1", raw("grype", "CVE-2026-4867", Some("CVE-2026-4867"), &[])),
+            corr("c1", raw("osv-scanner", "GHSA-9wv6-86v2-598j", Some("CVE-2026-4867"), &["GHSA-9wv6-86v2-598j", "CVE-2024-45296"])),
+        ]);
+        assert_eq!(out.len(), 1, "same advisory identity on one component must merge");
+        assert_eq!(out[0].raw.engine, "grype", "the first reporter wins the row identity");
+        assert!(out[0].raw.aliases.contains(&"GHSA-9wv6-86v2-598j".to_string()), "the merged alias set keeps the other engine's id");
+        assert!(out[0].raw.matched_rule.as_deref().unwrap_or_default().contains("also reported by osv-scanner"));
+    }
+
+    #[test]
+    fn shared_cve_alias_alone_never_merges_different_advisories() {
+        // (b) GHSA-37ch-88jc-xwx2 is a SEPARATE advisory that cross-lists
+        // CVE-2026-4867 and GHSA-9wv6-86v2-598j in its alias set (real OSV
+        // data). Its asserted identity is CVE-2024-45296, so it must stay
+        // its own finding next to the CVE-2026-4867 advisory — alias
+        // intersection alone must not merge.
+        let out = dedupe_correlated(vec![
+            corr("c1", raw("grype", "CVE-2026-4867", Some("CVE-2026-4867"), &[])),
+            corr("c1", raw("osv-scanner", "GHSA-9wv6-86v2-598j", Some("CVE-2026-4867"), &["GHSA-9wv6-86v2-598j", "CVE-2024-45296"])),
+            // 37ch: aliases overlap the group above, asserted identity differs.
+            corr("c1", raw("osv-scanner", "GHSA-37ch-88jc-xwx2", Some("CVE-2024-45296"), &["CVE-2026-4867", "GHSA-9wv6-86v2-598j"])),
+        ]);
+        assert_eq!(out.len(), 2, "two advisories must stay two findings even with overlapping aliases");
+        let ids: Vec<&str> = out.iter().map(|c| c.raw.vuln_id.as_str()).collect();
+        assert!(ids.contains(&"GHSA-37ch-88jc-xwx2"), "GHSA-37ch must remain its own finding");
+        assert!(ids.contains(&"CVE-2026-4867"), "the CVE-2026-4867 advisory must remain its own finding");
+    }
+
+    #[test]
+    fn advisories_without_cve_merge_only_on_equal_native_id() {
+        // RUSTSEC notices have no CVE: identity is the native id.
+        let out = dedupe_correlated(vec![
+            corr("c1", raw("osv-scanner", "RUSTSEC-2026-0370", None, &[])),
+            corr("c1", raw("trace-engine", "RUSTSEC-2026-0370", None, &[])),
+            corr("c1", raw("osv-scanner", "RUSTSEC-2026-0371", None, &[])),
+        ]);
+        assert_eq!(out.len(), 2, "equal native ids merge; different advisories stay separate");
+    }
+
+    #[test]
+    fn same_advisory_on_different_components_never_merges() {
+        let out = dedupe_correlated(vec![
+            corr("c1", raw("grype", "CVE-2026-4867", Some("CVE-2026-4867"), &[])),
+            corr("c2", raw("osv-scanner", "GHSA-9wv6-86v2-598j", Some("CVE-2026-4867"), &["GHSA-9wv6-86v2-598j"])),
+        ]);
+        assert_eq!(out.len(), 2, "dedup is per component");
+    }
+
+    #[test]
+    fn finding_aliases_exclude_the_canonical_id() {
+        let r = raw("osv-scanner", "GHSA-37ch-88jc-xwx2", Some("CVE-2024-45296"), &["CVE-2026-4867", "GHSA-9wv6-86v2-598j"]);
+        let al = finding_aliases(&r);
+        assert_eq!(al, vec!["GHSA-37ch-88jc-xwx2".to_string(), "CVE-2026-4867".to_string(), "GHSA-9wv6-86v2-598j".to_string()]);
+        assert!(!al.contains(&"CVE-2024-45296".to_string()), "the canonical CVE is the displayed id, not an alias");
     }
 }
