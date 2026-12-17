@@ -212,7 +212,7 @@ async fn get_vuln(client: &reqwest::Client, id: &str) -> Result<OsvVuln> {
     if !res.status().is_success() {
         return Err(anyhow!("OSV vuln {id}: HTTP {}", res.status()));
     }
-    let v: Value = res.json().await?;
+    let v: Value = crate::util::json_capped(res, crate::util::MAX_API_BODY_BYTES).await?;
     parse_osv(&v).ok_or_else(|| anyhow!("OSV vuln {id}: unparsable"))
 }
 
@@ -252,7 +252,7 @@ pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String
         let body = json!({"queries": chunk.iter().map(|(_, q)| q.clone()).collect::<Vec<_>>()});
         let res = client.post("https://api.osv.dev/v1/querybatch").json(&body).timeout(std::time::Duration::from_secs(90)).send().await?;
         if !res.status().is_success() { return Err(anyhow!("OSV querybatch HTTP {}", res.status())); }
-        let out: Value = res.json().await?;
+        let out: Value = crate::util::json_capped(res, crate::util::MAX_FEED_BODY_BYTES).await?;
         if let Some(results) = out.get("results").and_then(|r| r.as_array()) {
             for (i, r) in results.iter().enumerate() {
                 let key = &chunk[i].0;
@@ -320,7 +320,7 @@ pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String
             let res = client.get(&url).timeout(std::time::Duration::from_secs(60)).send().await;
             let Ok(res) = res else { continue };
             if !res.status().is_success() { continue; }
-            let mut text = res.text().await.unwrap_or_default();
+            let mut text = crate::util::read_body_capped(res, crate::util::MAX_FEED_BODY_BYTES).await.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
             // /v1/poll returns newline-delimited JSON objects.
             for line in text.split('\n') {
                 let line = line.trim();
@@ -369,7 +369,7 @@ pub async fn advisories_for_package(client: &reqwest::Client, ecosystem: &str, n
     };
     let body = json!({"query": {"package": {"ecosystem": eco, "name": name}, "version": version}});
     let Ok(res) = client.post("https://api.osv.dev/v1/query").json(&body).send().await else { return vec![] };
-    let Ok(v) = res.json::<Value>().await else { return vec![] };
+    let Ok(v) = crate::util::json_capped(res, crate::util::MAX_API_BODY_BYTES).await else { return vec![] };
     v.get("vulns").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.get("id").and_then(|i| i.as_str()).map(|s| s.to_string())).collect()).unwrap_or_default()
 }
 

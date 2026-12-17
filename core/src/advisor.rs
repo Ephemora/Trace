@@ -14,6 +14,11 @@ use std::time::Duration;
 /// Timeout for one `advise` round trip.
 const TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Hard cap for AI endpoint response bodies (chat answers, model lists).
+/// Generous for any real completion; keeps a hostile endpoint from streaming
+/// unbounded bytes into memory.
+const MAX_RESPONSE_BODY_BYTES: usize = 4 * 1024 * 1024;
+
 /// Connection settings for an OpenAI-compatible chat endpoint.
 /// `base_url` without trailing slash, e.g. `http://127.0.0.1:11434` (Ollama).
 #[derive(Clone)]
@@ -86,7 +91,12 @@ pub async fn advise(cfg: &AiConfig, pack: &str, user_prompt: &str) -> Result<Str
             Err(e) => return Err(anyhow!("AI request to {url} failed: {e}")),
         };
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        // Cap the body read: a hostile endpoint must not be able to exhaust
+        // memory before the response is even inspected.
+        let text = crate::util::read_body_capped(resp, MAX_RESPONSE_BODY_BYTES)
+            .await
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
         if status == reqwest::StatusCode::NOT_FOUND && i + 1 < urls.len() {
             last_err = Some(anyhow!("AI endpoint answered HTTP 404 for {url}"));
             continue;
@@ -164,7 +174,12 @@ pub async fn probe_endpoint(base_url: &str, api_key: Option<&str>) -> ProbeResul
             }
         };
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        // Cap the body read: a hostile endpoint must not be able to exhaust
+        // memory before the response is even inspected.
+        let text = crate::util::read_body_capped(resp, MAX_RESPONSE_BODY_BYTES)
+            .await
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
         if status == reqwest::StatusCode::NOT_FOUND && i + 1 < urls.len() {
             last_status = "404".into();
             continue;

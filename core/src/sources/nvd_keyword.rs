@@ -32,7 +32,7 @@ pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String
     if !res.status().is_success() {
         return Err(anyhow!("NVD (vendor advisories) HTTP {}", res.status()));
     }
-    let body: Value = res.json().await?;
+    let body: Value = crate::util::json_capped(res, crate::util::MAX_FEED_BODY_BYTES).await?;
     let vulns = body.get("vulnerabilities").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let mut items: Vec<NewFeedItem> = Vec::new();
     let mut vendors_found = 0i64;

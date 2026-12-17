@@ -62,10 +62,13 @@ async fn fetch_page(client: &reqwest::Client, params: &[(&str, String)], api_key
             }
             Ok(r) if !r.status().is_success() => {
                 let status = r.status();
-                let body = r.text().await.unwrap_or_default();
+                // Error bodies are only echoed (truncated) into the log — read them
+                // capped so a hostile response cannot balloon memory here either.
+                let body = crate::util::read_body_capped(r, 64 * 1024).await.unwrap_or_default();
+                let body = String::from_utf8_lossy(&body);
                 return Err(anyhow!("NVD HTTP {}: {}", status, truncate(&body, 200)));
             }
-            Ok(r) => return Ok(r.json::<Value>().await?),
+            Ok(r) => return Ok(crate::util::json_capped(r, crate::util::MAX_FEED_BODY_BYTES).await?),
             Err(e) => {
                 if attempts >= 3 {
                     return Err(anyhow!("NVD request failed: {e}"));

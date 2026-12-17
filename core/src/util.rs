@@ -5,6 +5,35 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use std::future::Future;
 use std::time::Duration;
 
+/// Hard cap for feed-catalogue responses (NVD pages, CISA KEV, OSV batches …).
+/// Generous: the largest legitimate body (KEV catalogue, NVD 2000-result pages)
+/// stays far below it, while a hostile or broken server cannot exhaust memory.
+pub const MAX_FEED_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Hard cap for per-item registry metadata and other small API responses.
+pub const MAX_API_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Read a response body with a hard size limit: the Content-Length header is
+/// checked up front and the stream is cut off as soon as the limit is exceeded,
+/// so `json::<Value>()`-style full buffering cannot be turned into a
+/// memory-exhaustion DoS by a huge (or endless) response body.
+pub async fn read_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length() {
+        anyhow::ensure!(len <= max_bytes as u64, "response too large: {len} bytes (limit {max_bytes})");
+    }
+    let mut out: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.context("read response body")? {
+        anyhow::ensure!(out.len() + chunk.len() <= max_bytes, "response exceeds the {max_bytes} byte limit");
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Parse a JSON response body with a hard size limit (see `read_body_capped`).
+pub async fn json_capped(resp: reqwest::Response, max_bytes: usize) -> Result<serde_json::Value> {
+    let bytes = read_body_capped(resp, max_bytes).await?;
+    serde_json::from_slice(&bytes).context("parse JSON response")
+}
+
 pub fn http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent(format!("EphemoraTrace/{} (+local-first vulnerability intelligence)", env!("CARGO_PKG_VERSION")))
