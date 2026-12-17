@@ -7,7 +7,7 @@ use chrono::{Duration, Utc};
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS cves (
@@ -382,8 +382,10 @@ impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
+            restrict_dir_permissions(parent);
         }
         let conn = Connection::open(path)?;
+        restrict_file_permissions(path);
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -391,6 +393,9 @@ impl Db {
         let (events, _) = tokio::sync::broadcast::channel(128);
         let db = Db { conn: Mutex::new(conn), events };
         db.conn.lock().execute_batch(SCHEMA)?;
+        // WAL/SHM sidecar files hold the same data as the main database.
+        restrict_file_permissions(&db_sidecar(path, "-wal"));
+        restrict_file_permissions(&db_sidecar(path, "-shm"));
         db.backfill_severity()?;
         db.seed()?;
         Ok(db)
@@ -709,6 +714,36 @@ impl Db {
     }
 }
 
+/// Path of a SQLite sidecar file ("-wal" / "-shm") for a database path.
+fn db_sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// Restrict a data directory to its owner (0700, Unix only). The database
+/// directory holds the SQLite file (findings, notes and credential settings),
+/// so a umask-derived 0755 must not leak it to other local users.
+#[cfg(unix)]
+fn restrict_dir_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn restrict_dir_permissions(_path: &Path) {}
+
+/// Restrict a database file (and its WAL/SHM sidecars) to the owner (0600).
+/// Best effort: exotic filesystems may reject chmod — the app still runs.
+#[cfg(unix)]
+fn restrict_file_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn restrict_file_permissions(_path: &Path) {}
+
 pub fn table_exists(c: &Connection, name: &str) -> bool {
     c.query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1", params![name], |r| r.get::<_, i64>(0))
         .optional()
@@ -880,6 +915,21 @@ mod tests {
         assert_eq!(get_scan_progress(&db, "p-legacy").unwrap()["step"], "correlate");
         delete_scan_progress(&db, "p-legacy");
         assert!(get_scan_progress(&db, "p-legacy").is_none());
+    }
+
+    /// The database file (and its directory) must be restricted to the owner:
+    /// the store holds findings, notes and credential settings.
+    #[cfg(unix)]
+    #[test]
+    fn db_file_and_dir_permissions_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.db");
+        let _db = Db::open(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "trace.db must be 0600, got {mode:o}");
+        let dmode = std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dmode, 0o700, "data dir must be 0700, got {dmode:o}");
     }
 
     /// setting_bool must tolerate the value shapes users can produce through
