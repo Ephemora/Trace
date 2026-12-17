@@ -4,7 +4,7 @@ EPHEMORA TRACE is a single Rust workspace and a React front end. The interface i
 
 ```text
 ┌───────────────────────────── desktop shell (Tauri 2, src-tauri/) ─────────────────────────────┐
-│  window + tray (O / O!) + native notifications + autostart / LaunchAgent + shell commands      │
+│  window + tray (O / O!) + native notifications + shell commands                                │
 │  injects window.__EPHEMORA_API_PORT__ before the page loads, starts the engine and API server  │
 └───────────────────────────────────────────────┬───────────────────────────────────────────────┘
                                                 │ invoke commands (tools, dialogs, paths, window)
@@ -53,8 +53,8 @@ EPHEMORA TRACE is a single Rust workspace and a React front end. The interface i
 - `lib.rs::run()`: opens the database (`EPHEMORA_DATA_DIR` or `~/.ephemora-trace`), creates the engine, generates the main window in `setup` with an initialization script that sets `window.__EPHEMORA_API_PORT__` and `window.__EPHEMORA_SHELL__`, spawns the axum API on a free loopback port, builds the tray menu (`O` normal / `O` new / `O!` critical states, Pause, navigation, Quit), starts `engine.run_loop()` and a `status_task` that re-renders the tray from `Status`, updates the macOS dock badge and shows native notifications for new unread notification rows.
 - Closing the window hides it (the engine keeps running in the tray); Quit exits.
 - Tray title is `O` or `O!`; the icon is a template PNG (`icons/tray-template@2x.png`) so macOS tints it for light/dark menu bars.
-- Tauri commands used by the UI through `src/lib/api.ts`: `shell_tools`, `shell_platform`, `shell_background_get/set`, `shell_autostart_get/set`, `shell_open_path`, `shell_reveal`, `shell_notify_test`, `shell_window`, `shell_meta`.
-- Capabilities in `capabilities/default.json` allow only the window, dialog, opener, notification and autostart permissions the UI uses.
+- Tauri commands used by the UI through `src/lib/api.ts`: `shell_tools`, `shell_platform`, `shell_background_get`, `shell_keep_running_set`, `shell_notify_test`, `shell_window`, `shell_meta`.
+- Capabilities in `capabilities/default.json` allow only the window, dialog, opener and notification permissions the UI uses.
 
 ### `src/` — the interface
 

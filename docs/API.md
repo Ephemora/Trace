@@ -31,7 +31,6 @@ curl -s -H "X-Ephemora-Token: $TOKEN" http://127.0.0.1:47820/api/status | jq
 | POST | `/engine/tick` | Run any due source syncs and scheduled scans immediately |
 | GET | `/update-check` | Proxy-fetch the update manifest configured in the `update_manifest_url` setting (https only, 10 s timeout, 64 KiB cap) → the manifest JSON, or `{"available": false}` on any failure (unset URL, non-https, network error, bad JSON) |
 | POST | `/engine/check` | "Check now": runs due feed sources synchronously (bounded wait) → per-source result (new items, affected assets, sources not due yet, already-running, timed-out); `{"paused": true}` without a running engine |
-| GET | `/system/launch-agent` | Informational status of the background launcher |
 
 ## Exposure
 

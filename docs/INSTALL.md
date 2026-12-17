@@ -4,7 +4,7 @@ EPHEMORA TRACE consists of three parts that share one codebase:
 
 | Part | What it is | Built from |
 | --- | --- | --- |
-| **Desktop app** (`EPHEMORA TRACE.app`) | Tauri 2 shell: window, tray icon (`O` / `O!`), native notifications, autostart, local API on a random loopback port | `src-tauri/` + `src/` |
+| **Desktop app** (`EPHEMORA TRACE.app`) | Tauri 2 shell: window, tray icon (`O` / `O!`), native notifications, local API on a random loopback port | `src-tauri/` + `src/` |
 | **Engine** | Rust library that runs inside the desktop app, or standalone via `trace serve` | `core/` |
 | **CLI** (`trace`) | Scriptable front end to the same engine and database | `core/src/bin/trace.rs` |
 
@@ -139,10 +139,9 @@ Environment variables read by the engine:
 - `EPHEMORA_API_TOKEN` — fixed session token for `trace serve` (without it a fresh token is generated and printed at startup)
 - `EPHEMORA_SYFT_PATH`, `EPHEMORA_GRYPE_PATH`, `EPHEMORA_TRIVY_PATH`, `EPHEMORA_OSV_SCANNER_PATH` — explicit scanner binaries
 
-## 7. Background monitoring and autostart
+## 7. Background monitoring
 
-- macOS: **Settings → Background → Start at login** writes `~/Library/LaunchAgents/com.ephemora.trace.plist` (LaunchAgent `com.ephemora.trace`, runs with `--minimized`, `KeepAlive` on non-zero exit).
-- Windows / Linux: the same switch uses the `tauri-plugin-autostart` mechanism.
+- Closing the window keeps the engine running in the tray by default; **Settings → Background → Keep monitoring in the background** off makes closing quit the app instead.
 - The tray menu offers Pause/Resume, navigation shortcuts (Overview, My Exposure, Feed, Findings) and Quit.
 
 ## 8. Updating
