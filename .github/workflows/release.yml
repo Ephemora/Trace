@@ -1,0 +1,259 @@
+# EPHEMORA TRACE — release pipeline
+#
+# How to cut a release:
+#   git tag v0.1.0 && git push origin v0.1.0
+#
+# What it does:
+#   1. Builds the Tauri 2 bundles on four runners (macOS arm64 + x86_64,
+#      Windows msi/nsis, Linux AppImage/deb). Before bundling, the same gates
+#      as CI must pass: `python3 scripts/check_version_sync.py`,
+#      `cargo test -p ephemora-core` and `npm run build`.
+#   2. Renames every asset to a canonical, space-free name
+#      (EPHEMORA-TRACE_<version>_<arch>.<ext>) — these exact names are what
+#      website/download.html links to.
+#   3. When ALL platform jobs are green, one release job downloads the
+#      bundles, generates SHA256SUMS.txt over every asset and attaches
+#      everything to the GitHub Release for the tag.
+#
+# Apple code signing is OPTIONAL. If the repository secrets
+#   APPLE_CERTIFICATE (+ APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY)
+#   APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID   (for notarization)
+# are configured, the macOS bundles are signed and notarized during the
+# build. Without them the step is skipped and the build is unsigned — macOS
+# users then get the Gatekeeper hint (right-click → Open) shown on the
+# download page.
+#
+# GitHub Actions does not allow the `secrets` context in step-level `if:`
+# conditions, so the Apple secrets are mapped to job-level `env` variables
+# below and the gate checks `env.APPLE_CERTIFICATE != ''`. When the secret is
+# empty the configure step is skipped and the build stays unsigned.
+#
+# Action versions double-checked against the official docs (2026-12):
+#   actions/checkout@v4, actions/setup-node@v4,
+#   dtolnay/rust-toolchain@stable, Swatinem/rust-cache@v2   — same as ci.yml
+#   actions/upload-artifact@v7 / actions/download-artifact@v8 — current majors
+#   softprops/action-gh-release@v3 — v2 is EOL (Node 20 runtime deprecated)
+#
+# Runner note: the macos-13 image (the usual x86_64 choice) was retired on
+# 2025-12-04; macos-15-intel is GitHub's official Intel replacement. GitHub
+# has announced x86_64 macOS runners will be retired after the macOS 15
+# image (fall 2027) — the fallback then is cross-compiling on macos-latest:
+#   run: npm run tauri build -- --target x86_64-apple-darwin
+
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Apple Silicon — macos-latest is an arm64 runner.
+          - os: macos-latest
+            label: macOS (Apple Silicon)
+            rust-target: aarch64-apple-darwin
+            asset-arch: aarch64
+            artifact: bundles-macos-aarch64
+
+          # Intel mac — see the runner note in the header comment.
+          - os: macos-15-intel
+            label: macOS (Intel)
+            rust-target: x86_64-apple-darwin
+            asset-arch: x64
+            artifact: bundles-macos-x64
+
+          # `bundle.targets: "all"` produces both msi (WiX) and nsis setup.
+          - os: windows-latest
+            label: Windows (msi + nsis)
+            rust-target: ''
+            asset-arch: x64
+            artifact: bundles-windows-x64
+
+          # deb + AppImage from `bundle.targets: "all"`. rpm is also built but
+          # not published — add a copy line in "Rename bundles (Linux)" to ship it.
+          - os: ubuntu-22.04
+            label: Linux (AppImage + deb)
+            rust-target: ''
+            asset-arch: amd64
+            artifact: bundles-linux-amd64
+
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      actions: write # required to upload workflow artifacts
+
+    env:
+      # Mapped at job level because `secrets` cannot be used in step `if:` conditions.
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust-target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.rust-target }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install Linux packages (Tauri 2 prerequisites + patchelf for AppImage)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev \
+            libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - run: npm ci
+
+      # ---- release gate (same commands as CI) --------------------------------
+      # The bundles below are only built — and the release only published —
+      # when these pass on every platform.
+      - name: Check version metadata sync
+        run: python3 scripts/check_version_sync.py
+
+      - name: Test engine (cargo, library + CLI)
+        run: cargo test -p ephemora-core
+
+      - name: Test frontend (tsc + vite build)
+        run: npm run build
+
+      # ---- optional Apple code signing ----------------------------------------
+      # The Apple secrets are mapped to job-level env above; the gate checks
+      # env.APPLE_CERTIFICATE (allowed in `if:`, unlike `secrets`). If present,
+      # this step exports them to GITHUB_ENV for the bundler; notarization
+      # additionally uses APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID. Without
+      # secrets the step is skipped entirely → unsigned build.
+      - name: Configure Apple code signing (optional)
+        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != ''
+        run: |
+          if [ -n "${APPLE_CERTIFICATE}" ]; then
+            {
+              echo "APPLE_CERTIFICATE=${APPLE_CERTIFICATE}"
+              echo "APPLE_CERTIFICATE_PASSWORD=${APPLE_CERTIFICATE_PASSWORD}"
+              echo "APPLE_SIGNING_IDENTITY=${APPLE_SIGNING_IDENTITY}"
+              echo "APPLE_ID=${APPLE_ID}"
+              echo "APPLE_PASSWORD=${APPLE_PASSWORD}"
+              echo "APPLE_TEAM_ID=${APPLE_TEAM_ID}"
+            } >> "$GITHUB_ENV"
+            echo "Apple signing: ENABLED"
+          else
+            echo "Apple signing: DISABLED (empty secret) — building unsigned"
+          fi
+
+      # ---- bundle build --------------------------------------------------------
+      - name: Build bundles (macOS)
+        if: runner.os == 'macOS'
+        run: npm run tauri build -- --target ${{ matrix.rust-target }}
+
+      - name: Build bundles (Windows)
+        if: runner.os == 'Windows'
+        run: npm run tauri build
+
+      - name: Build bundles (Linux)
+        if: runner.os == 'Linux'
+        run: npm run tauri build
+
+      # ---- collect + rename ----------------------------------------------------
+      # The bundler writes "EPHEMORA TRACE_<v>_<arch>.<ext>" (with a space in
+      # the product name). Assets are staged under canonical, space-free
+      # names; those exact names are referenced in website/download.html.
+      - name: Rename bundles (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          VERSION="$(jq -r .version src-tauri/tauri.conf.json)"
+          mkdir -p bundle-out
+          cp "target/${{ matrix.rust-target }}/release/bundle/dmg/"*.dmg \
+             "bundle-out/EPHEMORA-TRACE_${VERSION}_${{ matrix.asset-arch }}.dmg"
+          ls -l bundle-out
+
+      - name: Rename bundles (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          New-Item -ItemType Directory -Force -Path bundle-out | Out-Null
+          Copy-Item "target/release/bundle/msi/*.msi" "bundle-out/EPHEMORA-TRACE_${version}_x64.msi"
+          Copy-Item "target/release/bundle/nsis/*-setup.exe" "bundle-out/EPHEMORA-TRACE_${version}_x64-setup.exe"
+          Get-ChildItem bundle-out
+
+      - name: Rename bundles (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          VERSION="$(jq -r .version src-tauri/tauri.conf.json)"
+          mkdir -p bundle-out
+          cp target/release/bundle/appimage/*.AppImage "bundle-out/EPHEMORA-TRACE_${VERSION}_amd64.AppImage"
+          cp target/release/bundle/deb/*.deb "bundle-out/EPHEMORA-TRACE_${VERSION}_amd64.deb"
+          ls -l bundle-out
+
+      - name: Upload bundles (workflow artifact)
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: bundle-out/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Only runs when every platform job above is green.
+  release:
+    name: Attach bundles to GitHub Release
+    needs: [bundle]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write # create the release and upload assets
+      actions: read # download the workflow artifacts
+    steps:
+      - name: Download all bundles
+        uses: actions/download-artifact@v8
+        with:
+          pattern: bundles-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate SHA256SUMS.txt (checksums for every asset)
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create / update GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          name: EPHEMORA TRACE ${{ github.ref_name }}
+          draft: false
+          # v0.1.0 → stable release; v0.1.0-beta.1 → pre-release
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          body: |
+            **Download:** pick the file for your platform below, or use the ready-made download page in `website/download.html` (its `latest/download` links always point at the newest release).
+
+            **macOS, unsigned build:** the app is not signed with an Apple Developer certificate in this configuration — on first launch, right-click `EPHEMORA TRACE.app` → **Open** (once), or allow it under *System Settings → Privacy & Security*.
+
+            **Verify your download:** `SHA256SUMS.txt` contains the SHA-256 checksum of every asset (e.g. `shasum -a 256 -c SHA256SUMS.txt` on macOS/Linux).
+          files: |
+            dist/EPHEMORA-TRACE_*
+            dist/SHA256SUMS.txt

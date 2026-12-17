@@ -1,0 +1,24 @@
+# build output
+/target
+/dist
+/src-tauri/gen
+/src-tauri/target
+
+# dependencies
+/node_modules
+
+# local data
+*.db
+*.db-shm
+*.db-wal
+.ephemora-trace/
+.env
+.env.*
+
+# OS / editor
+.DS_Store
+*.swp
+*.log
+.idea/
+.vscode/
+*.iml

@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Core tests + smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Unit and CLI tests
+        run: cargo test -p ephemora-core
+      - name: Build CLI
+        run: cargo build -p ephemora-core --bin ephemora
+      - name: Smoke test (API + CLI on a fresh database)
+        run: ./scripts/smoke.sh
+
+  version-sync:
+    name: Version metadata sync
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check version across Cargo, npm, Tauri and website metadata
+        run: python3 scripts/check_version_sync.py
+
+  frontend:
+    name: Frontend typecheck + build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - name: Typecheck and production build
+        run: npm run build
+
+  desktop-shell:
+    name: Desktop shell check (Tauri)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Check Tauri crate
+        run: cargo check -p ephemora-trace
+
+  e2e:
+    name: E2E (API + headless UI on a fresh database)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - name: Install Playwright + Chromium
+        run: |
+          npm install -D playwright@1.49.0 --no-save
+          npx playwright install --with-deps chromium
+      - name: Build CLI
+        run: cargo build -p ephemora-core --bin ephemora
+      - name: End-to-end tests (API + UI, fresh database)
+        env:
+          PLAYWRIGHT_MODULE: playwright
+        run: bash tests/e2e/run.sh

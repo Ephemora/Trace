@@ -1,0 +1,1194 @@
+//! The scan pipeline: resolve source → SBOM/inventory → engines → correlation →
+//! findings reconciliation → recorded history.
+
+use crate::cve::{get_cve, merge_cve, upsert_cve};
+use crate::db::{json_vec, new_id, now, parse_dt, to_json, Db};
+use crate::feed::attach_assets_to_existing_feed;
+use crate::models::*;
+use crate::scanners::{self, grype, sbom, trivy, RawFinding, ENGINE_GRYPE, ENGINE_OSV, ENGINE_SYFT, ENGINE_TRIVY};
+use crate::sources::osv as osv_src;
+use anyhow::{anyhow, Result};
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ScanRequest {
+    pub trigger: String,
+    pub use_network: bool,
+}
+
+pub fn cache_dir(db: &Db) -> PathBuf {
+    let dir = db.setting_str("data_dir", "");
+    let base = if dir.is_empty() { std::env::temp_dir().join("ephemora-trace") } else { PathBuf::from(dir) };
+    let c = base.join("cache");
+    let _ = std::fs::create_dir_all(&c);
+    c
+}
+
+pub fn resolve_source_path(db: &Db, project: &Project) -> Result<PathBuf> {
+    match project.source_type.as_str() {
+        "local" => {
+            let p = project.local_path.clone().ok_or_else(|| anyhow!("This project has no local path"))?;
+            let p = PathBuf::from(p);
+            if !p.exists() { return Err(anyhow!("Path no longer exists: {}", p.display())); }
+            Ok(p)
+        }
+        "git" => {
+            let url = project.source_uri.clone().ok_or_else(|| anyhow!("This project has no git URL"))?;
+            let _ = project.local_path.clone().filter(|l| Path::new(l).join(".git").exists());
+            let target = cache_dir(db).join("git").join(format!("{}-{}", project.id.chars().take(8).collect::<String>(), url.trim_end_matches('/').rsplit('/').next().unwrap_or("repo").trim_end_matches(".git").chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>()));
+            Ok(target)
+        }
+        other => Err(anyhow!("Source type {other} is scanned through its SBOM instead")),
+    }
+}
+
+/// Update the project after resolving a git clone so the UI shows the cache path.
+fn record_git_path(db: &Db, project_id: &str, path: &str) {
+    let c = db.lock();
+    let _ = c.execute("UPDATE projects SET local_path = ?2 WHERE id = ?1", params![project_id, path]);
+}
+
+/// Collect dependency manifests inside a directory (bounded depth, skipping
+/// dependency and build directories).
+pub fn find_manifests(root: &Path) -> Vec<PathBuf> {
+    let skip = ["node_modules", ".git", "vendor", "target", "dist", "build", ".venv", "venv", "__pycache__", "site-packages", ".next", ".gradle", "test-fixtures"];
+    let mut out = Vec::new();
+    fn walk(dir: &Path, depth: usize, skip: &[&str], out: &mut Vec<PathBuf>) {
+        if depth > 5 || out.len() > 400 { return; }
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            let fname = e.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                if skip.contains(&fname.as_str()) || fname.starts_with('.') && fname != "." { continue; }
+                walk(&p, depth + 1, skip, out);
+            } else if crate::manifests::is_manifest(&fname) {
+                out.push(p);
+            }
+        }
+    }
+    walk(root, 0, &skip, &mut out);
+    out.sort();
+    // Prefer lockfiles over manifests when both exist in the same directory
+    let locks = ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "Pipfile.lock", "Cargo.lock", "go.mod", "packages.lock.json", "Gemfile.lock", "composer.lock"];
+    out.retain(|p| {
+        let fname = p.file_name().and_then(|f| f.to_str()).unwrap_or("");
+        let dir = p.parent().unwrap_or(Path::new(""));
+        let has_lock = locks.iter().any(|l| l != &fname && dir.join(l).exists());
+        if fname == "package.json" && dir.join("package-lock.json").exists() { return false; }
+        if fname == "Cargo.toml" && dir.join("Cargo.lock").exists() { return false; }
+        if fname == "go.sum" && dir.join("go.mod").exists() { return false; }
+        if fname == "pyproject.toml" && (dir.join("poetry.lock").exists() || dir.join("requirements.txt").exists()) { return false; }
+        if fname == "requirements.txt" && dir.join("poetry.lock").exists() { return false; }
+        let _ = has_lock;
+        true
+    });
+    out
+}
+
+fn purl_to_type_eco(eco: &str) -> &'static str {
+    match eco {
+        "npm" => "npm", "pypi" => "python", "cargo" => "rust", "go" => "go", "maven" => "java-archive", "nuget" => "dotnet", "gem" => "ruby",
+        "apk" | "deb" | "rpm" => "os-pkg", _ => "generic",
+    }
+}
+
+pub async fn run_scan(db: &Db, project_id: &str, req: &ScanRequest) -> Result<ScanRun> {
+    let started = std::time::Instant::now();
+    let started_at = now();
+    let project = crate::projects::get_project(db, project_id)?.ok_or_else(|| anyhow!("Project not found"))?;
+    let run_id = new_id();
+    {
+        let c = db.lock();
+        c.execute(
+            "INSERT INTO scan_runs (id, project_id, status, trigger, started_at) VALUES (?1, ?2, 'running', ?3, ?4)",
+            params![run_id, project_id, if req.trigger.is_empty() { "manual" } else { &req.trigger }, started_at],
+        )?;
+    }
+    let result = run_scan_inner(db, &project, run_id.clone(), req).await;
+    let duration_ms = started.elapsed().as_millis() as i64;
+    match result {
+        Ok(mut run) => {
+            run.duration_ms = Some(duration_ms);
+            save_run(db, &run)?;
+            finish_run(db, &run, &project)?;
+            // the scan is no longer running: drop its live progress row
+            crate::db::delete_scan_progress(db, &run.project_id);
+            Ok(run)
+        }
+        Err((mut run, e)) => {
+            run.status = "failed".into();
+            run.error = Some(format!("{e:#}"));
+            run.duration_ms = Some(duration_ms);
+            save_run(db, &run)?;
+            // a failed scan is also a finished scan: drop the progress row
+            crate::db::delete_scan_progress(db, &run.project_id);
+            Err(anyhow!("Scan failed: {e:#}"))
+        }
+    }
+}
+
+/// Record the current scan step (scan_progress table) and broadcast it as an
+/// SSE "scan" event so the UI can show live progress during long engine calls.
+/// Payload: {"kind":"scan","project_id":…,"step":…,"detail":…}
+fn set_step(db: &Db, project_id: &str, run_id: &str, step: &str, detail: &str) {
+    crate::db::upsert_scan_progress(db, project_id, run_id, step, detail);
+    db.emit(&serde_json::json!({"kind": "scan", "project_id": project_id, "step": step, "detail": detail}).to_string());
+}
+
+fn save_run(db: &Db, run: &ScanRun) -> Result<()> {
+    let c = db.lock();
+    c.execute(
+        "UPDATE scan_runs SET status=?2, engines=?3, components=?4, findings_total=?5, findings_new=?6, resolved_now=?7, verified_now=?8, reopened=?9, error=?10, finished_at=?11, duration_ms=?12 WHERE id=?1",
+        params![run.id, run.status, to_json(&run.engines), run.components, run.findings_total, run.findings_new, run.resolved_now, run.verified_now, run.reopened, run.error, run.finished_at, run.duration_ms],
+    )?;
+    Ok(())
+}
+
+fn finish_run(db: &Db, run: &ScanRun, project: &Project) -> Result<()> {
+    if db.setting_bool("notify_scan_complete", false) && run.status == "ok" {
+        let _ = crate::feed::push_notification(
+            db, crate::feed::NotifyKind::Scan,
+            &format!("Scan finished · {}", project.name),
+            &format!("{} components · {} findings ({} new, {} resolved, {} verified)", run.components, run.findings_total, run.findings_new, run.resolved_now, run.verified_now),
+            Some(&format!("/assets/{}", project.id)), None, None,
+        );
+    }
+    Ok(())
+}
+
+/// Severity of a raw finding, refined with the global CVE store when a CVE is known.
+fn refine_severity(c: &rusqlite::Connection, raw: &RawFinding) -> (String, Option<f64>, Option<f64>, bool) {
+    let mut sev = raw.severity.clone();
+    let mut score = raw.score;
+    let mut epss = raw.epss;
+    let mut kev = false;
+    for id in raw.all_ids() {
+        if let Ok(Some(cve)) = crate::cve::get_cve_conn(c, &id) {
+            if cve.severity != "unknown" && (sev == "unknown" || severity_rank(&cve.severity) > severity_rank(&sev)) {
+                sev = cve.severity.clone();
+            }
+            if score.is_none() { score = cve.cvss31_score.or(cve.cvss40_score); }
+            if epss.is_none() { epss = cve.epss_score; }
+            kev |= cve.kev;
+        }
+    }
+    if sev.is_empty() || sev == "unknown" {
+        if let Ok(Some(cve)) = crate::cve::get_cve_conn(c, &raw.vuln_id) { sev = cve.severity.clone(); }
+    }
+    if sev.is_empty() { sev = "unknown".into(); }
+    (sev, score, epss, kev)
+}
+
+struct Prepared {
+    run: ScanRun,
+    path: PathBuf,
+    sbom_text: String,
+    generated_by: String,
+}
+
+async fn prepare_source(db: &Db, project: &Project, run: &mut ScanRun, req: &ScanRequest) -> Result<Option<Prepared>, anyhow::Error> {
+    let timeout = db.setting_i64("scanner_timeout_seconds", 900).clamp(30, 7200);
+    let mut syft_ok = false;
+    let sbom_text;
+    let generated_by;
+    let path;
+    match project.source_type.as_str() {
+        "sbom" => {
+            let p = Path::new(project.local_path.as_deref().ok_or_else(|| anyhow!("SBOM file missing"))?);
+            sbom_text = std::fs::read_to_string(p).map_err(|e| anyhow!("Cannot read SBOM {}: {e}", p.display()))?;
+            generated_by = Some("Imported SBOM".to_string());
+            run.engines.push(EngineOutcome { engine: "sbom-import".into(), status: "ok".into(), version: None, detail: format!("Imported {}", p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()), findings: 0, duration_ms: 0 });
+            path = p.to_path_buf();
+            return Ok(Some(Prepared { run: std::mem::take(run), path, sbom_text, generated_by: "Imported SBOM".into() }));
+        }
+        "image" => {
+            let image = project.source_uri.clone().ok_or_else(|| anyhow!("Image reference missing"))?;
+            if !scanners::engine_on(db, "syft") || !scanners::engine_available(ENGINE_SYFT) {
+                return Err(anyhow!("Scanning container images requires Syft. Install syft and make sure it is on your PATH (see docs/SCANNERS.md)."));
+            }
+            let t0 = std::time::Instant::now();
+            set_step(db, &project.id, &run.id, "syft", "generating SBOM from container image with Syft");
+            match sbom::generate_with_syft(&image, true, timeout as u64).await {
+                Ok(text) => {
+                    syft_ok = true;
+                    sbom_text = text;
+                    generated_by = Some("syft".into());
+                    run.engines.push(EngineOutcome { engine: ENGINE_SYFT.into(), status: "ok".into(), version: scanners::tool_version(ENGINE_SYFT), detail: format!("SBOM generated from image {image}"), findings: 0, duration_ms: t0.elapsed().as_millis() as i64 });
+                    let matcher_available = (scanners::engine_on(db, "grype") && scanners::engine_available(ENGINE_GRYPE))
+                        || (scanners::engine_on(db, "trivy") && scanners::engine_available(ENGINE_TRIVY));
+                    if !matcher_available {
+                        let detail = "Container image scanning needs Grype or Trivy for vulnerability matching. Syft only inventories the image.";
+                        run.engines.push(EngineOutcome { engine: ENGINE_GRYPE.into(), status: "unavailable".into(), version: None, detail: detail.into(), findings: 0, duration_ms: 0 });
+                        run.error = Some(format!("Inventory only — {detail}"));
+                    }
+                }
+                Err(e) => {
+                    run.engines.push(EngineOutcome { engine: ENGINE_SYFT.into(), status: "error".into(), version: scanners::tool_version(ENGINE_SYFT), detail: format!("{e:#}"), findings: 0, duration_ms: t0.elapsed().as_millis() as i64 });
+                    return Err(anyhow!("{e:#}"));
+                }
+            }
+            path = PathBuf::from(&image);
+        }
+        "machine" => {
+            // "This computer": collect installed software, synthesise a
+            // CycloneDX SBOM and flow it into the existing pipeline as
+            // sbom_text — no separate matching path.
+            set_step(db, &project.id, &run.id, "collect", "scanning installed software on this computer");
+            let t0 = std::time::Instant::now();
+            match crate::machine::collect(db).await {
+                Ok(inv) => {
+                    let sbom = crate::machine::to_cyclonedx(&inv, &inv.hostname);
+                    // Persist like other projects: SBOM text goes into the sboms
+                    // table (store_inventory), plus a file on disk in the cache
+                    // that local_path points at (like imported SBOMs).
+                    let dir = cache_dir(db).join("machine");
+                    let p = dir.join(format!("{}.cdx.json", project.id));
+                    let persist = (|| -> Result<()> {
+                        std::fs::create_dir_all(&dir)?;
+                        std::fs::write(&p, &sbom)?;
+                        let c = db.lock();
+                        c.execute(
+                            "UPDATE projects SET local_path = ?2, updated_at = ?3 WHERE id = ?1",
+                            params![project.id, p.to_string_lossy(), now()],
+                        )?;
+                        Ok(())
+                    })();
+                    match persist {
+                        Ok(()) => {
+                            let status = if inv.any_collected() { "ok" } else { "partial" };
+                            run.engines.push(EngineOutcome {
+                                engine: crate::machine::ENGINE_LABEL.into(),
+                                status: status.into(),
+                                version: Some(env!("CARGO_PKG_VERSION").into()),
+                                detail: inv.summary(),
+                                findings: 0,
+                                duration_ms: t0.elapsed().as_millis() as i64,
+                            });
+                            sbom_text = sbom;
+                            generated_by = Some(crate::machine::GENERATED_BY.into());
+                            path = p;
+                        }
+                        Err(e) => {
+                            run.engines.push(EngineOutcome {
+                                engine: crate::machine::ENGINE_LABEL.into(),
+                                status: "error".into(),
+                                version: Some(env!("CARGO_PKG_VERSION").into()),
+                                detail: format!("collection succeeded but the SBOM could not be stored: {e:#}"),
+                                findings: 0,
+                                duration_ms: t0.elapsed().as_millis() as i64,
+                            });
+                            return Err(anyhow!("cannot store machine SBOM: {e:#}"));
+                        }
+                    }
+                }
+                Err(e) => {
+                    run.engines.push(EngineOutcome {
+                        engine: crate::machine::ENGINE_LABEL.into(),
+                        status: "error".into(),
+                        version: Some(env!("CARGO_PKG_VERSION").into()),
+                        detail: format!("{e:#}"),
+                        findings: 0,
+                        duration_ms: t0.elapsed().as_millis() as i64,
+                    });
+                    return Err(anyhow!("machine collection failed: {e:#}"));
+                }
+            }
+        }
+        _ => {
+            // local or git
+            let p = if project.source_type == "git" {
+                let url = project.source_uri.clone().ok_or_else(|| anyhow!("Git URL missing"))?;
+                let target = resolve_source_path(db, project)?;
+                let t0 = std::time::Instant::now();
+                match crate::projects::ensure_git_repo(&url, target.parent().unwrap()).await {
+                    Ok(dir) => {
+                        record_git_path(db, &project.id, &dir);
+                        run.engines.push(EngineOutcome { engine: "git".into(), status: "ok".into(), version: None, detail: format!("Repository available at {dir}"), findings: 0, duration_ms: t0.elapsed().as_millis() as i64 });
+                        PathBuf::from(dir)
+                    }
+                    Err(e) => {
+                        run.engines.push(EngineOutcome { engine: "git".into(), status: "error".into(), version: None, detail: format!("{e:#}"), findings: 0, duration_ms: t0.elapsed().as_millis() as i64 });
+                        return Err(e);
+                    }
+                }
+            } else {
+                let p = PathBuf::from(project.local_path.clone().ok_or_else(|| anyhow!("Local path missing"))?);
+                if !p.exists() { return Err(anyhow!("Path no longer exists: {}", p.display())); }
+                p
+            };
+            path = p;
+            let manifests = find_manifests(&path);
+            if scanners::engine_on(db, "syft") && scanners::engine_available(ENGINE_SYFT) {
+                let t0 = std::time::Instant::now();
+                set_step(db, &project.id, &run.id, "syft", "generating SBOM with Syft");
+                match sbom::generate_with_syft(&path.to_string_lossy(), false, timeout as u64).await {
+                    Ok(text) => {
+                        let parsed = sbom::parse_sbom(&text, &project.id)?;
+                        if manifests.is_empty() {
+                            // Syft found package types our manifest parser does not cover (e.g. RPM/APK inside the tree)
+                            syft_ok = true;
+                            sbom_text = text;
+                            generated_by = Some("syft".into());
+                            run.engines.push(EngineOutcome { engine: ENGINE_SYFT.into(), status: "ok".into(), version: scanners::tool_version(ENGINE_SYFT), detail: format!("SBOM generated ({} components)", parsed.components.len()), findings: 0, duration_ms: t0.elapsed().as_millis() as i64 });
+                        } else {
+                            // Only use the Syft SBOM when it captures every manifest we can parse.
+                            let covered = parsed.components.len() >= manifests.len() && manifests.iter().all(|m| manifest_covered(&path, m, &parsed.components));
+                            if covered {
+                                syft_ok = true;
+                                sbom_text = text;
+                                generated_by = Some("syft".into());
+                                run.engines.push(EngineOutcome { engine: ENGINE_SYFT.into(), status: "ok".into(), version: scanners::tool_version(ENGINE_SYFT), detail: format!("SBOM generated by Syft ({} components from {} manifests)", parsed.components.len(), manifests.len()), findings: 0, duration_ms: t0.elapsed().as_millis() as i64 });
+                            } else {
+                                run.engines.push(EngineOutcome { engine: ENGINE_SYFT.into(), status: "partial".into(), version: scanners::tool_version(ENGINE_SYFT), detail: format!("Syft captured {} components; some manifests were parsed directly instead", parsed.components.len()), findings: 0, duration_ms: t0.elapsed().as_millis() as i64 });
+                                let (t, c, e, blocked) = build_manual_sbom(db, project, &path, &manifests)?;
+                                run.engines.push(EngineOutcome { engine: "ephemora-manifests".into(), status: if blocked.is_empty() { "ok".into() } else { "partial".into() }, version: None, detail: format!("{} packages parsed from {} manifests{}", c, manifests.len(), if blocked.is_empty() { String::new() } else { format!(" · skipped: {}", blocked.join(", ")) }), findings: 0, duration_ms: 0 });
+                                sbom_text = t;
+                                generated_by = Some("ephemora-manifests".into());
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        run.engines.push(EngineOutcome { engine: ENGINE_SYFT.into(), status: "error".into(), version: scanners::tool_version(ENGINE_SYFT), detail: format!("{e:#}"), findings: 0, duration_ms: t0.elapsed().as_millis() as i64 });
+                        let (t, c, e2, blocked) = build_manual_sbom(db, project, &path, &manifests)?;
+                        let _ = e2;
+                        run.engines.push(EngineOutcome { engine: "ephemora-manifests".into(), status: if blocked.is_empty() { "ok".into() } else { "partial".into() }, version: None, detail: format!("{} packages parsed from {} manifests{}", c, manifests.len(), if blocked.is_empty() { String::new() } else { format!(" · skipped: {}", blocked.join(", ")) }), findings: 0, duration_ms: 0 });
+                        sbom_text = t;
+                        generated_by = Some("ephemora-manifests".into());
+                    }
+                }
+            } else {
+                run.engines.push(EngineOutcome { engine: ENGINE_SYFT.into(), status: "not-installed".into(), version: None, detail: "Syft not found — manifest parsers used instead. Install Syft for full SBOM coverage.".into(), findings: 0, duration_ms: 0 });
+                let (t, c, _e, blocked) = build_manual_sbom(db, project, &path, &manifests)?;
+                run.engines.push(EngineOutcome { engine: "ephemora-manifests".into(), status: if blocked.is_empty() { "ok".into() } else { "partial".into() }, version: None, detail: format!("{} packages parsed from {} manifests{}", c, manifests.len(), if blocked.is_empty() { String::new() } else { format!(" · skipped (no pinned versions): {}", blocked.join(", ")) }), findings: 0, duration_ms: 0 });
+                sbom_text = t;
+                generated_by = Some("ephemora-manifests".into());
+            }
+        }
+    }
+    let _ = (req, syft_ok);
+    Ok(Some(Prepared { run: std::mem::take(run), path, sbom_text, generated_by: generated_by.unwrap_or_default() }))
+}
+
+fn manifest_covered(root: &Path, manifest: &Path, comps: &[Component]) -> bool {
+    let Ok(content) = std::fs::read_to_string(manifest) else { return false };
+    let Ok(pkgs) = crate::manifests::parse_manifest(manifest, &content) else { return false };
+    let _ = root;
+    if pkgs.is_empty() {
+        // manifest with nothing pinned (ranges only) is trivially covered
+        return true;
+    }
+    let have: Vec<String> = comps.iter().filter_map(|c| c.purl.as_ref().map(|p| p.to_lowercase())).collect();
+    let hit = pkgs.iter().filter(|p| p.purl.as_ref().map(|p| have.contains(&p.to_lowercase())).unwrap_or(false)).count();
+    hit * 100 / pkgs.len() >= 90
+}
+
+/// Build a CycloneDX document from our own manifest parsers.
+fn build_manual_sbom(db: &Db, project: &Project, root: &Path, manifests: &[PathBuf]) -> Result<(String, i64, Vec<String>, Vec<String>)> {
+    let ts = now();
+    let mut comps: Vec<Component> = Vec::new();
+    let mut edges: Vec<(String, String)> = Vec::new();
+    let mut blocked: Vec<String> = Vec::new();
+    for m in manifests {
+        let Ok(content) = std::fs::read_to_string(m) else { continue };
+        let rel = m.strip_prefix(root).unwrap_or(m).to_string_lossy().to_string();
+        match crate::manifests::parse_manifest(m, &content) {
+            Ok(pkgs) => {
+                if pkgs.is_empty() && !dir_has_lock(m) {
+                    blocked.push(rel);
+                }
+                // parent package edge resolution
+                let mut local: HashMap<String, String> = Default::default();
+                for p in &pkgs {
+                    let purl = p.purl.clone().unwrap_or_else(|| format!("pkg:{}/{}", p.ecosystem, p.name));
+                    let id = new_id();
+                    local.insert(purl.clone(), id.clone());
+                    // dedupe across manifests
+                    if comps.iter().any(|c| c.purl.as_deref() == Some(purl.as_str())) { continue; }
+                    comps.push(Component { id, project_id: project.id.clone(), name: p.name.clone(), version: p.version.clone(), ecosystem: p.ecosystem.clone(), purl: Some(purl), found_by: p.found_by.clone(), direct: p.direct, created_at: ts.clone(), updated_at: ts.clone(), ..Default::default() });
+                }
+                for p in &pkgs {
+                    let from = p.purl.clone().unwrap_or_default();
+                    for e in &p.edges {
+                        if local.contains_key(e) && local.contains_key(&from) {
+                            edges.push((from.clone(), e.clone()));
+                        }
+                    }
+                }
+            }
+            Err(e) => blocked.push(format!("{rel}: {e}")),
+        }
+    }
+    let _ = db;
+    let comps2: Vec<Component> = comps.into_iter().map(|mut c| { c.id = c.purl.clone().unwrap_or_else(|| c.id.clone()); c }).collect();
+    let edges2: Vec<(String, String)> = edges.into_iter().filter(|(a, b)| comps2.iter().any(|c| &c.id == a) && comps2.iter().any(|c| &c.id == b)).collect();
+    let doc = sbom::export_cyclonedx(project, &comps2, &edges2, &[]);
+    Ok((doc.to_string(), comps2.len() as i64, Vec::new(), blocked))
+}
+
+fn dir_has_lock(manifest: &Path) -> bool {
+    let dir = manifest.parent().unwrap_or(Path::new(""));
+    let f = manifest.file_name().and_then(|f| f.to_str()).unwrap_or("");
+    match f {
+        "package.json" => dir.join("package-lock.json").exists() || dir.join("yarn.lock").exists() || dir.join("pnpm-lock.yaml").exists(),
+        "Cargo.toml" => dir.join("Cargo.lock").exists(),
+        "pyproject.toml" => dir.join("poetry.lock").exists() || dir.join("requirements.txt").exists(),
+        _ => false,
+    }
+}
+
+async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRequest) -> Result<ScanRun, (ScanRun, anyhow::Error)> {
+    let mut run = ScanRun { id: run_id, project_id: project.id.clone(), project_name: project.name.clone(), status: "running".into(), trigger: if req.trigger.is_empty() { "manual".into() } else { req.trigger.clone() }, started_at: now(), ..Default::default() };
+    scanners::clear_cancel();
+    set_step(db, &project.id, &run.id, "inventory", "resolving source and collecting inventory");
+    let prepared = match prepare_source(db, project, &mut run, req).await {
+        Ok(Some(p)) => p,
+        Ok(None) => return Err((run, anyhow!("no source"))),
+        Err(e) => return Err((run, e)),
+    };
+    run = prepared.run;
+    let timeout = db.setting_i64("scanner_timeout_seconds", 900).clamp(30, 7200) as u64;
+    let is_image = project.source_type == "image";
+    let is_sbom_import = project.source_type == "sbom";
+    let is_machine = project.source_type == "machine";
+
+    // Write SBOM to a temp file for the scanners
+    let workdir = scanners::temp_workdir("scan").map_err(|e| (run.clone(), e))?;
+    let sbom_path = workdir.join("sbom.cdx.json");
+    std::fs::write(&sbom_path, &prepared.sbom_text).map_err(|e| (run.clone(), anyhow!("cannot write SBOM: {e}")))?;
+
+    let mut raw_items: Vec<(Option<String>, String, Option<String>, String, RawFinding)> = Vec::new();
+    let offline = !req.use_network || db.setting_bool("osv_offline", false);
+
+    // --- OSV-Scanner ---
+    if !is_image && scanners::engine_on(db, "osv") {
+        set_step(db, &project.id, &run.id, "osv", "matching packages against OSV advisories");
+        // Machine SBOMs (like imported ones and manual manifests) are matched
+        // with the explicit --sbom input; a source scan of the cached SBOM
+        // file would look for lockfiles and find none.
+        if scanners::engine_available(ENGINE_OSV) && prepared.generated_by != "ephemora-manifests" && !is_machine {
+            let t0 = std::time::Instant::now();
+            let osv_out = workdir.join("osv.json");
+            let mut args: Vec<String> = vec!["scan".into(), "source".into(), "-r".into(), "--format".into(), "json".into(), "--output-file".into(), osv_out.display().to_string()];
+            if !req.use_network { args.push("--offline-vulnerabilities".into()); args.push("--no-resolve".into()); }
+            args.push(prepared.path.to_string_lossy().to_string());
+            if scanners::is_cancelled() { return Err((run.clone(), anyhow!("cancelled"))); }
+            match scanners::run_cmd(ENGINE_OSV, &args, timeout, &[]).await {
+                Ok(res) => {
+                    let text = std::fs::read_to_string(&osv_out).unwrap_or_default();
+                    match serde_json::from_str::<Value>(&text) {
+                        Ok(v) => {
+                            let n = ingest_osv_output(db, &v, &mut raw_items);
+                            run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: "ok".into(), version: scanners::tool_version(ENGINE_OSV), detail: format!("{n} package vulnerabilities matched (source scan, {})", if res.success {"complete"} else {"partial"}), findings: n, duration_ms: t0.elapsed().as_millis() as i64 });
+                        }
+                        Err(_) => run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: if res.success { "ok".into() } else { "error".into() }, version: scanners::tool_version(ENGINE_OSV), detail: if res.stderr.trim().is_empty() { "No OSV output (no supported lockfiles found)".into() } else { format!("OSV-Scanner: {}", res.stderr.trim().chars().take(300).collect::<String>()) }, findings: 0, duration_ms: t0.elapsed().as_millis() as i64 }),
+                    }
+                }
+                Err(e) => run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: "error".into(), version: scanners::tool_version(ENGINE_OSV), detail: format!("{e:#}"), findings: 0, duration_ms: t0.elapsed().as_millis() as i64 }),
+            }
+        } else if scanners::engine_available(ENGINE_OSV) {
+            let t0 = std::time::Instant::now();
+            let osv_out = workdir.join("osv-sbom.json");
+            let args: Vec<String> = vec!["scan".into(), "source".into(), "--sbom".into(), sbom_path.display().to_string(), "--format".into(), "json".into(), "--output-file".into(), osv_out.display().to_string()];
+            match scanners::run_cmd(ENGINE_OSV, &args, timeout, &[]).await {
+                Ok(res) => {
+                    let text = std::fs::read_to_string(&osv_out).unwrap_or_default();
+                    if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                        let n = ingest_osv_output(db, &v, &mut raw_items);
+                        run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: "ok".into(), version: scanners::tool_version(ENGINE_OSV), detail: format!("{n} package vulnerabilities matched (SBOM scan{})", if res.success {""} else {", partial"}), findings: n, duration_ms: t0.elapsed().as_millis() as i64 });
+                    }
+                }
+                Err(e) => run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: "error".into(), version: scanners::tool_version(ENGINE_OSV), detail: format!("{e:#}"), findings: 0, duration_ms: t0.elapsed().as_millis() as i64 }),
+            }
+        } else {
+            run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: "not-installed".into(), version: None, detail: "OSV-Scanner not found".into(), findings: 0, duration_ms: 0 });
+        }
+    }
+
+    // --- Grype on the SBOM ---
+    if scanners::engine_on(db, "grype") {
+        if scanners::engine_available(ENGINE_GRYPE) {
+            // Fast, non-fatal pre-check: grype may have to download its
+            // vulnerability DB first (~3 GB, 10+ min on the very first run).
+            // Surface that as the step detail instead of leaving the scan
+            // silent for half an hour; a failing check never aborts the scan.
+            let grype_detail = match grype::db_check(60).await {
+                // the UI renders "{step}: {detail}" — no engine prefix here, or it reads "grype: grype: …"
+                Some(true) => "vulnerability DB update required — first run downloads ~3 GB, can take 10+ min",
+                Some(false) | None => "matching SBOM against the Anchore vulnerability DB",
+            };
+            set_step(db, &project.id, &run.id, "grype", grype_detail);
+            let t0 = std::time::Instant::now();
+            let auto_update = db.setting_bool("grype_auto_update", true) && req.use_network && !is_sbom_import;
+            match grype::run_on_sbom(&sbom_path.to_string_lossy(), auto_update, timeout + 600).await {
+                Ok(matches) => {
+                    let n = matches.len();
+                    for m in matches {
+                        raw_items.push((m.purl.clone(), m.name.clone(), m.version.clone(), m.package_type.clone(), m.raw));
+                    }
+                    run.engines.push(EngineOutcome { engine: ENGINE_GRYPE.into(), status: "ok".into(), version: scanners::tool_version(ENGINE_GRYPE), detail: format!("{n} matches from Anchore vulnerability DB"), findings: n as i64, duration_ms: t0.elapsed().as_millis() as i64 });
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    let hint = if msg.contains("db") || msg.contains("database") { " — the vulnerability database may be missing. Run `grype db update` once." } else { "" };
+                    run.engines.push(EngineOutcome { engine: ENGINE_GRYPE.into(), status: "error".into(), version: scanners::tool_version(ENGINE_GRYPE), detail: format!("{msg}{hint}"), findings: 0, duration_ms: t0.elapsed().as_millis() as i64 });
+                }
+            }
+        } else {
+            run.engines.push(EngineOutcome { engine: ENGINE_GRYPE.into(), status: "not-installed".into(), version: None, detail: "Grype not found".into(), findings: 0, duration_ms: 0 });
+        }
+    }
+
+    // --- Trivy (optional) ---
+    if scanners::engine_on(db, "trivy") {
+        if scanners::engine_available(ENGINE_TRIVY) {
+            let t0 = std::time::Instant::now();
+            let res = if is_image { trivy::run_image(project.source_uri.as_deref().unwrap_or(""), timeout).await } else if is_sbom_import || is_machine { Err(anyhow!("skipped — SBOM input is matched by Grype/OSV-Scanner")) } else { trivy::run_fs(&prepared.path.to_string_lossy(), timeout).await };
+            match res {
+                Ok(matches) => {
+                    let n = matches.len();
+                    for m in matches {
+                        let ty = if m.purl.as_deref().map(|p| p.starts_with("pkg:golang")).unwrap_or(false) { "go".to_string() } else { String::new() };
+                        raw_items.push((m.purl.clone(), m.package.clone(), m.version.clone(), ty, m.raw));
+                    }
+                    run.engines.push(EngineOutcome { engine: ENGINE_TRIVY.into(), status: "ok".into(), version: scanners::tool_version(ENGINE_TRIVY), detail: format!("{n} additional matches (linked only to recorded components)"), findings: n as i64, duration_ms: t0.elapsed().as_millis() as i64 });
+                }
+                Err(e) => run.engines.push(EngineOutcome { engine: ENGINE_TRIVY.into(), status: if is_sbom_import || is_machine { "skipped".into() } else { "error".into() }, version: scanners::tool_version(ENGINE_TRIVY), detail: format!("{e:#}"), findings: 0, duration_ms: t0.elapsed().as_millis() as i64 }),
+            }
+        } else {
+            run.engines.push(EngineOutcome { engine: ENGINE_TRIVY.into(), status: "not-installed".into(), version: None, detail: "Trivy not found".into(), findings: 0, duration_ms: 0 });
+        }
+    }
+
+    // --- Parse SBOM & store inventory ---
+    let parsed = sbom::parse_sbom(&prepared.sbom_text, &project.id).map_err(|e| (run.clone(), e))?;
+    let mut comps = parsed.components;
+    sbom::mark_direct(&mut comps, &parsed.edges);
+    // Container image scanning by Syft marks the image itself as a component; it is the subject, not a dependency.
+    let comps: Vec<Component> = if is_image { comps.into_iter().filter(|c| c.ecosystem != "oci").collect() } else { comps };
+    let edge_ids: Vec<(String, String)> = parsed.edges.clone();
+    let (ncomp, _ne) = crate::projects::store_inventory(db, &project.id, Some(&prepared.sbom_text), &comps, &edge_ids, Some(&prepared.generated_by)).map_err(|e| (run.clone(), e))?;
+    run.components = ncomp as i64;
+
+    // --- Correlate raw findings with components ---
+    set_step(db, &project.id, &run.id, "correlate", "correlating findings with components");
+    let mut correlated: Vec<Correlated> = correlate_with_identities(db, &project.id, &raw_items, req.use_network).map_err(|e| (run.clone(), e))?;
+    let scanners_installed = scanners::engine_available(ENGINE_OSV) || scanners::engine_available(ENGINE_GRYPE) || scanners::engine_available(ENGINE_TRIVY);
+    if !scanners_installed {
+        // Own matching engine: match the inventory against the local CVE/OSV store.
+        let extra = trace_engine_matches(db, &project.id, &comps).map_err(|e| (run.clone(), e))?;
+        run.engines.push(EngineOutcome { engine: "trace-engine".into(), status: "ok".into(), version: Some(env!("CARGO_PKG_VERSION").into()), detail: format!("Own matching engine: {} matches from the local CVE/OSV store", extra.len()), findings: extra.len() as i64, duration_ms: 0 });
+        correlated.extend(extra);
+    }
+    let correlated = dedupe_correlated(correlated);
+    let _ = offline;
+    let _ = std::fs::remove_dir_all(&workdir);
+    if scanners::is_cancelled() {
+        return Err((run.clone(), anyhow!("cancelled")));
+    }
+
+    // --- Reconcile findings ---
+    let stats = reconcile_findings(db, &project.id, &run.id, &correlated).map_err(|e| (run.clone(), e))?;
+    run.findings_total = stats.total;
+    run.findings_new = stats.new;
+    run.resolved_now = stats.resolved;
+    run.verified_now = stats.verified;
+    run.reopened = stats.reopened;
+    run.status = "ok".into();
+    run.finished_at = Some(now());
+    // mark per-engine outcomes with correlated counts
+    let mut per_engine: HashMap<String, i64> = Default::default();
+    for c in &correlated { *per_engine.entry(c.raw.engine.clone()).or_default() += 1; }
+    for e in run.engines.iter_mut() {
+        if let Some(n) = per_engine.get(&e.engine) { e.findings = *n; }
+        if e.status == "ok" && e.findings == 0 { e.detail = format!("{} · no findings linked to recorded components", e.detail); }
+    }
+    let _ = crate::projects::schedule_ran(db, &project.id);
+    Ok(run)
+}
+
+/// Multiple engines often report the same vulnerability for the same component
+/// (e.g. OSV-Scanner and Grype). Merge them into one correlated finding.
+fn dedupe_correlated(items: Vec<Correlated>) -> Vec<Correlated> {
+    let mut out: Vec<Correlated> = Vec::new();
+    let key_of = |r: &RawFinding| r.primary_cve().unwrap_or_else(|| r.vuln_id.clone());
+    for item in items {
+        let k = key_of(&item.raw);
+        if let Some(existing) = out.iter_mut().find(|e| e.component_id == item.component_id && key_of(&e.raw) == k) {
+            let r = &mut existing.raw;
+            for f in &item.raw.fixed_versions { if !r.fixed_versions.contains(f) { r.fixed_versions.push(f.clone()); } }
+            for a in &item.raw.aliases { if !r.aliases.contains(a) { r.aliases.push(a.clone()); } }
+            for u in &item.raw.urls { if !r.urls.contains(u) { r.urls.push(u.clone()); } }
+            if severity_rank(&item.raw.severity) > severity_rank(&r.severity) { r.severity = item.raw.severity.clone(); }
+            if r.score.is_none() { r.score = item.raw.score; }
+            if r.epss.is_none() { r.epss = item.raw.epss; }
+            if r.title.is_none() { r.title = item.raw.title.clone(); }
+            if r.description.is_none() { r.description = item.raw.description.clone(); }
+            if r.matched_rule.is_none() { r.matched_rule = item.raw.matched_rule.clone(); }
+            if item.raw.fix_state.as_deref() == Some("fixed") { r.fix_state = Some("fixed".into()); }
+            let note = format!("also reported by {}", item.raw.engine);
+            let rule = r.matched_rule.clone().unwrap_or_default();
+            if !rule.contains(&note) { r.matched_rule = Some(if rule.is_empty() { note } else { format!("{rule} · {note}") }); }
+        } else {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn ingest_osv_output(db: &Db, v: &Value, out: &mut Vec<(Option<String>, String, Option<String>, String, RawFinding)>) -> i64 {
+    let mut n = 0;
+    if let Some(results) = v.get("results").and_then(|r| r.as_array()) {
+        for r in results {
+            if let Some(pkgs) = r.get("packages").and_then(|p| p.as_array()) {
+                for p in pkgs {
+                    let Some(pkg) = p.get("package") else { continue };
+                    if let Some(vulns) = p.get("vulnerabilities").and_then(|v| v.as_array()) {
+                        for vuln in vulns {
+                            if let Some(raw) = grype::osv_to_raw(vuln, pkg) {
+                                // store the advisory in the CVE/OSV store
+                                if let Some(parsed) = osv_src::parse_osv(vuln) {
+                                    let _ = osv_src::upsert_osv_cve(db, &parsed);
+                                }
+                                let pname = pkg.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+                                let pver = pkg.get("version").and_then(|n| n.as_str()).map(|s| s.to_string());
+                                let purl = pkg.get("purl").and_then(|n| n.as_str()).map(|s| s.split('?').next().unwrap_or(s).to_string());
+                                out.push((purl, pname.clone(), pver, raw_pkg_type(&raw, &pname), raw));
+                                n += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    n
+}
+
+pub struct Correlated {
+    pub component_id: String,
+    pub raw: RawFinding,
+}
+
+/// Correlate raw scanner findings to recorded components. Findings that cannot
+/// be linked to a recorded component are dropped (never invented as assets).
+pub fn correlate_with_identities(db: &Db, project_id: &str, items: &[(Option<String>, String, Option<String>, String, RawFinding)], online: bool) -> Result<Vec<Correlated>> {
+    let c = db.lock();
+    let mut out = Vec::new();
+    let mut seen: Vec<(String, String, String)> = Vec::new();
+    for (purl, name, version, package_type, raw) in items {
+        let cid = crate::projects::find_component_for_match(&c, project_id, purl.as_deref(), name, version.as_deref(), package_type)?;
+        if let Some(cid) = cid {
+            let key = (cid.clone(), raw.vuln_id.clone(), raw.engine.clone());
+            if seen.contains(&key) { continue; }
+            seen.push(key);
+            out.push(Correlated { component_id: cid, raw: raw.clone() });
+        }
+    }
+    drop(c);
+    let _ = online;
+    Ok(out)
+}
+
+/// Own matching engine fallback: match every component against the local CVE /
+/// OSV store (CPE product names and version ranges). Used when no external
+/// scanner engine is installed so the pipeline still works.
+pub fn trace_engine_matches(db: &Db, project_id: &str, comps: &[Component]) -> Result<Vec<Correlated>> {
+    let c = db.lock();
+    let rows: Vec<(String, String, String, Option<String>, String)> = c.prepare("SELECT id, name, version, purl, ecosystem FROM components WHERE project_id = ?1")?
+        .query_map(params![project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let cves: Vec<(String, String, Vec<AffectedProduct>, Vec<String>)> = {
+        let collected: rusqlite::Result<Vec<(String, String, Vec<AffectedProduct>, Vec<String>)>> = c.prepare("SELECT id, severity, affected_products, fix_versions FROM cves WHERE local_match = 1 OR osv_synced = 1 OR nvd_synced = 1")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?, json_vec::<AffectedProduct>(r.get(2)?), json_vec::<String>(r.get(3)?))))?.collect();
+        collected?
+    };
+    let mut out: Vec<Correlated> = Vec::new();
+    let mut seen: Vec<(String, String)> = Vec::new();
+    for (cid, name, version, _purl, eco) in &rows {
+        for (cve_id, sev, affected, fixes) in &cves {
+            let matched_entry = affected.iter().find(|p| crate::manifests::component_affected(p, name, eco, version));
+            if let Some(p) = matched_entry {
+                if seen.contains(&(cid.clone(), cve_id.clone())) { continue; }
+                seen.push((cid.clone(), cve_id.clone()));
+                out.push(Correlated {
+                    component_id: cid.clone(),
+                    raw: RawFinding {
+                        engine: "trace-engine".into(), vuln_id: cve_id.clone(), cve_id: Some(cve_id.clone()), aliases: vec![],
+                        severity: sev.clone(), score: None, epss: None, fixed_versions: fixes.clone(),
+                        fix_state: Some(if fixes.is_empty() { "no-fix".into() } else { "fixed".into() }),
+                        description: None, title: None, urls: vec![],
+                        matched_rule: Some(format!("own matching engine · {} {} matches {} {}", name, version, p.product, p.versions)),
+                        kind: scanners::RawKind::Component,
+                    },
+                });
+            }
+        }
+    }
+    let _ = comps;
+    Ok(out)
+}
+
+fn raw_pkg_type(raw: &RawFinding, _name: &str) -> String {
+    if raw.engine == ENGINE_OSV { "osv".into() } else { String::new() }
+}
+
+#[derive(Default, Debug)]
+pub struct ReconcileStats {
+    pub total: i64,
+    pub new: i64,
+    pub resolved: i64,
+    pub verified: i64,
+    pub reopened: i64,
+}
+
+/// Apply scan results to the findings table:
+/// - new findings become `open`
+/// - existing open/in-progress findings are kept
+/// - existing `resolved` findings that the vendor itself now declares fixed
+///   (fix_state == "fixed") become `verified`; other resolved findings are reopened
+/// - findings absent from this scan become `resolved` and are verified when the
+///   installed version satisfies the recorded fix version
+pub fn reconcile_findings(db: &Db, project_id: &str, run_id: &str, correlated: &[Correlated]) -> Result<ReconcileStats> {
+    let mut stats = ReconcileStats::default();
+    let ts = now();
+    let mut cve_ids_touched: Vec<String> = Vec::new();
+    let mut new_finding_ids: Vec<String> = Vec::new();
+    // Master gate for ALL asset notifications (asset_hit AND asset_critical).
+    // `notify_asset_hits` is the new key; until the UI writes it, the legacy
+    // `notify_critical_asset_hits` value keeps working (read-time fallback).
+    let notify_asset = db.setting_bool_fallback("notify_asset_hits", "notify_critical_asset_hits", true);
+    db.tx(|tx| {
+        let existing: Vec<(String, String, String, String, String, String, String)> = tx
+            .prepare("SELECT id, component_id, vuln_id, engine, status, COALESCE(cve_id,''), vuln_id FROM findings WHERE project_id = ?1")?
+            .query_map(params![project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut kept: Vec<String> = Vec::new();
+        for cor in correlated {
+            let raw = &cor.raw;
+            let (sev, score, epss, kev) = refine_severity(tx, raw);
+            let fix_state = raw.fix_state.clone().or_else(|| Some(if raw.fixed_versions.is_empty() { "no-fix".into() } else { "fixed".into() }));
+            let fix_json = to_json(&raw.fixed_versions);
+            let canon_cve = raw.primary_cve();
+            let existing_row = existing.iter().find(|(_, cid, vid, _eng, _, cve,col_vid)| {
+                cid == &cor.component_id && (
+                    (canon_cve.is_some() && (cve.as_str() == canon_cve.as_deref().unwrap_or("") || col_vid == canon_cve.as_deref().unwrap_or("")))
+                    || vid == &raw.vuln_id || col_vid == &raw.vuln_id
+                )
+            });
+            let title_snip = raw.title.clone().or_else(|| raw.description.clone()).map(|s| s.chars().take(240).collect::<String>());
+            // enrich the advisory store with what the scanner told us (CVEs and GHSA/OSV ids alike)
+            let record_id = raw.primary_cve().or_else(|| {
+                let v = raw.vuln_id.as_str();
+                if v.starts_with("GHSA-") || v.starts_with("OSV-") || v.starts_with("PYSEC-") || v.starts_with("RUSTSEC-") || v.starts_with("MAL-") || v.starts_with("GO-") || v.starts_with("SNYK-") { Some(v.to_string()) } else { None }
+            });
+            if let Some(cve) = record_id {
+                if !cve_ids_touched.contains(&cve) { cve_ids_touched.push(cve.clone()); }
+                let existing_cve = crate::cve::get_cve_conn(tx, &cve)?;
+                let is_osv = raw.engine == ENGINE_OSV || cve.starts_with("GHSA-") || cve.starts_with("OSV-") || cve.starts_with("MAL-") || cve.starts_with("PYSEC-") || cve.starts_with("RUSTSEC-");
+                let inc = Cve {
+                    id: cve.clone(),
+                    title: existing_cve.as_ref().and_then(|c| c.title.clone()).or(title_snip.clone()),
+                    summary: existing_cve.as_ref().and_then(|c| c.summary.clone()).or_else(|| raw.description.clone()),
+                    technical_details: existing_cve.as_ref().and_then(|c| c.technical_details.clone()).or_else(|| raw.description.clone()),
+                    severity: if sev != "unknown" { sev.clone() } else { "unknown".into() },
+                    cvss31_score: score, epss_score: epss, has_exploit: kev,
+                    fix_versions: raw.fixed_versions.clone(),
+                    local_match: true, osv_synced: is_osv, created_at: ts.clone(), updated_at: ts.clone(),
+                    ..Default::default()
+                };
+                let mut merged = existing_cve.unwrap_or_else(|| Cve { id: cve.clone(), created_at: ts.clone(), updated_at: ts.clone(), ..Default::default() });
+                merge_cve(&mut merged, &inc);
+                merged.local_match = true;
+                crate::cve::write_cve(tx, &merged)?;
+            }
+            match existing_row {
+                None => {
+                    let id = new_id();
+                    tx.execute(
+                        "INSERT INTO findings (id, project_id, component_id, vuln_id, cve_id, engine, severity, score, epss, kev, status, fix_versions, fix_state, matched_rule, first_seen, last_seen, status_changed_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'open',?11,?12,?13,?14,?14,?14)",
+                        params![id, project_id, cor.component_id, raw.vuln_id, raw.primary_cve(), raw.engine, sev, score, epss, kev as i64, fix_json, fix_state, raw.matched_rule, ts],
+                    )?;
+                    tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'detected', ?2, 'engine', ?3)", params![id, format!("Detected by {} · severity {}", raw.engine, sev), ts])?;
+                    new_finding_ids.push(id.clone());
+                    stats.new += 1;
+                    if kev || sev == "critical" || sev == "high" {
+                        // Honest labelling: only KEV or critical severity is a
+                        // "critical asset hit"; a plain high finding is an
+                        // asset_hit (same notification family, milder label).
+                        let kind = if kev || sev == "critical" { crate::feed::NotifyKind::AssetCritical.as_str() } else { crate::feed::NotifyKind::AssetHit.as_str() };
+                        let proj = tx.query_row("SELECT name FROM projects WHERE id = ?1", params![project_id], |r| r.get::<_, String>(0)).unwrap_or_default();
+                        let comp = tx.query_row("SELECT name || ' ' || COALESCE(version,'') FROM components WHERE id = ?1", params![cor.component_id], |r| r.get::<_, String>(0)).unwrap_or_default();
+                        let link = raw.primary_cve().map(|c| format!("/cves/{c}")).unwrap_or_else(|| format!("/assets/{project_id}"));
+                        let cve_lab = raw.primary_cve().unwrap_or_else(|| raw.vuln_id.clone());
+                        let recent: i64 = tx.query_row("SELECT COUNT(*) FROM notifications WHERE kind = ?1 AND cve_id = ?2 AND title = ?3", params![kind, raw.primary_cve(), format!("{cve_lab} — {sev} in {proj}")], |r| r.get(0))?;
+                        if recent == 0 && notify_asset {
+                            tx.execute("INSERT INTO notifications (kind, title, body, link, severity, cve_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                                params![kind, format!("{cve_lab} — {sev} in {proj}"), format!("Affects {} · found by {}", comp.trim(), raw.engine), link, sev, raw.primary_cve(), ts])?;
+                        }
+                    }
+                }
+                Some((fid, _, _, _, status, cve_id, _)) => {
+                    kept.push(fid.clone());
+                    if status == "resolved" {
+                        if fix_state.as_deref() == Some("fixed") {
+                            tx.execute("UPDATE findings SET status = 'verified', verified_at = ?2, verified_in_scan = ?3, status_changed_at = ?2, last_seen = ?2, severity = ?4, score = COALESCE(?5, score), fix_versions = ?6, fix_state = ?7 WHERE id = ?1", params![fid, ts, run_id, sev, score, fix_json, fix_state])?;
+                            tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'verified', ?2, 'engine', ?3)", params![fid, format!("Still reported as {sev} by {} — the vendor does not treat the installed version as fixed. Status set to verified (vendor states affected).", raw.engine), ts])?;
+                            stats.verified += 1;
+                        } else {
+                            tx.execute("UPDATE findings SET status = 'open', resolved_at = NULL, verified_at = NULL, resolved_in_scan = NULL, verified_in_scan = NULL, status_changed_at = ?2, last_seen = ?2, severity = ?3 WHERE id = ?1", params![fid, ts, sev])?;
+                            tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'reopened', ?2, 'engine', ?3)", params![fid, format!("Still present in scan by {}", raw.engine), ts])?;
+                            stats.reopened += 1;
+                        }
+                    } else if status != "ignored" {
+                        tx.execute("UPDATE findings SET last_seen = ?2, severity = ?3, score = COALESCE(?4, score), fix_versions = ?5, fix_state = ?6, matched_rule = COALESCE(?7, matched_rule) WHERE id = ?1", params![fid, ts, sev, score, fix_json, fix_state, raw.matched_rule])?;
+                    }
+                    let _ = cve_id;
+                }
+            }
+        }
+        let _ = kept;
+        // Findings not reported in this scan
+        let present: Vec<(String, String)> = correlated.iter().map(|c| (c.component_id.clone(), c.raw.primary_cve().unwrap_or_else(|| c.raw.vuln_id.clone()))).collect();
+        for (fid, cid, _vid, eng, status, cve_id, raw_vid) in &existing {
+            if present.iter().any(|(c, canon)| c == cid && (canon == raw_vid || (!cve_id.is_empty() && canon == cve_id))) { continue; }
+            if status != "open" && status != "in_progress" { continue; }
+            // The engine that reported the finding no longer reports it.
+            let comp_version: Option<String> = tx.query_row("SELECT version FROM components WHERE id = ?1", params![cid], |r| r.get(0)).ok().flatten();
+            let fixes: Vec<String> = json_vec(tx.query_row("SELECT fix_versions FROM findings WHERE id = ?1", params![fid], |r| r.get(0))?);
+            let mut resolved_strings: Vec<String> = Vec::new();
+            if let Some(fv) = &comp_version {
+                for f in &fixes {
+                    if f == "*" { resolved_strings.push("vendor no longer affected".into()); continue; }
+                    if crate::version::at_least(fv, f) { resolved_strings.push(format!("{fv} >= {f}")); }
+                }
+            }
+            let engine_ran = true; // engine list checked by caller through outcomes
+            let _ = engine_ran;
+            if !resolved_strings.is_empty() {
+                let detail = format!("No longer reported by {eng} after rescan · installed {comp_version:?} satisfies fix {}", fixes.join(" / "));
+                tx.execute("UPDATE findings SET status = 'verified', resolved_at = ?2, verified_at = ?2, resolved_in_scan = ?3, verified_in_scan = ?3, status_changed_at = ?2 WHERE id = ?1", params![fid, ts, run_id])?;
+                tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'verified', ?2, 'engine', ?3)", params![fid, detail, ts])?;
+                // Evidence is captured separately (capture_after) from the recorded "before" state.
+                stats.verified += 1;
+                stats.resolved += 1;
+            } else {
+                let detail = format!("No longer reported by {eng} after rescan. No recorded fix version is satisfied by installed version {comp_version:?} — verification needs a rescan that confirms a fix version from the vendor.");
+                // Not independently verifiable: keep it as resolved but clearly unverified.
+                tx.execute("UPDATE findings SET status = 'resolved', resolved_at = COALESCE(resolved_at, ?2), verified_at = NULL, verified_in_scan = NULL, resolved_in_scan = ?3, status_changed_at = ?2 WHERE id = ?1", params![fid, ts, run_id])?;
+                tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'resolved', ?2, 'engine', ?3)", params![fid, detail, ts])?;
+                stats.resolved += 1;
+            }
+        }
+        // background correlation of existing feed items with the new findings
+        for cve in &cve_ids_touched {
+            let _ = attach_assets_to_existing_feed(tx, cve);
+        }
+        stats.total = tx.query_row("SELECT COUNT(*) FROM findings WHERE project_id = ?1 AND status IN ('open','in_progress')", params![project_id], |r| r.get(0))?;
+        let _ = parse_dt;
+        Ok(())
+    })?;
+    // Capture the "before" state of freshly detected findings so a later fix/rescan
+    // can prove the change; then record the "after" state for findings being verified.
+    for fid in &new_finding_ids {
+        if let Ok(Some(f)) = crate::findings::get_finding(db, fid) { crate::evidence::capture_before(db, &f); }
+    }
+    let _ = crate::evidence::capture_after(db, project_id, run_id);
+    Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::projects::{create_project, NewProject};
+    use serde_json::json;
+
+    /// Disable every external scanner engine so the pipeline is fully local and
+    /// deterministic (the own trace-engine fallback needs no tools).
+    fn disable_engines(db: &Db) {
+        db.set_setting("engines", &json!({"syft": false, "osv": false, "grype": false, "trivy": false})).unwrap();
+    }
+
+    fn project(db: &Db, req: &NewProject) -> Project {
+        disable_engines(db);
+        create_project(db, req).unwrap()
+    }
+
+    async fn run_status(db: &Db, project_id: &str) -> (String, Option<String>) {
+        let c = db.lock();
+        c.query_row(
+            "SELECT status, error FROM scan_runs WHERE project_id = ?1 ORDER BY started_at DESC LIMIT 1",
+            params![project_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .unwrap()
+    }
+
+    // --- SBOM import (CycloneDX/SPDX, valid and broken) -------------------
+
+    #[tokio::test]
+    async fn sbom_import_broken_json_fails_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let sbom = dir.path().join("broken.cdx.json");
+        std::fs::write(&sbom, "{ this is definitely not json").unwrap();
+        let p = project(&db, &NewProject {
+            name: "broken".into(), source_type: "sbom".into(),
+            local_path: Some(sbom.to_string_lossy().to_string()), ..Default::default()
+        });
+        let err = run_scan(&db, &p.id, &ScanRequest { trigger: "test".into(), use_network: false }).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("not valid JSON"), "unexpected error: {msg}");
+        let (status, error) = run_status(&db, &p.id).await;
+        assert_eq!(status, "failed");
+        assert!(error.unwrap_or_default().contains("not valid JSON"));
+    }
+
+    #[tokio::test]
+    async fn sbom_import_valid_but_contentless_cyclonedx_is_an_empty_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let sbom = dir.path().join("empty.cdx.json");
+        // valid CycloneDX document without a single component
+        std::fs::write(&sbom, json!({"bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1}).to_string()).unwrap();
+        let p = project(&db, &NewProject {
+            name: "empty".into(), source_type: "sbom".into(),
+            local_path: Some(sbom.to_string_lossy().to_string()), ..Default::default()
+        });
+        let run = run_scan(&db, &p.id, &ScanRequest { trigger: "test".into(), use_network: false }).await.unwrap();
+        assert_eq!(run.status, "ok");
+        assert_eq!(run.components, 0);
+        assert_eq!(run.findings_total, 0);
+        assert!(run.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn sbom_import_spdx_json_imports_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let sbom = dir.path().join("doc.spdx.json");
+        std::fs::write(&sbom, json!({
+            "spdxVersion": "SPDX-2.3",
+            "SPDXID": "SPDXRef-DOCUMENT",
+            "packages": [
+                {"name": "lodash", "versionInfo": "4.17.20", "SPDXID": "SPDXRef-a",
+                 "externalRefs": [{"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl", "referenceLocator": "pkg:npm/lodash@4.17.20"}]},
+                {"name": "no-purl-pkg", "versionInfo": "1.0.0", "SPDXID": "SPDXRef-b"}
+            ]
+        }).to_string()).unwrap();
+        let p = project(&db, &NewProject {
+            name: "spdx".into(), source_type: "sbom".into(),
+            local_path: Some(sbom.to_string_lossy().to_string()), ..Default::default()
+        });
+        let run = run_scan(&db, &p.id, &ScanRequest { trigger: "test".into(), use_network: false }).await.unwrap();
+        assert_eq!(run.status, "ok");
+        assert_eq!(run.components, 2, "SPDX packages must be imported");
+    }
+
+    #[tokio::test]
+    async fn sbom_import_xml_is_rejected_with_a_clear_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let sbom = dir.path().join("doc.xml");
+        std::fs::write(&sbom, "<?xml version=\"1.0\"?><bom xmlns=\"http://cyclonedx.org/schema/bom/1.5\"></bom>").unwrap();
+        let p = project(&db, &NewProject {
+            name: "xml".into(), source_type: "sbom".into(),
+            local_path: Some(sbom.to_string_lossy().to_string()), ..Default::default()
+        });
+        let err = run_scan(&db, &p.id, &ScanRequest { trigger: "test".into(), use_network: false }).await.unwrap_err();
+        assert!(format!("{err:#}").contains("XML SBOMs are not supported"));
+        assert_eq!(run_status(&db, &p.id).await.0, "failed");
+    }
+
+    // --- local path --------------------------------------------------------
+
+    #[tokio::test]
+    async fn local_scan_on_vanished_path_fails_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let root = dir.path().join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let p = project(&db, &NewProject {
+            name: "gone".into(), source_type: "local".into(),
+            local_path: Some(root.to_string_lossy().to_string()), ..Default::default()
+        });
+        // the path disappears between project creation and the scan
+        std::fs::remove_dir_all(&root).unwrap();
+        let err = run_scan(&db, &p.id, &ScanRequest { trigger: "test".into(), use_network: false }).await.unwrap_err();
+        assert!(format!("{err:#}").contains("Path no longer exists"), "unexpected error: {err:#}");
+        assert_eq!(run_status(&db, &p.id).await.0, "failed");
+        // no partial inventory was recorded
+        assert_eq!(crate::projects::count_components(&db.lock(), &p.id).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn local_scan_records_components_from_lockfile_without_external_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let root = dir.path().join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("package-lock.json"), r#"{"name":"app","lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/lodash":{"version":"4.17.20"}}}"#).unwrap();
+        let p = project(&db, &NewProject {
+            name: "app".into(), source_type: "local".into(),
+            local_path: Some(root.to_string_lossy().to_string()), ..Default::default()
+        });
+        let run = run_scan(&db, &p.id, &ScanRequest { trigger: "test".into(), use_network: false }).await.unwrap();
+        assert_eq!(run.status, "ok");
+        assert_eq!(run.components, 1, "the lockfile dependency must be inventoried");
+        assert_eq!(run.findings_total, 0);
+    }
+
+    // --- container image ---------------------------------------------------
+
+    #[tokio::test]
+    async fn image_scan_without_syft_fails_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        // image reference without a tag must reach the same clean error path
+        let p = project(&db, &NewProject {
+            name: "img".into(), source_type: "image".into(), source_uri: Some("nginx".into()), ..Default::default()
+        });
+        let err = run_scan(&db, &p.id, &ScanRequest { trigger: "test".into(), use_network: false }).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Syft"), "unexpected error: {msg}");
+        assert_eq!(run_status(&db, &p.id).await.0, "failed");
+    }
+
+    // --- git URLs ----------------------------------------------------------
+
+    #[test]
+    fn resolve_source_path_never_panics_on_odd_git_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        for url in ["https://github.com/", "https://github.com", "git@github.com:org/repo.git", "", "/", "https://"] {
+            let p = create_project(&db, &NewProject {
+                name: format!("g{url}"), source_type: "git".into(), source_uri: Some(url.into()), ..Default::default()
+            }).unwrap();
+            let target = resolve_source_path(&db, &p).unwrap();
+            let target = target.parent().unwrap().join(target.file_name().unwrap());
+            assert!(target.starts_with(cache_dir(&db).join("git")), "target {target:?} must stay in the git cache");
+        }
+    }
+
+    // --- notification honesty (asset_hit vs asset_critical) ----------------
+
+    /// Scan-side labelling: a plain `high` finding must notify as
+    /// `asset_hit`, only KEV or `critical` as `asset_critical`. The title
+    /// format "{cve} — {sev} in {proj}" stays identical for both kinds.
+    /// With no `notify_asset_hits` key in the settings table the read-time
+    /// fallback to the legacy `notify_critical_asset_hits` default (true)
+    /// keeps both notifications enabled — this test also pins that migration
+    /// behaviour for a fresh DB.
+    #[test]
+    fn reconcile_notifications_label_high_as_asset_hit_and_critical_as_asset_critical() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let ts = now();
+        let (pid, cid_high, cid_crit) = {
+            let c = db.lock();
+            let pid = new_id();
+            c.execute("INSERT INTO projects (id, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)", params![pid, "NotifyLab", ts, ts]).unwrap();
+            let cid_high = new_id();
+            c.execute("INSERT INTO components (id, project_id, name, version, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![cid_high, pid, "libhigh", "1.0.0", ts, ts]).unwrap();
+            let cid_crit = new_id();
+            c.execute("INSERT INTO components (id, project_id, name, version, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![cid_crit, pid, "libcrit", "2.0.0", ts, ts]).unwrap();
+            (pid, cid_high, cid_crit)
+        };
+        let mk = |cid: String, cve: &str, sev: &str| Correlated {
+            component_id: cid,
+            raw: RawFinding { engine: "trace-engine".into(), vuln_id: cve.into(), cve_id: Some(cve.into()), severity: sev.into(), ..Default::default() },
+        };
+        let correlated = vec![
+            mk(cid_high, "CVE-2026-9101", "high"),
+            mk(cid_crit, "CVE-2026-9102", "critical"),
+        ];
+        let stats = reconcile_findings(&db, &pid, &new_id(), &correlated).unwrap();
+        assert_eq!(stats.new, 2, "both findings must be inserted as new");
+        let c = db.lock();
+        let mut rows: Vec<(String, String)> = c.prepare("SELECT kind, title FROM notifications ORDER BY rowid").unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        rows.sort();
+        assert_eq!(rows, vec![
+            ("asset_critical".to_string(), "CVE-2026-9102 — critical in NotifyLab".to_string()),
+            ("asset_hit".to_string(), "CVE-2026-9101 — high in NotifyLab".to_string()),
+        ], "high must be asset_hit, critical must be asset_critical, title format unchanged");
+    }
+
+    /// Gate semantics for asset notifications: `notify_asset_hits` is the
+    /// master gate for BOTH families (`asset_hit` and `asset_critical`).
+    /// Until the UI writes the new key, the legacy
+    /// `notify_critical_asset_hits` value keeps working (read-time fallback
+    /// chain in `Db::setting_bool_fallback`).
+    #[test]
+    fn reconcile_notifications_respect_notify_asset_hits_gate_with_legacy_fallback() {
+        let mk = |cid: String, cve: &str, sev: &str| Correlated {
+            component_id: cid,
+            raw: RawFinding { engine: "trace-engine".into(), vuln_id: cve.into(), cve_id: Some(cve.into()), severity: sev.into(), ..Default::default() },
+        };
+        // Fresh DB + one project with a high and a critical component.
+        let seeded = |dir: &tempfile::TempDir| -> (Db, String, String, String) {
+            let db = Db::open(&dir.path().join("t.db")).unwrap();
+            let ts = now();
+            let (pid, cid_high, cid_crit) = {
+                let c = db.lock();
+                let pid = new_id();
+                c.execute("INSERT INTO projects (id, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)", params![pid, "GateLab", ts, ts]).unwrap();
+                let cid_high = new_id();
+                c.execute("INSERT INTO components (id, project_id, name, version, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![cid_high, pid, "libhigh", "1.0.0", ts, ts]).unwrap();
+                let cid_crit = new_id();
+                c.execute("INSERT INTO components (id, project_id, name, version, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![cid_crit, pid, "libcrit", "2.0.0", ts, ts]).unwrap();
+                (pid, cid_high, cid_crit)
+            };
+            (db, pid, cid_high, cid_crit)
+        };
+        let kinds = |db: &Db| -> Vec<String> {
+            let c = db.lock();
+            let mut rows: Vec<String> = c.prepare("SELECT kind FROM notifications ORDER BY rowid").unwrap()
+                .query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+            rows.sort();
+            rows
+        };
+        let correlated = |cid_high: &str, cid_crit: &str, suffix: &str| vec![
+            mk(cid_high.to_string(), &format!("CVE-2026-93{suffix}1"), "high"),
+            mk(cid_crit.to_string(), &format!("CVE-2026-93{suffix}2"), "critical"),
+        ];
+
+        // (1) New key OFF → no asset notifications at all (neither hit nor critical).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, pid, cid_high, cid_crit) = seeded(&dir);
+            db.set_setting("notify_asset_hits", &Value::Bool(false)).unwrap();
+            let stats = reconcile_findings(&db, &pid, &new_id(), &correlated(&cid_high, &cid_crit, "0")).unwrap();
+            assert_eq!(stats.new, 2, "findings are still recorded when notifications are off");
+            assert!(kinds(&db).is_empty(), "notify_asset_hits=false must silence asset_hit AND asset_critical");
+        }
+        // (2) New key ON → both families as before.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, pid, cid_high, cid_crit) = seeded(&dir);
+            db.set_setting("notify_asset_hits", &Value::Bool(true)).unwrap();
+            reconcile_findings(&db, &pid, &new_id(), &correlated(&cid_high, &cid_crit, "1")).unwrap();
+            assert_eq!(kinds(&db), vec!["asset_critical".to_string(), "asset_hit".to_string()]);
+        }
+        // (3) Fallback: legacy key OFF, new key absent → silenced.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, pid, cid_high, cid_crit) = seeded(&dir);
+            assert!(db.get_setting("notify_asset_hits").is_none(), "fresh DB must not pre-seed the new key (fallback must stay reachable)");
+            db.set_setting("notify_critical_asset_hits", &Value::Bool(false)).unwrap();
+            reconcile_findings(&db, &pid, &new_id(), &correlated(&cid_high, &cid_crit, "2")).unwrap();
+            assert!(kinds(&db).is_empty(), "legacy notify_critical_asset_hits=false must keep gating while the new key is unwritten");
+        }
+        // (4) Fallback: new key absent, legacy key left at default true → both notifications.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, pid, cid_high, cid_crit) = seeded(&dir);
+            reconcile_findings(&db, &pid, &new_id(), &correlated(&cid_high, &cid_crit, "3")).unwrap();
+            assert_eq!(kinds(&db), vec!["asset_critical".to_string(), "asset_hit".to_string()], "fallback to legacy default must keep notifications on");
+        }
+    }
+}

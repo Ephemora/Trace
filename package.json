@@ -1,0 +1,33 @@
+{
+  "name": "ephemora-trace",
+  "private": true,
+  "version": "0.1.0",
+  "description": "EPHEMORA TRACE — local-first vulnerability intelligence desktop app",
+  "license": "SEE LICENSE IN LICENSE.md",
+  "author": "Michael Soppa",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "api": "cargo run -p ephemora-core -- serve --addr 127.0.0.1:47820",
+    "tauri": "tauri",
+    "test:e2e": "bash tests/e2e/run.sh"
+  },
+  "dependencies": {
+    "lucide-react": "^0.460.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@tauri-apps/api": "^2.1.1",
+    "@tauri-apps/cli": "^2.1.0",
+    "@tauri-apps/plugin-dialog": "^2.0.0",
+    "@tauri-apps/plugin-opener": "^2.0.0",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.11"
+  }
+}

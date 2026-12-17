@@ -1,0 +1,72 @@
+name: Bug report
+description: Report a reproducible problem with EPHEMORA TRACE
+title: "[Bug]: "
+labels: ["bug", "needs triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. Please fill in as much of the form as you can.
+
+        **Do not report security vulnerabilities here** — follow [SECURITY.md](https://github.com/Ephemora/trace/blob/main/SECURITY.md) and report them privately. Do not attach real database files (`trace.db`), API keys, tokens or private vulnerability data.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest sequence of steps that triggers the problem.
+      placeholder: |
+        1. Open ...
+        2. Click on ...
+        3. See error ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: EPHEMORA TRACE version
+      description: See Settings, the window title/tray or the release tag you installed.
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install it?
+      options:
+        - Prebuilt bundle (.dmg / .exe / .msi / .AppImage / .deb)
+        - Built from source
+        - Running the engine + UI from source (no desktop shell)
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and architecture
+      placeholder: "macOS 15.2 (Apple Silicon), Windows 11 x64, Ubuntu 22.04 x86_64 …"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, error messages or screenshots
+      description: Redact paths, tokens, API keys and any sensitive data before pasting.
+      render: shell
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched the existing issues and this is not a duplicate.
+          required: true
+        - label: This is not a security vulnerability (those go through SECURITY.md).
+          required: true

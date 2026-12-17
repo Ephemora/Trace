@@ -1,0 +1,199 @@
+import type { MessageKey } from "./i18n";
+import { getCurrentLang, translate } from "./i18n";
+import type { Severity } from "./types";
+
+/** Locale for absolute dates follows the app language (UX-18), not the OS locale. */
+function localeTag(): string {
+  return getCurrentLang() === "de" ? "de-DE" : "en-US";
+}
+
+/**
+ * Bilingual relative time.
+ *
+ * How it reads the language: this is a plain (non-hook) helper, so it cannot use
+ * React context. It calls `translate()` from ./i18n, which resolves against a
+ * module-level language mirror that the I18nProvider keeps in sync on every
+ * render (see i18n.tsx: `currentLang`). So the output follows the UI language
+ * wherever this helper runs — EN is the fallback for every missing key, and the
+ * EN output is byte-identical to the pre-i18n implementation.
+ */
+export function relativeTime(iso?: string | null, now = Date.now()): string {
+  if (!iso) return translate("rt.never");
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return iso;
+  const diff = Math.round((now - t) / 1000);
+  const future = diff < 0;
+  const s = Math.abs(diff);
+  const fmt = (key: MessageKey, n: number) => translate(key, { n, s: n === 1 ? "" : "s" });
+  let out: string;
+  if (s < 45) return future ? translate("rt.inAMoment") : translate("rt.justNow");
+  else if (s < 3600) out = fmt("rt.min", Math.max(1, Math.round(s / 60)));
+  else if (s < 86400) out = fmt("rt.hour", Math.round(s / 3600));
+  else if (s < 86400 * 30) out = fmt("rt.day", Math.round(s / 86400));
+  else out = fmt("rt.month", Math.round(s / (86400 * 30)));
+  return future ? translate("rt.future", { t: out }) : translate("rt.ago", { t: out });
+}
+
+export function absTime(iso?: string | null): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString(localeTag(), { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+export function shortDate(iso?: string | null): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleDateString(localeTag(), { month: "short", day: "numeric", year: "numeric" });
+}
+
+export function dayStamp(iso?: string | null): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const today = new Date();
+  const sameDay = d.toDateString() === today.toDateString();
+  if (sameDay) return `${translate("dt.today")} ${d.toLocaleTimeString(localeTag(), { hour: "2-digit", minute: "2-digit" })}`;
+  return d.toLocaleDateString(localeTag(), { month: "short", day: "numeric" }) + " " + d.toLocaleTimeString(localeTag(), { hour: "2-digit", minute: "2-digit" });
+}
+
+export const SEV_ORDER: Severity[] = ["critical", "high", "medium", "low", "unknown"];
+export const SEV_LABEL: Record<string, string> = { critical: "Critical", high: "High", medium: "Medium", low: "Low", unknown: "Unknown" };
+
+export function sev(s?: string | null): Severity {
+  const x = (s ?? "").toLowerCase();
+  if (x === "critical" || x === "high" || x === "medium" || x === "low") return x;
+  return "unknown";
+}
+
+export function sevFromScore(score?: number | null): Severity {
+  if (score == null) return "unknown";
+  if (score >= 9) return "critical";
+  if (score >= 7) return "high";
+  if (score >= 4) return "medium";
+  if (score > 0) return "low";
+  return "unknown";
+}
+
+export function pct(n?: number | null, digits = 1): string {
+  if (n == null) return "—";
+  return `${(n * 100).toFixed(digits)}%`;
+}
+
+export function num(n?: number | null): string {
+  if (n == null) return "—";
+  if (Math.abs(n) >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
+  if (Math.abs(n) >= 1e4) return `${(n / 1e3).toFixed(1)}k`;
+  return String(n);
+}
+
+export function bytes(mb?: number | null): string {
+  if (mb == null) return "—";
+  if (mb < 1) return `${Math.round(mb * 1024)} KB`;
+  if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`;
+  return `${mb.toFixed(mb < 10 ? 1 : 0)} MB`;
+}
+
+export function duration(ms?: number | null): string {
+  if (ms == null) return "—";
+  if (ms < 1000) return `${ms} ms`;
+  const s = ms / 1000;
+  if (s < 60) return `${s.toFixed(s < 10 ? 1 : 0)} s`;
+  const m = Math.floor(s / 60);
+  return `${m}m ${Math.round(s - m * 60)}s`;
+}
+
+export function uptime(sec?: number | null): string {
+  if (sec == null) return "—";
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+}
+
+export function trunc(s: string | null | undefined, n: number): string {
+  if (!s) return "";
+  return s.length <= n ? s : s.slice(0, n - 1).trimEnd() + "…";
+}
+
+export function pluralize(n: number, one: string, many = one + "s"): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+export const EVENT_LABEL: Record<string, string> = {
+  cve: "New vulnerability", kev: "CISA KEV", epss: "EPSS update", exploit: "Exploit intelligence",
+  osv: "Open source advisory", ghsa_sync: "Advisory update", ghsa_alert: "Security alert",
+  nvd_keyword: "NVD keyword", patch_update: "Patch update", advisory: "Advisory", vendor: "Vendor",
+  scan: "Scan", status: "Status", kev_due: "KEV due date",
+};
+
+export const EVENT_ORDER = ["cve", "advisory", "ghsa_alert", "ghsa_sync", "osv", "kev", "epss", "exploit", "nvd_keyword", "patch_update", "kev_due", "scan", "status", "vendor", "advisory_other"];
+
+export const STATUS_LABEL: Record<string, string> = {
+  open: "Open", in_progress: "In progress", resolved: "Resolved", verified: "Verified", ignored: "Ignored",
+};
+
+export const PRIORITY_LABEL: Record<string, string> = { none: "None", low: "Low", medium: "Medium", high: "High", urgent: "Urgent" };
+
+/**
+ * Translated shared labels. Plain (non-hook) helpers like relativeTime: they
+ * read the language via `translate()` from ./i18n (module-level mirror kept in
+ * sync by the I18nProvider), with the legacy EN maps as fallback.
+ */
+function trLabel(prefix: string, s: string | null | undefined, fallback: Record<string, string>): string {
+  if (!s) return "—";
+  const key = `${prefix}${s}` as MessageKey;
+  const out = translate(key);
+  return out === key ? (fallback[s] ?? s) : out;
+}
+
+export function statusLabel(s?: string | null): string {
+  return trLabel("st.", s, STATUS_LABEL);
+}
+
+/** Tooltip line for a finding status ("Open — a scanner still reports this vulnerability"). */
+export function statusTitle(s?: string | null): string {
+  if (!s) return "";
+  const key = `st.${s}Title` as MessageKey;
+  const out = translate(key);
+  return out === key ? "" : out;
+}
+
+export function taskStatusLabel(s?: string | null): string {
+  if (!s) return "—";
+  const key = `stt.${s}` as MessageKey;
+  const out = translate(key);
+  return out === key ? s : out;
+}
+
+export function priorityLabel(s?: string | null): string {
+  return trLabel("pr.", s, PRIORITY_LABEL);
+}
+
+export function eventLabel(k?: string | null): string {
+  if (!k) return "—";
+  const key = `ev.${k}` as MessageKey;
+  const out = translate(key);
+  return out === key ? (EVENT_LABEL[k] ?? k) : out;
+}
+
+export function ecosystemLabel(eco: string): string {
+  const m: Record<string, string> = { npm: "npm", pypi: "PyPI", cargo: "Cargo", go: "Go", maven: "Maven", nuget: "NuGet", gem: "RubyGems", rubygems: "RubyGems", composer: "Composer", apk: "OS (apk)", deb: "OS (deb)", rpm: "OS (rpm)", alpm: "OS (arch)", oci: "Container", "github-actions": "GitHub Actions", swift: "Swift", cocoapods: "CocoaPods", conda: "Conda", golang: "Go", generic: "Generic" };
+  return m[eco.toLowerCase()] ?? eco;
+}
+
+export function cls(...parts: (string | false | null | undefined)[]): string {
+  return parts.filter(Boolean).join(" ");
+}
+
+export function scoreClass(score?: number | null): string {
+  if (score == null) return "sc-unknown";
+  if (score >= 9) return "sc-critical";
+  if (score >= 7) return "sc-high";
+  if (score >= 4) return "sc-medium";
+  if (score > 0) return "sc-low";
+  return "sc-unknown";
+}

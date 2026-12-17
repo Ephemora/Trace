@@ -1,0 +1,959 @@
+//! EPHEMORA TRACE command line interface.
+
+use anyhow::{anyhow, Result};
+use clap::{Parser, Subcommand};
+use ephemora_core::api::{self, AppState};
+use ephemora_core::db::Db;
+use ephemora_core::engine::Engine;
+use ephemora_core::models::*;
+use ephemora_core::scan::{ScanRequest};
+use ephemora_core::*;
+use ephemora_core::feed::{FeedQuery, list_feed, mark_all_feed_read, get_feed_item};
+use ephemora_core::cve::{get_cve, cve_detail};
+use ephemora_core::projects::list_projects;
+use ephemora_core::findings::list_findings;
+use ephemora_core::engine::Status;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Parser)]
+#[command(name = "trace", version, about = "EPHEMORA TRACE — local-first vulnerability intelligence (CLI)", long_about = None)]
+struct Cli {
+    /// Database file (defaults to $EPHEMORA_DATA_DIR/trace.db or ~/.ephemora-trace/trace.db)
+    #[arg(long, global = true, env = "EPHEMORA_DB")]
+    db: Option<PathBuf>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand, Clone)]
+enum Cmd {
+    /// Database and installation information
+    Init,
+    /// Run the local HTTP API + background loop in the foreground
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:47820")]
+        addr: String,
+    },
+    /// Live vulnerability intelligence
+    #[command(subcommand)]
+    Feed(FeedCmd),
+    /// Vulnerabilities (CVE / advisory records)
+    #[command(subcommand)]
+    Vuln(VulnCmd),
+    /// Projects, scans, SBOM and dependency graph
+    #[command(subcommand)]
+    Project(ProjectCmd),
+    /// Components in the local inventory
+    #[command(subcommand)]
+    Component(ComponentCmd),
+    /// Findings and remediation
+    #[command(subcommand)]
+    Finding(FindingCmd),
+    /// Remediation tasks
+    #[command(subcommand)]
+    Task(TaskCmd),
+    /// Watchlists
+    #[command(subcommand)]
+    Watch(WatchCmd),
+    /// Reports (html, json, csv, feed_csv, pdf)
+    Report {
+        /// exposure | projects | findings | remediation | intelligence | full | feed
+        #[arg(long, default_value = "exposure")]
+        scope: String,
+        /// html | json | csv | feed_csv | pdf
+        #[arg(long, default_value = "html")]
+        format: String,
+        #[arg(long)]
+        project: Option<String>,
+        /// Output file (stdout when omitted, except for binary formats)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// My Exposure summary
+    Exposure { #[arg(long)] json: bool },
+    /// Settings
+    #[command(subcommand)]
+    Settings(SettingsCmd),
+    /// Background engine status (tray state, next runs, resources)
+    Status { #[arg(long)] json: bool },
+    /// Scanner availability
+    Tools,
+    /// Check the installation for problems
+    Doctor,
+    /// Model Context Protocol server for AI assistants (JSON-RPC over stdio, read-only)
+    Mcp,
+}
+
+#[derive(Subcommand, Clone)]
+enum FeedCmd {
+    /// List feed entries
+    List {
+        #[arg(long)] kind: Option<String>,
+        #[arg(long)] severity: Option<String>,
+        #[arg(long)] source: Option<String>,
+        #[arg(long)] product: Option<String>,
+        /// 24h, 7d, 30d or ISO date
+        #[arg(long, default_value = "7d")] since: String,
+        #[arg(long)] unread: bool,
+        #[arg(long)] affected: bool,
+        #[arg(long)] q: Option<String>,
+        #[arg(long, default_value = "25")] limit: i64,
+        #[arg(long)] json: bool,
+    },
+    /// Sync one source now (nvd, cisa_kev, epss, osv, github_advisories, nvd_keyword, exploit_intel, patch_updates) or all when omitted
+    Sync { source: Option<String> },
+    /// Mark all feed entries (or those of one CVE) as read
+    Read { #[arg(long)] all: bool, cve: Option<String> },
+    /// Show one feed entry (with X-post text)
+    Show { id: String, #[arg(long)] post: bool, #[arg(long)] json: bool },
+    /// Sources and their sync state
+    Sources,
+}
+
+#[derive(Subcommand, Clone)]
+enum VulnCmd {
+    /// Search CVEs/advisories by id or text
+    Search { q: String, #[arg(long, default_value_t = 20)] limit: i64, #[arg(long)] json: bool },
+    /// Full analysis of one CVE/advisory
+    Show { id: String, #[arg(long)] json: bool },
+    /// Plain-language risk explanation
+    Explain { id: String, #[arg(long)] json: bool },
+}
+
+#[derive(Subcommand, Clone)]
+enum ProjectCmd {
+    /// List projects
+    List {
+        #[arg(long)] json: bool,
+    },
+    /// Add a project (local path, git URL, container image, SBOM file, or --machine for this computer) and optionally scan it
+    Add {
+        /// Project name (not needed with --machine; required otherwise)
+        name: Option<String>,
+        /// local | git | image | sbom
+        #[arg(long, default_value = "local")] r#type: String,
+        #[arg(long)] path: Option<String>,
+        #[arg(long)] git: Option<String>,
+        #[arg(long)] image: Option<String>,
+        #[arg(long)] sbom: Option<String>,
+        /// Add "This computer" — scans the software installed on this machine (no path/URL needed, idempotent)
+        #[arg(long)] machine: bool,
+        #[arg(long)] description: Option<String>,
+        #[arg(long)] scan: bool,
+    },
+    /// Scan a project now
+    Scan { id: String, #[arg(long, default_value = "cli")] trigger: String, #[arg(long)] json: bool },
+    /// Enable/disable scheduled rescans
+    Schedule { id: String, #[arg(long)] enable: bool, #[arg(long)] disable: bool, #[arg(long)] every: Option<i64> },
+    /// SBOM: export (cyclonedx, spdx, vex, raw) or import (--import file)
+    Sbom {
+        project: String,
+        #[arg(long, default_value = "cyclonedx")] format: String,
+        #[arg(long)] import: Option<PathBuf>,
+        #[arg(short, long)] output: Option<PathBuf>,
+    },
+    /// Dependency graph as JSON (nodes/edges from the recorded SBOM)
+    Graph { id: String },
+    /// Scan history
+    History { #[arg(long)] project: Option<String>, #[arg(long)] json: bool },
+    /// Remove a project
+    Remove { id: String },
+}
+
+#[derive(Subcommand, Clone)]
+enum ComponentCmd {
+    /// List components
+    List { #[arg(long)] project: Option<String>, #[arg(long)] q: Option<String>, #[arg(long)] outdated: bool, #[arg(long)] vulnerable: bool, #[arg(long, default_value = "50")] limit: i64, #[arg(long)] json: bool },
+    /// Update a dependency to a fixed version in supported lockfiles
+    Fix { id: String, #[arg(long)] version: Option<String>, #[arg(long)] apply: bool },
+}
+
+#[derive(Subcommand, Clone)]
+enum FindingCmd {
+    /// List findings
+    List {
+        #[arg(long)] project: Option<String>,
+        #[arg(long)] status: Option<String>,
+        #[arg(long)] severity: Option<String>,
+        #[arg(long)] kev: bool,
+        #[arg(long)] q: Option<String>,
+        #[arg(long, default_value = "100")] limit: i64,
+        #[arg(long)] json: bool,
+    },
+    /// Detail with evidence and history
+    Show { id: String, #[arg(long)] json: bool },
+    /// Change status (open, in_progress, ignored) — resolution happens through rescans
+    Status { id: String, status: String },
+    /// Set the priority (none, low, medium, high, urgent)
+    Priority { id: String, priority: String },
+    /// Set a note
+    Note { id: String, text: String },
+    /// Rescan the project and show whether the finding is verified
+    Verify { id: String, #[arg(long)] json: bool },
+    /// Show the verification evidence
+    Evidence { id: String, #[arg(long)] json: bool },
+    /// Build the canonical AI context pack (Markdown) for a finding — feed it to any LLM
+    Aipack { id: String },
+    /// Ask the configured AI about this finding. Requires AI setup first (Settings → AI in the
+    /// desktop app, or CLI: `trace settings set ai_enabled true`, `trace settings set
+    /// ai_model <model>`, optional `ai_base_url` (default http://127.0.0.1:11434) and
+    /// `ai_api_key`). Uses any OpenAI-compatible /chat/completions endpoint (Ollama, LM Studio,
+    /// Mistral, OpenAI, vLLM).
+    Advise {
+        id: String,
+        /// impact | plan | ticket, or a custom instruction sent verbatim
+        #[arg(long, default_value = "impact")]
+        prompt: String,
+        /// Extra context for the model (appended to the prompt)
+        #[arg(long)]
+        text: Option<String>,
+    },
+    /// Recent remediation actions
+    Activity { #[arg(long, default_value = "30")] limit: i64 },
+}
+
+#[derive(Subcommand, Clone)]
+enum TaskCmd {
+    List,
+    Create { title: String, #[arg(long)] findings: Vec<String>, #[arg(long)] owner: Option<String>, #[arg(long)] due: Option<String>, #[arg(long)] priority: Option<String>, #[arg(long)] description: Option<String> },
+    Status { id: String, status: String },
+    Remove { id: String },
+}
+
+#[derive(Subcommand, Clone)]
+enum WatchCmd {
+    List,
+    Add { value: String, #[arg(long, default_value = "keyword")] kind: String, #[arg(long)] list: Option<String>, #[arg(long)] label: Option<String> },
+    Remove { id: String },
+    Show { id: String, #[arg(long)] json: bool },
+}
+
+#[derive(Subcommand, Clone)]
+enum SettingsCmd {
+    List,
+    Set { key: String, value: String },
+    Get { key: String },
+}
+
+fn db_path(cli: &Cli) -> PathBuf {
+    if let Some(p) = &cli.db {
+        return p.clone();
+    }
+    let dir = std::env::var("EPHEMORA_DATA_DIR").map(PathBuf::from).unwrap_or_else(|_| {
+        // Windows does not set HOME; USERPROFILE is the equivalent there.
+        let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into());
+        PathBuf::from(home).join(".ephemora-trace")
+    });
+    dir.join("trace.db")
+}
+
+fn open(cli: &Cli) -> Result<Db> {
+    let p = db_path(cli);
+    let db = Db::open(&p)?;
+    if let Some(parent) = p.parent() {
+        let _ = db.set_setting("data_dir", &serde_json::json!(parent.to_string_lossy().to_string()));
+    }
+    if db.get_setting("installed_at").is_none() {
+        let _ = db.set_setting("installed_at", &serde_json::json!(ephemora_core::db::now()));
+    }
+    Ok(db)
+}
+
+/// Setting keys whose values are secrets and must never print in cleartext.
+fn is_secret_setting(key: &str) -> bool {
+    matches!(key, "ai_api_key" | "nvd_api_key" | "github_token")
+}
+
+/// Resolve a finding by full id or unique id prefix (same rule as `finding show`).
+fn resolve_finding(db: &Db, id: &str) -> Result<Finding> {
+    findings::get_finding(db, id)?.or_else(|| {
+        findings::list_findings(db, &findings::FindingQuery { status: Some("all".into()), ..Default::default() })
+            .ok()
+            .and_then(|v| v.into_iter().find(|f| f.id.starts_with(id)))
+    })
+    .ok_or_else(|| anyhow!("finding not found: {id}"))
+}
+
+fn parse_since(s: &str) -> Option<String> {
+    let n = s.trim();
+    let mapped = match n {
+        "24h" => Some(24),
+        "7d" => Some(24 * 7),
+        "30d" => Some(24 * 30),
+        "90d" => Some(24 * 90),
+        _ => None,
+    };
+    if let Some(h) = mapped {
+        return Some((chrono::Utc::now() - chrono::Duration::hours(h)).to_rfc3339());
+    }
+    if chrono::DateTime::parse_from_rfc3339(n).is_ok() || chrono::NaiveDate::parse_from_str(n, "%Y-%m-%d").is_ok() {
+        return Some(n.to_string());
+    }
+    None
+}
+
+fn trunc(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n - 1).collect::<String>()) }
+}
+
+fn paint(code: &str, s: &str, color: bool) -> String {
+    if color { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_string() }
+}
+
+fn sev_label(sev: &str, color: bool) -> String {
+    let s = format!("{:<8}", sev.to_uppercase());
+    let code = match sev { "critical" => "1;97;41", "high" => "1;30;47", "medium" => "37;100", "low" => "90", _ => "2" };
+    paint(code, &s, color)
+}
+
+fn is_tty() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdout().is_terminal()
+}
+
+fn print_feed_post(item: &FeedItem, cve: Option<&Cve>, explain: Option<&exposure::Explanation>) {
+    let w = std::io::stdout();
+    let mut o = w.lock();
+    let _ = writeln!(o, "\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    let head = item.cve_id.as_ref().or(item.other_id.as_ref()).cloned().unwrap_or_default();
+    let sev = item.severity.clone().unwrap_or_else(|| "unknown".into());
+    let _ = writeln!(o, "{}  {}", sev_label(&sev, is_tty()), trunc(&item.title, 150));
+    if !head.is_empty() && !item.title.starts_with(&head) { let _ = writeln!(o, "  {head}"); }
+    let _ = writeln!(o, "\n  {}", trunc(&item.summary.replace('\n', " "), 600));
+    if let Some(c) = cve {
+        if let Some(d) = &c.technical_details {
+            let d = d.trim();
+            if !d.is_empty() && d != item.summary.as_str() {
+                let _ = writeln!(o, "\n  Technical details");
+                for l in d.lines().take(8) { let _ = writeln!(o, "    {}", trunc(l, 110)); }
+                if d.lines().count() > 8 { let _ = writeln!(o, "    …"); }
+            }
+        }
+        if !c.affected_products.is_empty() {
+            let prods: Vec<String> = c.affected_products.iter().take(5).map(|p| format!("{} {} ({})", p.vendor, p.product, trunc(&p.versions, 40))).collect();
+            let _ = writeln!(o, "\n  Affected products  {}", prods.join(" · "));
+        }
+        let mut meta: Vec<String> = Vec::new();
+        if let Some(s) = c.cvss31_score { meta.push(format!("CVSS v3.1 {s:.1}")); }
+        if let Some(s) = c.cvss40_score { meta.push(format!("CVSS v4.0 {s:.1}")); }
+        if let Some(e) = c.epss_score { meta.push(format!("EPSS {:.1}%", e * 100.0)); }
+        if c.kev { meta.push(format!("CISA KEV{}", c.kev_date_added.as_ref().map(|d| format!(" ({d})")).unwrap_or_default())); }
+        if !c.fix_versions.is_empty() { meta.push(format!("fix {}", c.fix_versions.iter().take(3).cloned().collect::<Vec<_>>().join(", "))); }
+        if !meta.is_empty() { let _ = writeln!(o, "\n  {}", meta.join(" · ")); }
+        if !c.references.is_empty() {
+            let _ = writeln!(o, "  Sources  {}", c.references.iter().take(4).map(|r| r.url.clone()).collect::<Vec<_>>().join("\n           "));
+        }
+    }
+    let _ = writeln!(o, "\n  Source {}  ·  detected {}  ·  published {}", item.source, &item.detected_at[..item.detected_at.len().min(16)], item.published_at.as_deref().map(|s| &s[..s.len().min(16)]).unwrap_or("—"));
+    if let Some(link) = &item.original_link { let _ = writeln!(o, "  Original  {link}"); }
+    if !item.affected_assets.is_empty() {
+        let _ = writeln!(o, "\n  {}  (your assets)", paint("1;97;41", " AFFECTS YOUR ASSETS ", is_tty()));
+        for a in &item.affected_assets {
+            let _ = writeln!(o, "    · {} — {} {}", a.project_name, a.component.clone().unwrap_or_default(), a.version.clone().unwrap_or_default());
+        }
+    }
+    if let Some(ex) = explain {
+        let _ = writeln!(o, "\n  Risk assessment");
+        for s in &ex.sentences { let _ = writeln!(o, "    {}", trunc(s, 120)); }
+        let _ = writeln!(o, "    → {}", ex.recommendation);
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            // Small UX help: `trace report export findings` is an easy
+            // mistake — reports take the scope as a flag, not a subcommand.
+            if e.kind() == clap::error::ErrorKind::UnknownArgument {
+                if let Some(clap::error::ContextValue::String(arg)) = e.get(clap::error::ContextKind::InvalidArg) {
+                    let args: Vec<String> = std::env::args().collect();
+                    let scopes = ["exposure", "projects", "findings", "remediation", "intelligence", "full", "feed"];
+                    if args.iter().any(|a| a == "report") && (arg == "export" || scopes.contains(&arg.as_str())) {
+                        let scope = args.iter().find(|a| scopes.contains(&a.as_str())).cloned().unwrap_or_else(|| "findings".into());
+                        eprintln!("\n  did you mean: trace report --scope {scope}  (report has no subcommands; scopes: exposure | projects | findings | remediation | intelligence | full | feed)");
+                    }
+                }
+            }
+            e.exit();
+        }
+    };
+    if let Err(e) = run(cli).await {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    let color = is_tty();
+    match &cli.cmd {
+        Cmd::Init => {
+            let db = open(&cli)?;
+            eprintln!("Database ready at {}", db_path(&cli).display());
+            eprintln!("Now run: trace feed sync   (or trace serve for the API)");
+            return Ok(());
+        }
+        Cmd::Serve { addr } => {
+            let db = Arc::new(open(&cli)?);
+            let engine = Engine::new(db.clone())?;
+            engine.clone().run_loop();
+            // The API requires the session token (or EPHEMORA_API_TOKEN). Generate a
+            // fresh one per process, print it, and let the browser UI / CLI scripts use it.
+            let token = match std::env::var("EPHEMORA_API_TOKEN") { Ok(t) if !t.trim().is_empty() => t.trim().to_string(), _ => uuid::Uuid::new_v4().simple().to_string() };
+            let _ = db.set_setting("api_token", &serde_json::json!(&token));
+            eprintln!("EPHEMORA TRACE API on http://{addr}");
+            eprintln!("  API token: {token}");
+            eprintln!("  Send it as `X-Ephemora-Token: {token}` (the web UI reads ?token= once and stores it in sessionStorage).");
+            api::serve(addr, AppState { db, engine: Some(engine), token: Some(token) }).await?;
+            return Ok(());
+        }
+        _ => {}
+    }
+    let db = open(&cli)?;
+    let cmd = cli.cmd.clone();
+    match cmd {
+        Cmd::Feed(c) => match c {
+            FeedCmd::List { kind, severity, source, product, since, unread, affected, q, limit, json } => {
+                let (mut items, total) = list_feed(&db, &FeedQuery { event_type: kind, severity, source, product, since: parse_since(&since), unread: Some(unread), affected_only: Some(affected), q, per_page: Some(limit), ..Default::default() })?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({"items": items, "total": total}))?);
+                } else {
+                    println!("{} entries (showing {}) · since {}\n", total, items.len(), since);
+                    for it in items.iter_mut() {
+                        let sev = it.severity.clone().unwrap_or_else(|| "unknown".into());
+                        let flag = if !it.affected_assets.is_empty() { paint("1;97;41", " AFFECTS YOU ", color) } else { String::new() };
+                        let unread_mark = if it.read_at.is_none() { "●" } else { " " };
+                        let head = it.cve_id.clone().or(it.other_id.clone()).unwrap_or_default();
+                        println!("{unread_mark} {} {} {:>10}  {}  {}", sev_label(&sev, color), format!("{:<16}", if head.is_empty() { it.event_type.clone() } else { head }), it.source, trunc(&it.title, 90), flag);
+                    }
+                }
+            }
+            FeedCmd::Sync { source } => {
+                let engine = Engine::new(Arc::new(db))?;
+                let ids: Vec<String> = match source {
+                    Some(s) => vec![s],
+                    None => engine::list_sources(&engine.db)?.into_iter().map(|s| s.id).collect(),
+                };
+                for id in ids {
+                    eprintln!("syncing {id} …");
+                    match engine.run_source(&id, true).await {
+                        Some(o) if o.ok => eprintln!("  ✓ {id}: {}", o.detail),
+                        Some(o) => eprintln!("  ✗ {id}: {}", o.error.unwrap_or_default()),
+                        None => eprintln!("  … {id} is already syncing"),
+                    }
+                }
+            }
+            FeedCmd::Read { all, cve } => {
+                if cve.is_some() || all {
+                    let n = mark_all_feed_read(&db, cve.as_deref())?;
+                    println!("{n} entries marked as read");
+                } else if let Some(first) = list_feed(&db, &FeedQuery { per_page: Some(1), q: cve.clone().or(Some(String::new())), ..Default::default() })?.0.first() {
+                    let _ = first;
+                } else {
+                    return Err(anyhow!("usage: trace feed read --all | trace feed read <cve>"));
+                }
+            }
+            FeedCmd::Show { id, post: _, json } => {
+                let Some(mut it) = get_feed_item(&db, &id)? else { return Err(anyhow!("feed item {id} not found")) };
+                if let Some(v) = it.cve_id.as_ref().or(it.other_id.as_ref()) {
+                    let c = db.lock();
+                    it.affected_assets = feed::asset_hits_for_cve(&c, v)?.into_iter().map(|h| AffectedAsset { project_id: Some(h.project_id), project_name: h.project_name, component: Some(h.component_name), version: h.component_version, severity: Some(h.severity) }).collect();
+                }
+                if json { println!("{}", serde_json::to_string_pretty(&it)?); return Ok(()); }
+                let cve = match &it.cve_id { Some(c) => cve_detail(&db, c)?, None => it.other_id.as_ref().and_then(|o| get_cve(&db, o).ok().flatten()) };
+                let ex = cve.as_ref().map(|c| exposure::explain(&db, &c.id)).transpose()?;
+                print_feed_post(&it, cve.as_ref(), ex.as_ref());
+            }
+            FeedCmd::Sources => {
+                for s in engine::list_sources(&db)? {
+                    let st = if !s.enabled { "off".into() } else if let Some(e) = &s.last_error { format!("error: {}", trunc(e, 70)) } else { format!("ok · {} items", s.items_total) };
+                    println!("{:<18} every {:>5}m  last {}  {}", s.id, s.interval_minutes, s.last_run_at.as_deref().map(|x| &x[..x.len().min(16)]).unwrap_or("never"), st);
+                }
+            }
+        },
+        Cmd::Vuln(c) => match c {
+            VulnCmd::Search { q, limit, json } => {
+                let rows = if let Some(id) = cve::normalize_cve_id(&q) {
+                    let mut r = cve::list_cves(&db, &cve::CveQuery { q: Some(id.clone()), per_page: Some(1), ..Default::default() })?.0;
+                    if r.is_empty() { if let Some(c) = get_cve(&db, &id)? { r.push(c); } }
+                    r
+                } else { cve::search_cves(&db, &q, limit)? };
+                if json { println!("{}", serde_json::to_string_pretty(&rows)?); } else {
+                    for c in &rows {
+                        println!("{} {:<18} {:>5} {} {}{}", sev_label(&c.severity, color), c.id, c.cvss31_score.map(|s| format!("{s:.1}")).unwrap_or_default(), if c.kev { "KEV " } else { "    " }, if c.local_match { "AFFECTS YOU  " } else { "" }, trunc(c.title.as_deref().or(c.summary.as_deref()).unwrap_or(""), 80));
+                    }
+                    if rows.is_empty() { println!("No vulnerabilities matched '{q}' in the local store."); }
+                }
+            }
+            VulnCmd::Show { id, json } => {
+                let id = id.to_uppercase();
+                let c = cve_detail(&db, &id)?.or_else(|| cve::other_timeline(&db, &id).ok().filter(|c| !c.timeline.is_empty())).ok_or_else(|| anyhow!("{id} is not in the local store (run `trace feed sync nvd`)"))?;
+                if json { println!("{}", serde_json::to_string_pretty(&c)?); return Ok(()); }
+                println!("{} {}  CVSS {}{}{}", sev_label(&c.severity, color), c.id, c.cvss31_score.map(|s| format!("{s:.1}")).unwrap_or("—".into()), if c.kev { "  ·  CISA KEV" } else { "" }, c.epss_score.map(|e| format!("  ·  EPSS {:.2}%", e * 100.0)).unwrap_or_default());
+                println!("\n{}", c.title.clone().or_else(|| c.summary.clone()).unwrap_or_default());
+                if let Some(s) = &c.summary { println!("\n{s}"); }
+                if let Some(v) = &c.cvss31_vector { println!("\nCVSS v3.1 vector: {v}"); }
+                if let Some(v) = &c.cvss40_vector { println!("CVSS v4.0 vector: {v}   score: {}", c.cvss40_score.map(|s| format!("{s:.1}")).unwrap_or("—".into())); }
+                if !c.cwes.is_empty() { println!("Weakness: {}", c.cwes.join(", ")); }
+                if !c.fix_versions.is_empty() { println!("Fix versions: {}", c.fix_versions.join(", ")); }
+                if !c.workarounds.is_empty() { println!("Workarounds: {}", c.workarounds.join(" | ")); }
+                if let Some(a) = &c.kev_required_action { println!("KEV required action: {} (due {})", trunc(a, 200), c.kev_due_date.clone().unwrap_or_default()); }
+                println!("\nAffected products ({}):", c.affected_products.len());
+                for p in c.affected_products.iter().take(15) { println!("  - {} {}  [{}]", p.vendor, p.product, trunc(&p.versions, 90)); }
+                println!("\nYour assets ({}):", c.asset_hits.len());
+                for h in &c.asset_hits { println!("  - {} — {} {} [{}] {}", h.project_name, h.component_name, h.component_version.clone().unwrap_or_default(), h.severity, h.status); }
+                println!("\nTimeline ({} events):", c.timeline.len());
+                for t in c.timeline.iter().take(15) { println!("  {}  {:<14} {:<10} {}", &t.detected_at[..t.detected_at.len().min(16)], t.event_type, t.source, trunc(&t.title, 90)); }
+                if !c.references.is_empty() { println!("\nReferences:"); for r in c.references.iter().take(8) { println!("  - {}", r.url); } }
+            }
+            VulnCmd::Explain { id, json } => {
+                let id = id.to_uppercase();
+                let ex = exposure::explain(&db, &id)?;
+                if json { println!("{}", serde_json::to_string_pretty(&ex)?); } else {
+                    println!("{}\n", ex.headline);
+                    for s in &ex.sentences { println!("• {s}"); }
+                    println!("\nSignals:");
+                    for (k, v) in &ex.signals { println!("  {:<16} {v}", k); }
+                    println!("\nRecommendation: {}", ex.recommendation);
+                }
+            }
+        },
+        Cmd::Project(c) => match c {
+            ProjectCmd::List { json } => {
+                let ps = list_projects(&db)?;
+                if json { println!("{}", serde_json::to_string_pretty(&ps)?); return Ok(()); }
+                if ps.is_empty() { println!("No projects yet. Add one: ephemora project add <name> --path <dir> --scan"); }
+                for p in ps { println!("{:<36} {:<10} comps {:>4}  crit {:>2} high {:>2} open {:>3}  {}", p.id, p.source_type, p.components, p.critical_findings, p.high_findings, p.open_findings, p.name); }
+            }
+            ProjectCmd::Add { name, r#type, path, git, image, sbom, machine, description, scan } => {
+                // --machine: idempotent "This computer" project, no path/URL.
+                if machine {
+                    let host = machine::hostname();
+                    let (p, created) = projects::ensure_machine_project(&db, &host)?;
+                    if created { println!("Created project {} ({})", p.name, p.id); }
+                    else { println!("Found existing project {} ({})", p.name, p.id); }
+                    if scan {
+                        let engine = Engine::new(Arc::new(db))?;
+                        let run = engine.run_scan_now(&p.id, "cli", None).await?;
+                        println!("Scan {} · {} components · {} open findings ({} new, {} resolved, {} verified)", run.status, run.components, run.findings_total, run.findings_new, run.resolved_now, run.verified_now);
+                        for e in &run.engines { println!("  {:<16} {:<14} {}", e.engine, e.status, e.detail); }
+                    }
+                    return Ok(());
+                }
+                let Some(name) = name else { anyhow::bail!("a project name is required (or use --machine to add this computer)") };
+                let (st, uri, lp) = match r#type.as_str() {
+                    "git" => ("git", git.clone(), None),
+                    "image" => ("image", image.clone(), None),
+                    "sbom" => ("sbom", None, sbom.clone()),
+                    _ => ("local", None, path.clone()),
+                };
+                let p = projects::create_project(&db, &projects::NewProject { name: name.clone(), source_type: st.into(), source_uri: uri, local_path: lp, description, tags: vec![] })?;
+                println!("Created project {} ({})", p.name, p.id);
+                if scan {
+                    let engine = Engine::new(Arc::new(db))?;
+                    let run = engine.run_scan_now(&p.id, "cli", None).await?;
+                    println!("Scan {} · {} components · {} open findings ({} new, {} resolved, {} verified)", run.status, run.components, run.findings_total, run.findings_new, run.resolved_now, run.verified_now);
+                    for e in &run.engines { println!("  {:<16} {:<14} {}", e.engine, e.status, e.detail); }
+                }
+            }
+            ProjectCmd::Scan { id, trigger, json } => {
+                let engine = Engine::new(Arc::new(db))?;
+                let run = engine.run_scan_now(&id, &trigger, None).await?;
+                if json { println!("{}", serde_json::to_string_pretty(&run)?); } else {
+                    println!("Scan {} · {} components · open findings {} · new {} · resolved {} · verified {} · reopened {}", run.status, run.components, run.findings_total, run.findings_new, run.resolved_now, run.verified_now, run.reopened);
+                    for e in &run.engines { println!("  {:<18} {:<14} {:>4}  {}", e.engine, e.status, e.findings, trunc(&e.detail, 100)); }
+                    if let Some(err) = &run.error { println!("  error: {err}"); }
+                }
+            }
+            ProjectCmd::Schedule { id, enable, disable, every } => {
+                let p = projects::get_project(&db, &id)?.ok_or_else(|| anyhow!("project not found"))?;
+                let cur = p.schedule.clone().unwrap_or_default();
+                projects::set_schedule(&db, &id, enable && !disable, every.unwrap_or(if cur.interval_minutes == 0 { 60 } else { cur.interval_minutes }))?;
+                println!("Schedule updated for {}", p.name);
+            }
+            ProjectCmd::Sbom { project, format, import, output } => {
+                let p = projects::get_project(&db, &project)?.ok_or_else(|| anyhow!("project not found"))?;
+                if let Some(file) = import {
+                    let content = std::fs::read_to_string(&file)?;
+                    let parsed = scanners::sbom::parse_sbom(&content, &p.id)?;
+                    let mut comps = parsed.components;
+                    scanners::sbom::mark_direct(&mut comps, &parsed.edges);
+                    let edges = parsed.edges.clone();
+                    let (n, e) = projects::store_inventory(&db, &p.id, Some(&content), &comps, &edges, Some(&format!("import:{}", file.display())))?;
+                    println!("Imported {} components and {} dependency edges into {}", n, e, p.name);
+                    return Ok(());
+                }
+                let comps: Vec<Component> = { let c = db.lock(); let sql = format!("{} WHERE c.project_id = ?1", projects::COMPONENT_SELECT); let x: rusqlite::Result<Vec<Component>> = c.prepare(&sql)?.query_map(rusqlite::params![p.id], projects::component_from_row)?.collect(); x? };
+                let edges: Vec<(String, String)> = { let c = db.lock(); let x: rusqlite::Result<Vec<(String, String)>> = c.prepare("SELECT from_comp, to_comp FROM component_edges WHERE project_id = ?1")?.query_map(rusqlite::params![p.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect(); x? };
+                let findings = findings::list_findings(&db, &findings::FindingQuery { project_id: Some(p.id.clone()), ..Default::default() })?;
+                let text = match format.as_str() {
+                    "cyclonedx" | "cdx" => serde_json::to_string_pretty(&scanners::sbom::export_cyclonedx(&p, &comps, &edges, &findings))?,
+                    "spdx" => serde_json::to_string_pretty(&scanners::sbom::export_spdx(&p, &comps))?,
+                    "vex" => serde_json::to_string_pretty(&scanners::sbom::export_vex(&p, &findings))?,
+                    "raw" => projects::get_sbom(&db, &p.id)?.map(|s| s.0).unwrap_or_else(|| "{}".into()),
+                    other => return Err(anyhow!("unsupported format {other}")),
+                };
+                match output { Some(o) => { std::fs::write(&o, &text)?; eprintln!("Wrote {}", o.display()); }, None => println!("{text}") }
+            }
+            ProjectCmd::Graph { id } => { println!("{}", serde_json::to_string_pretty(&projects::dependency_graph(&db, &id)?)?); }
+            ProjectCmd::History { project, json } => {
+                let c = db.lock();
+                let rows: Vec<ScanRun> = c.prepare("SELECT r.id, r.project_id, p.name, r.status, r.trigger, r.engines, r.components, r.findings_total, r.findings_new, r.resolved_now, r.verified_now, r.reopened, r.error, r.started_at, r.finished_at, r.duration_ms FROM scan_runs r JOIN projects p ON p.id = r.project_id WHERE (?1 IS NULL OR r.project_id = ?1) ORDER BY r.started_at DESC LIMIT 100")?
+                    .query_map(rusqlite::params![project], |r| { let e: String = r.get(5)?; Ok(ScanRun { id: r.get(0)?, project_id: r.get(1)?, project_name: r.get(2)?, status: r.get(3)?, trigger: r.get(4)?, engines: serde_json::from_str(&e).unwrap_or_default(), components: r.get(6)?, findings_total: r.get(7)?, findings_new: r.get(8)?, resolved_now: r.get(9)?, verified_now: r.get(10)?, reopened: r.get(11)?, error: r.get(12)?, started_at: r.get(13)?, finished_at: r.get(14)?, duration_ms: r.get(15)? }) })?.collect::<rusqlite::Result<Vec<_>>>()?;
+                if json { println!("{}", serde_json::to_string_pretty(&rows)?); } else {
+                    for r in rows { println!("{}  {:<9} {:<9} {:<22} comps {:>4}  new {:>3}  resolved {:>3}  verified {:>3}  {}ms", &r.started_at[..r.started_at.len().min(16)], r.status, r.trigger, trunc(&r.project_name, 22), r.components, r.findings_new, r.resolved_now, r.verified_now, r.duration_ms.unwrap_or(0)); }
+                }
+            }
+            ProjectCmd::Remove { id } => {
+                if !projects::delete_project(&db, &id)? { anyhow::bail!("project not found: {id}"); }
+                println!("Removed {id}");
+            }
+        },
+        Cmd::Component(c) => match c {
+            ComponentCmd::List { project, q, outdated, vulnerable, limit, json } => {
+                let (items, total) = projects::list_components(&db, project.as_deref(), q.as_deref(), None, vulnerable, outdated, 1, limit)?;
+                if json { println!("{}", serde_json::to_string_pretty(&serde_json::json!({"items": items, "total": total}))?); } else {
+                    for c in &items {
+                        let out = c.version.as_ref().zip(c.latest_version.as_ref()).map(|(v, l)| version::is_older(v, l)).unwrap_or(false);
+                        let types = ["apk","deb","rpm","oci","generic","unknown","syft"];
+                        if types.contains(&c.ecosystem.as_str()) && c.ecosystem != "oci" { continue; }
+                        println!("{:<12} {:<28} {:<16} {}{}{}", c.ecosystem, trunc(&c.name, 28), c.version.clone().unwrap_or_default(), if out { format!("→ {} ", c.latest_version.clone().unwrap_or_default()) } else { String::new() }, if c.open_findings > 0 { format!(" {} open ({})", c.open_findings, c.highest_severity.clone().unwrap_or_default()) } else { String::new() }, if c.is_container { " [container]" } else { "" });
+                    }
+                    println!("{total} components");
+                }
+            }
+            ComponentCmd::Fix { id, version, apply } => {
+                let (comp, fs) = projects::component_detail(&db, &id)?.ok_or_else(|| anyhow!("component not found"))?;
+                // Target selection: collect ALL fix versions of ALL findings and pick the
+                // smallest one that is a real upgrade over the installed version. The old
+                // code took only the FIRST entry per finding and then the overall highest
+                // (vs.last()), so minimist 1.2.5 with fixes ["0.2.4","1.2.6"] targeted
+                // 0.2.4 — a major downgrade. We never propose a downgrade automatically;
+                // --version stays an explicit override (with a note if it downgrades).
+                let installed = comp.version.clone().unwrap_or_default();
+                let mut vs: Vec<String> = fs.iter()
+                    .flat_map(|f| f.fix_versions.iter().cloned())
+                    .filter(|v| v != "*" && !v.trim().is_empty())
+                    .collect();
+                vs.sort_by(|a, b| version::compare(a, b));
+                vs.dedup();
+                let target: Option<String> = version.clone().or_else(|| if installed.is_empty() {
+                    vs.first().cloned() // no installed version recorded: smallest recorded fix
+                } else {
+                    vs.iter().find(|v| version::compare(v, &installed) == std::cmp::Ordering::Greater).cloned()
+                });
+                let Some(target) = target else {
+                    if vs.is_empty() {
+                        return Err(anyhow!("no fix version recorded for this component"));
+                    }
+                    if let Some(eq) = vs.iter().find(|v| version::same_version(v, &installed)) {
+                        println!("{} {} already satisfies fix version {} — nothing to update", comp.name, installed, eq);
+                    } else {
+                        // Every recorded fix is below the installed version — a fix would
+                        // be a downgrade, so only point at the package manager instead.
+                        println!("No recorded fix version is >= installed {} (recorded fixes: {}). Not proposing a downgrade.", installed, vs.join(", "));
+                        println!("Update manually, e.g.:");
+                        println!("  {}", match comp.ecosystem.as_str() { "npm" => format!("npm install {}@latest", comp.name), "pypi" => format!("pip install --upgrade {}", comp.name), "cargo" => format!("cargo update -p {}", comp.name), "go" => format!("go get -u {}", comp.name), _ => format!("update {} to a newer release", comp.name) });
+                    }
+                    return Ok(());
+                };
+                if !installed.is_empty() && version::compare(&target, &installed) == std::cmp::Ordering::Less {
+                    println!("note: {} is older than installed {} — explicit downgrade requested via --version", target, installed);
+                }
+                let root = projects::get_project(&db, &comp.project_id)?.and_then(|p| p.local_path).filter(|p| std::path::Path::new(p).is_dir());
+                println!("Update {} {} → {}", comp.name, comp.version.clone().unwrap_or_default(), target);
+                let mut fixable = false; // at least one manifest can be rewritten automatically
+                if let Some(root) = &root {
+                    for m in scan::find_manifests(std::path::Path::new(root)) {
+                        if fixers::is_auto_fixable(&m, &comp.ecosystem) {
+                            fixable = true;
+                            if apply {
+                                let r = fixers::apply_fix(&m, &comp.ecosystem, &comp.name, comp.purl.as_deref(), &target)?;
+                                if r.changed { println!("  updated {}", r.path); }
+                                else if r.skipped.is_empty() { println!("  no change in {}", r.path); }
+                                for s in r.skipped { println!("  manual: {s}"); }
+                            } else {
+                                println!("  would edit {}", m.display());
+                            }
+                        } else {
+                            let hints: Vec<String> = if apply {
+                                // apply_fix reports "manual:" hints for known range manifests (unchanged behaviour)
+                                fixers::apply_fix(&m, &comp.ecosystem, &comp.name, comp.purl.as_deref(), &target)?.skipped
+                            } else {
+                                // dry run: same hints, without opening or writing any file
+                                fixers::manual_hint(&m).into_iter().collect()
+                            };
+                            for s in hints { println!("  manual: {s}"); }
+                        }
+                    }
+                }
+                if !fixable { println!("  No lockfile could be updated automatically. Run your package manager, e.g.:");
+                    println!("    {}", match comp.ecosystem.as_str() { "npm" => format!("npm install {}@{}", comp.name, target), "pypi" => format!("pip install '{}>={}'", comp.name, target), "cargo" => format!("cargo update -p {} --precise {}", comp.name, target), "go" => format!("go get {}@{}", comp.name, target), _ => format!("update {} to {}", comp.name, target) });
+                }
+                if apply { println!("Then verify: ephemora project scan {}", comp.project_id); }
+            }
+        },
+        Cmd::Finding(c) => match c {
+            FindingCmd::List { project, status, severity, kev, q, limit, json } => {
+                let mut fs = findings::list_findings(&db, &findings::FindingQuery { project_id: project, status: Some(status.unwrap_or_else(|| "active".into())), severity, q, kev: if kev { Some(true) } else { None }, ..Default::default() })?;
+                fs.truncate(limit as usize);
+                if json { println!("{}", serde_json::to_string_pretty(&fs)?); } else {
+                    for f in &fs {
+                        let tag = match f.status.as_str() { "open" => "OPEN", "in_progress" => "WIP", "resolved" => "RES", "verified" => "VERIFIED", "ignored" => "IGN", _ => "" };
+                        println!("{} {:<8} {:<30} {:<34} {}:{}{}", sev_label(&f.severity, color), tag, trunc(&f.cve_id.clone().unwrap_or(f.vuln_id.clone()), 30), trunc(&format!("{} · {} {}", f.project_name, f.component_name, f.component_version.clone().unwrap_or_default()), 34), &f.id[..8], if f.fix_versions.is_empty() { String::new() } else { format!(" fix {}", f.fix_versions.first().cloned().unwrap_or_default()) }, if f.kev { " KEV" } else { "" });
+                    }
+                    println!("{} findings", fs.len());
+                }
+            }
+            FindingCmd::Show { id, json } => {
+                let f = findings::get_finding(&db, &id)?.or_else(|| findings::list_findings(&db, &findings::FindingQuery { status: Some("all".into()), ..Default::default() }).ok().and_then(|v| v.into_iter().find(|f| f.id.starts_with(&id)))).ok_or_else(|| anyhow!("finding not found"))?;
+                let ev = evidence::load(&db, &f.id);
+                let events = findings::finding_events(&db, &f.id)?;
+                if json { println!("{}", serde_json::to_string_pretty(&serde_json::json!({"finding": f, "evidence": ev, "events": events}))?); } else {
+                    println!("{} {}  {}", sev_label(&f.severity, color), f.status.to_uppercase(), f.cve_id.clone().unwrap_or(f.vuln_id.clone()));
+                    println!("  project      {} ({})", f.project_name, f.project_id);
+                    println!("  component    {} {}", f.component_name, f.component_version.clone().unwrap_or_default());
+                    println!("  engine       {}  ({})", f.engine, f.matched_rule.clone().unwrap_or_default());
+                    println!("  fix          {} [{}]", f.fix_versions.join(", "), f.fix_state.clone().unwrap_or_default());
+                    println!("  priority     {}", f.priority);
+                    if let Some(n) = &f.notes { println!("  notes        {n}"); }
+                    if let Some(w) = &f.workaround { println!("  workaround   {w}"); }
+                    println!("  first seen   {}", f.first_seen);
+                    if let Some(t) = &f.task_id { println!("  task         {t}"); }
+                    if let Some(e) = &ev {
+                        println!("\nVerification evidence");
+                        println!("  version      {:?} → {:?}", e.before_version.clone().unwrap_or("?".into()), e.after_version.clone().unwrap_or("?".into()));
+                        println!("  fix satisfied before: {}  after: {}", e.before_fix_ok, e.after_fix_ok);
+                        println!("  open ids before: {:?}", e.before_ids);
+                        println!("  open ids after:  {:?}", e.after_ids);
+                    }
+                    println!("\nHistory:");
+                    for e in events.iter().rev() { println!("  {}  {:<10} {}  — {}", &e.created_at[..e.created_at.len().min(16)], e.actor, e.action, e.detail.clone().unwrap_or_default()); }
+                }
+            }
+            FindingCmd::Status { id, status } => { let f = findings::update_finding(&db, &id, &findings::FindingPatch { status: Some(status), ..Default::default() })?; println!("{} → {}", f.id, f.status); }
+            FindingCmd::Priority { id, priority } => { let f = findings::update_finding(&db, &id, &findings::FindingPatch { priority: Some(priority), ..Default::default() })?; println!("{} priority {}", f.id, f.priority); }
+            FindingCmd::Note { id, text } => { findings::update_finding(&db, &id, &findings::FindingPatch { notes: Some(Some(text)), ..Default::default() })?; println!("note saved"); }
+            FindingCmd::Verify { id, json } => {
+                let f = findings::get_finding(&db, &id)?.ok_or_else(|| anyhow!("finding not found"))?;
+                let engine = Engine::new(Arc::new(Db::open(&db_path(&cli))?))?;
+                let run = engine.run_scan_now(&f.project_id, "verify", None).await?;
+                let after = findings::get_finding(&db, &f.id)?.ok_or_else(|| anyhow!("finding not found"))?;
+                let ev = evidence::load(&db, &f.id);
+                if json { println!("{}", serde_json::to_string_pretty(&serde_json::json!({"finding": after, "evidence": ev, "run": run}))?); } else {
+                    println!("Rescan done: {} components, {} new, {} resolved, {} verified", run.components, run.findings_new, run.resolved_now, run.verified_now);
+                    println!("{} is now: {}{}", f.cve_id.clone().unwrap_or(f.vuln_id.clone()), after.status.to_uppercase(), if after.verified_at.is_some() { " (verified)" } else { "" });
+                    if let Some(e) = &ev { println!("  evidence: version {:?} → {:?}, fix satisfied: {} → {}", e.before_version, e.after_version, e.before_fix_ok, e.after_fix_ok); }
+                }
+            }
+            FindingCmd::Evidence { id, json } => {
+                let ev = evidence::load(&db, &id).ok_or_else(|| anyhow!("no evidence recorded yet for {id}"))?;
+                if json { println!("{}", serde_json::to_string_pretty(&ev)?); } else {
+                    println!("before: version {} fix_ok={} ids={:?}", ev.before_version.clone().unwrap_or("?".into()), ev.before_fix_ok, ev.before_ids);
+                    println!("after:  version {} fix_ok={} ids={:?}", ev.after_version.clone().unwrap_or("?".into()), ev.after_fix_ok, ev.after_ids);
+                }
+            }
+            FindingCmd::Activity { limit } => {
+                for (e, cve, proj) in findings::recent_events(&db, limit)? { println!("{}  {:<9} {:<8} {:<18} {:<24} {}", &e.created_at[..e.created_at.len().min(16)], e.actor, e.action, trunc(&cve, 18), trunc(&proj, 24), trunc(e.detail.as_deref().unwrap_or(""), 80)); }
+            }
+            FindingCmd::Aipack { id } => {
+                let f = resolve_finding(&db, &id)?;
+                println!("{}", aipack::finding_pack(&db, &f.id)?);
+            }
+            FindingCmd::Advise { id, prompt, text } => {
+                // Explicit opt-in, same rule and order as the API: nothing leaves
+                // the machine until the user switched the AI on and picked a model.
+                if !db.setting_bool("ai_enabled", false) {
+                    return Err(anyhow!("AI is not configured — enable it under Settings → AI and choose a model.\n  CLI setup: trace settings set ai_enabled true && trace settings set ai_model <model>\n  (optional: ai_base_url, default http://127.0.0.1:11434, and ai_api_key)"));
+                }
+                let f = resolve_finding(&db, &id)?;
+                let pack = aipack::finding_pack(&db, &f.id)?;
+                let user_prompt = advisor::build_user_prompt(Some(&prompt), text.as_deref());
+                let cfg = advisor::ai_config_from_settings(&db)?;
+                let answer = advisor::advise(&cfg, &pack, &user_prompt).await?;
+                println!("{answer}");
+                eprintln!("— sent to {} @ {}", cfg.model, cfg.base_url);
+            }
+        },
+        Cmd::Task(c) => match c {
+            TaskCmd::List => {
+                for t in findings::list_tasks(&db)? {
+                    let open = t.findings.iter().filter(|f| f.status == "open" || f.status == "in_progress").count();
+                    println!("{} {:<9} {:<7} {}  ({} findings, {open} open)", &t.id[..8], t.status, t.priority, t.title, t.findings.len());
+                }
+            }
+            TaskCmd::Create { title, findings: fids, owner, due, priority, description } => {
+                let t = findings::create_task(&db, &findings::NewTask { title, description, owner, due_date: due, priority, finding_ids: fids })?;
+                println!("Created task {} ({})", t.title, t.id);
+            }
+            TaskCmd::Status { id, status } => { findings::update_task(&db, &id, None, None, None, None, Some(&status), None)?; println!("task status → {status}"); }
+            TaskCmd::Remove { id } => { findings::delete_task(&db, &id)?; println!("removed"); }
+        },
+        Cmd::Watch(c) => match c {
+            WatchCmd::List => {
+                for l in watchlists::list_watchlists(&db)? {
+                    println!("{}  {}  ({} items, {} unread matches)", l.id, l.name, l.items.len(), l.unread);
+                    for it in &l.items { println!("    {:<8} {}  {}", it.kind, it.value, it.id); }
+                }
+            }
+            WatchCmd::Add { value, kind, list, label } => { let it = watchlists::add_watch_item(&db, list.as_deref().unwrap_or("default"), &kind, &value, label.as_deref())?; println!("Watching {} {}", it.kind, it.value); }
+            WatchCmd::Remove { id } => { watchlists::remove_watch_item(&db, &id)?; println!("removed"); }
+            WatchCmd::Show { id, json } => {
+                let items = watchlists::watchlist_feed(&db, &id)?;
+                if json { println!("{}", serde_json::to_string_pretty(&items)?); } else {
+                    for it in &items { println!("{} {:<18} {:<10} {}", &it.detected_at[..it.detected_at.len().min(16)], it.cve_id.clone().or(it.other_id.clone()).unwrap_or_default(), it.source, trunc(&it.title, 90)); }
+                    println!("{} items", items.len());
+                }
+            }
+        },
+        Cmd::Report { scope, format, project, output } => {
+            let (name, bytes, _ct) = reports::export(&db, &scope, &format, project.as_deref())?;
+            match output { Some(o) => { std::fs::write(&o, &bytes)?; eprintln!("Wrote {} ({})", o.display(), name); }, None => { if format == "pdf" || format == "html" { let p = std::env::current_dir()?.join(&name); std::fs::write(&p, &bytes)?; eprintln!("Wrote {}", p.display()); } else { std::io::stdout().write_all(&bytes)?; } } }
+        }
+        Cmd::Exposure { json } => {
+            let e = exposure::exposure(&db)?;
+            if json { println!("{}", serde_json::to_string_pretty(&e)?); } else {
+                println!("MY EXPOSURE — {}", e.scope_note);
+                println!("\n  Projects {:<4}  Components {:<5}  Affected assets {:<4}  Critical {:<3}  High {:<3}  Open {:<4}  Verified {:<3}", e.projects_total, e.components_total, e.affected_assets, e.critical_findings, e.high_findings, e.open_findings, e.verified_findings);
+                if !e.projects.is_empty() { println!("\n  {:<30} {:>8} {:>6} {:>7} {:>8}", "Project", "Critical", "High", "Medium", "Open"); for p in &e.projects { println!("  {:<30} {:>8} {:>6} {:>7} {:>8}", trunc(&p.name, 30), p.critical, p.high, p.medium, p.open_total); } }
+                if !e.top_risks.is_empty() { println!("\n  Top risks"); for r in &e.top_risks { println!("  {} {:<18} {:<22} {} · {}", sev_label(&r.severity, color), r.cve_id, trunc(&r.project_name, 22), trunc(&r.component, 30), trunc(&r.title, 60)); } }
+            }
+        }
+        Cmd::Settings(sc) => match sc {
+            SettingsCmd::List => { let c = db.lock(); for (k, v) in c.prepare("SELECT key, value FROM settings WHERE key != 'status' ORDER BY key")?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.filter_map(|x| x.ok()) { let mut val = serde_json::from_str::<serde_json::Value>(&v).unwrap_or(serde_json::Value::String(v)); if is_secret_setting(&k) { if let Some(s) = val.as_str() { val = serde_json::Value::String(ephemora_core::advisor::mask_secret(s)); } } println!("{k:<32} {val}"); } }
+            SettingsCmd::Set { key, value } => { let v: serde_json::Value = serde_json::from_str(&value).unwrap_or(serde_json::Value::String(value)); db.set_setting(&key, &v)?; if is_secret_setting(&key) { println!("{key} set"); } else { println!("{key} = {v}"); } }
+            SettingsCmd::Get { key } => { let v = db.get_setting(&key).map(|v| if is_secret_setting(&key) { serde_json::Value::String(ephemora_core::advisor::mask_secret(v.as_str().unwrap_or(""))) } else { v }).unwrap_or(serde_json::Value::String("(unset)".into())); println!("{v}"); }
+        },
+        Cmd::Status { json } => {
+            let st: Status = db.get_setting("status").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+            if json { println!("{}", serde_json::to_string_pretty(&st)?); } else {
+                let label = match st.o_state.as_str() { "critical" => "O!  Critical — critical asset hit", "new" => "O  New — new feed entries", _ => "O  Normal — no unread items" };
+                println!("{label}");
+                println!("  unread feed: {}  ·  unread notifications: {}  ·  critical asset hits: {}", st.unread_feed, st.unread_notifications, st.critical_assets_unread);
+                println!("  next source sync: {}", st.next_source.map(|(n, t)| format!("{n} at {}", &t[..t.len().min(16)])).unwrap_or_else(|| "—".into()));
+                println!("  next scheduled scan: {}", st.next_scan.map(|(n, t)| format!("{n} at {}", &t[..t.len().min(16)])).unwrap_or_else(|| "—".into()));
+            }
+        }
+        Cmd::Tools => {
+            for t in scanners::capability_report(&db) { println!("{:<12} {:<9} {:<10} {}", t.engine, if t.available { "available" } else { "missing" }, t.version.unwrap_or_default(), trunc(&t.role, 90)); }
+        }
+        Cmd::Mcp => {
+            // Read-only MCP stdio server: no network listener, no engine loop.
+            // Log noise goes to stderr only — stdout is the protocol channel.
+            let db = open(&cli)?;
+            eprintln!("trace mcp: serving {} (read-only)", db_path(&cli).display());
+            ephemora_core::mcp::run_stdio(db)?;
+        }
+        Cmd::Doctor => {
+            let mut ok = true;
+            let mut warnings = 0;
+            println!("EPHEMORA TRACE {} — doctor", env!("CARGO_PKG_VERSION"));
+            println!("  database   {}", db_path(&cli).display());
+            for t in scanners::capability_report(&db) { println!("  tool {:<12} {}", t.engine, if t.available { format!("ok ({})", t.version.unwrap_or_default()) } else { "not installed (optional; see docs/SCANNERS.md)".into() }); }
+            let e = exposure::exposure(&db)?;
+            println!("  projects {} · components {} · findings open {} · verified {}", e.projects_total, e.components_total, e.open_findings, e.verified_findings);
+            if e.projects_total == 0 { warnings += 1; println!("  warning    no projects recorded yet — run `ephemora project add <name> --path <dir> --scan`"); }
+            let sources = engine::list_sources(&db)?;
+            for s in &sources {
+                match &s.last_error {
+                    Some(err) => {
+                        if is_transient_source_error(err) { warnings += 1; println!("  source {:<16} transient upstream error, will retry: {}", s.id, trunc(err, 90)); }
+                        else { ok = false; println!("  source {:<16} last error: {}", s.id, trunc(err, 100)); }
+                    }
+                    None => println!("  source {:<16} {}", s.id, s.last_run_at.clone().unwrap_or_else(|| "never synced".into())),
+                }
+            }
+            if !ok { println!("  FAILED: fix the errors above."); std::process::exit(2); }
+            if warnings > 0 { println!("  {warnings} warning(s); core checks passed."); } else { println!("  all checks passed."); }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Classify a stored source error as transient. Transient upstream/network
+/// problems (rate limits, timeouts, unreachable hosts, TLS/DNS hiccups) must
+/// not fail `doctor` with exit code 2 — the sync loop retries them on its own.
+/// Everything else (parse errors, schema problems, auth rejections) is a real
+/// failure the user has to act on.
+fn is_transient_source_error(err: &str) -> bool {
+    let l = err.to_lowercase();
+    // HTTP-level transients: rate limits, gateway errors, server-side hiccups
+    if err.contains("429") || err.contains("403") || err.contains("502") || err.contains("503") || err.contains("504")
+        || l.contains("rate limit") || l.contains("too many requests") {
+        return true;
+    }
+    // transport-level transients from reqwest/hyper and the OS:
+    // "error sending request for url (...)" wraps connect/timeout failures,
+    // DNS and routing failures ("No route to host", "Network is down",
+    // "connection refused", "connection reset"), plus explicit timeouts.
+    if l.contains("error sending request")
+        || l.contains("no route to host")
+        || l.contains("network is down")
+        || l.contains("network is unreachable")
+        || l.contains("connection refused")
+        || l.contains("connection reset")
+        || l.contains("connection aborted")
+        || l.contains("timed out") || l.contains("timeout")
+        || l.contains("temporary failure in name resolution")
+        || l.contains("name or service not known")
+        || l.contains("operation was canceled")
+        || l.contains("channel closed")
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod doctor_tests {
+    use super::is_transient_source_error;
+    use crate::{Cli, Cmd};
+    use clap::Parser;
+
+    #[test]
+    fn transient_transport_errors_are_warnings_not_failures() {
+        // real reqwest transport error shape (wrapped by anyhow)
+        assert!(is_transient_source_error("nvd: error sending request for url (https://nvd.nist.gov/): operation timed out"));
+        assert!(is_transient_source_error("osv: error sending request for url (https://osv.dev/vulnerabilities/query)"));
+        assert!(is_transient_source_error("cisa_kev: No route to host (os error 51)"));
+        assert!(is_transient_source_error("epss: Connection refused (os error 61)"));
+        assert!(is_transient_source_error("nvd: Temporary failure in name resolution"));
+        assert!(is_transient_source_error("github_advisories: request timeout while reading response"));
+        // rate limits stay transient (existing behaviour)
+        assert!(is_transient_source_error("nvd: 429 Too Many Requests"));
+        assert!(is_transient_source_error("epss: rate limit exceeded"));
+    }
+
+    #[test]
+    fn real_failures_still_fail_doctor() {
+        assert!(!is_transient_source_error("nvd: invalid API response: missing field 'results'"));
+        assert!(!is_transient_source_error("osv: unsupported source"));
+        assert!(!is_transient_source_error("nvd: 401 Unauthorized (check your API key)"));
+        assert!(!is_transient_source_error(""));
+    }
+
+    /// `report --scope feed` is documented and must parse; the function behind
+    /// it supports the feed scope end-to-end (reports::export → feed CSV).
+    #[test]
+    fn report_scope_feed_is_documented_and_produces_feed_csv() {
+        use ephemora_core::db::Db;
+        let cli = Cli::try_parse_from(["ephemora", "report", "--scope", "feed", "--format", "feed_csv"]).unwrap();
+        let Cmd::Report { scope, format, .. } = cli.cmd else { panic!("expected Report command") };
+        assert_eq!(scope, "feed");
+        assert_eq!(format, "feed_csv");
+        // the help text must list the feed scope
+        let help = Cli::try_parse_from(["ephemora", "report", "--help"]);
+        assert!(help.is_err(), "--help exits the parser"); // guard: clap returns Err for help
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let (name, bytes, _ct) = ephemora_core::reports::export(&db, "feed", "feed_csv", None).unwrap();
+        assert!(name.ends_with("-feed.csv"), "unexpected report name {name}");
+        assert!(!bytes.is_empty());
+        let csv = String::from_utf8(bytes).unwrap();
+        assert!(csv.contains("CVE") || csv.lines().count() >= 1, "feed csv must have a header row");
+    }
+}

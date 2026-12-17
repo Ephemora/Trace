@@ -1,0 +1,93 @@
+# Architecture
+
+EPHEMORA TRACE is a single Rust workspace and a React front end. The interface is a thin client: every page and every CLI command goes through the same engine library in `core/`, so behaviour and data are identical whether you use the desktop shell, the browser UI or the terminal.
+
+```text
+┌───────────────────────────── desktop shell (Tauri 2, src-tauri/) ─────────────────────────────┐
+│  window + tray (O / O!) + native notifications + autostart / LaunchAgent + shell commands      │
+│  injects window.__EPHEMORA_API_PORT__ before the page loads, starts the engine and API server  │
+└───────────────────────────────────────────────┬───────────────────────────────────────────────┘
+                                                │ invoke commands (tools, dialogs, paths, window)
+┌──────────────────────── UI (React 18 + TS, src/) ────────────────┐   ┌──── CLI (ephemora) ───┐
+│ hash router, store (useAsync + SSE /api/events), pages, charts   │   │ clap commands          │
+└───────────────────────────────┬──────────────────────────────────┘   └───────────┬───────────┘
+                                │ fetch http://127.0.0.1:<port>/api                │ in-process
+┌───────────────────────────────▼────────────────────────────────────────────────▼───────────────────┐
+│                              engine library (core/src, crate ephemora-core)                        │
+│  api.rs (axum)   engine.rs (background loop)   scan.rs (scan pipeline)   findings.rs (lifecycle)  │
+│  sources/* (feed adapters)   scanners/* (external tools + built-in engine)   fixers.rs   reports.rs │
+│  exposure.rs   evidence.rs   projects.rs (manifests, inventory, outdated)   cve.rs   feed.rs    ...  │
+│                                            │                                                       │
+│                                   SQLite (rusqlite, bundled) — ~/.ephemora-trace/trace.db           │
+└────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+## Crates and modules
+
+### `core/` — `ephemora-core`
+
+| Module | Responsibility |
+| --- | --- |
+| `db.rs` | Opens/migrates SQLite, seeds sources and settings. `Db::lock()` returns a guard that tracks held locks per thread and panics with a backtrace instead of deadlocking on re-entrant `lock()`; `Db::tx()` wraps a transaction the same way. Connection-level helpers (`cve::get_cve_conn`, `projects::list_projects_conn`, …) exist for code that already holds the lock. |
+| `models.rs` | Serializable records shared by the API, the CLI and the UI types (`Cve`, `Finding`, `FeedItem`, `Project`, `Component`, `ScanRun`, `SourceStatus`, `Status`, …). All `#[serde(default)]` so new fields are backward compatible. |
+| `engine.rs` | `Engine::new` + `run_loop`: a tokio loop that picks due source syncs and scheduled scans, refreshes the tray/status snapshot, emits SSE kinds (`feed`, `projects`, `findings`, `settings`, `status`), keeps a ring buffer of resource samples (RSS, CPU) and marks orphaned `running` scans as `failed` after a crash/restart. `tick()` runs due work immediately. |
+| `sources/*` | One adapter per feed: `nvd` (CVE 2.0 API, incremental by `lastModStartDate`, optional API key), `cisa_kev`, `epss` (FIRST API, batched lookups), `osv` (new advisories + fixes for tracked components), `github_advisories` (optional `GITHUB_TOKEN`), `nvd_keyword` (vendor advisories by reference tag), `exploit_intel` (CISA VEX + NVD exploit references), `patch_updates` (registry metadata for components in your projects). Each returns `(fetched, stored, cursor)` and persists its cursor in `sources.state`. |
+| `feed.rs` | Chronological feed: `ingest_batch` de-duplicates by `(source, source_id)`, applies watchlists (keyword/product/vendor/CVE/ecosystem), flags asset hits and raises notifications with a cooldown. |
+| `watchlists.rs` | Watchlist CRUD and matching helpers. |
+| `projects.rs` | Project CRUD, manifest discovery (`find_manifests` skips `node_modules`, `.git`, `target`, `dist`, `build`, virtualenvs, … to depth 5 / 400 files, prefers lockfiles over manifests), inventory upsert (`store_inventory` keeps component ids stable across version changes by matching purl → purl base + name → name + ecosystem → name + version, so findings do not cascade), outdated check, advisory resolution, ignore rules, dependency graph builder. |
+| `manifests.rs` | Parsers for `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `package.json`, `requirements.txt`, `poetry.lock`, `Pipfile.lock`, `pyproject.toml`, `go.mod`/`go.sum`, `Cargo.lock`, `Gemfile.lock`, `composer.lock`, `pom.xml`, `*.csproj`, `packages.lock.json`, `Dockerfile`. |
+| `scanners/*` | Tool detection (`which`, version probes, `EPHEMORA_<TOOL>_PATH`), `syft` SBOM generation (CycloneDX), `grype`, `trivy`, `osv-scanner` wrappers with timeouts and JSON parsing, the built-in advisory engine (`engine.rs` + `osv` matching), and SBOM import/export (CycloneDX JSON/XML, SPDX JSON, VEX, raw). |
+| `scan.rs` | The scan pipeline: resolve source (local folder, git clone/pull into cache, container image pull, SBOM file) → collect manifests → run enabled scanners + built-in engine → parse SBOM → normalise components → correlate advisories/CVE records → upsert findings and `dedupe_correlated` (one finding per component × canonical vulnerability, merging fix versions/aliases across engines) → resolve missing findings → verify fixes → record evidence before/after → emit events. |
+| `cve.rs` | CVE/advisory store with merge semantics (`merge_cve`: NVD + KEV + EPSS + OSV/GHSA fields into one record), search, detail, timeline. |
+| `findings.rs` | Finding lifecycle: status (`open`, `in_progress`, `resolved`, `verified`, `ignored`), priority, notes, events (`finding_events`), evidence capture hooks, `suggested_fix`, plain-language explanation inputs. |
+| `evidence.rs` | Before/after evidence per finding: component version and the identifiers each scan matched. `capture_before` for new findings, `capture_after` on the verification rescan; a fix is only `verified` when the after-scan no longer matches. |
+| `fixers.rs` | Lockfile editors: npm (`package-lock.json`, `npm-shrinkwrap.json`), PyPI (`requirements.txt`), `Cargo.lock`, `go.mod`, `composer.lock`, NuGet (`packages.lock.json`), `Gemfile.lock`, Maven (`pom.xml`); other lockfiles are reported as manual steps with a command. Preview mode reports what would change; `--apply` writes. Files are only edited inside the project's local folder. |
+| `exposure.rs` | Exposure summary (`Exposure`): totals, per-project rows, `top_risks` ranking (severity, KEV, EPSS, verified status), and `explain()` — the "what this means for you" text used by the feed drawer, finding page and CLI. |
+| `reports.rs` | Report builder: `build` → `ReportData`, then `to_html` (self-contained), `to_pdf` (simple PDF writer with pagination), `findings_csv`, `feed_csv`, `to_json_text`. Scopes: `exposure`, `projects`, `findings`, `remediation`, `intelligence`, `feed`, `full`. |
+| `api.rs` | axum router on loopback + SSE + `serve()`. |
+| `tray.rs` | Reads/writes the persisted `status` snapshot and computes `o_state` (`none` / `new` / `critical`) for non-shell consumers. |
+| `bin/ephemora.rs` | clap CLI. |
+
+### `src-tauri/` — `ephemora-trace`
+
+- `lib.rs::run()`: opens the database (`EPHEMORA_DATA_DIR` or `~/.ephemora-trace`), creates the engine, generates the main window in `setup` with an initialization script that sets `window.__EPHEMORA_API_PORT__` and `window.__EPHEMORA_SHELL__`, spawns the axum API on a free loopback port, builds the tray menu (`O` normal / `O` new / `O!` critical states, Pause, navigation, Quit), starts `engine.run_loop()` and a `status_task` that re-renders the tray from `Status`, updates the macOS dock badge and shows native notifications for new unread notification rows.
+- Closing the window hides it (the engine keeps running in the tray); Quit exits.
+- Tray title is `O` or `O!`; the icon is a template PNG (`icons/tray-template@2x.png`) so macOS tints it for light/dark menu bars.
+- Tauri commands used by the UI through `src/lib/api.ts`: `shell_tools`, `shell_platform`, `shell_background_get/set`, `shell_autostart_get/set`, `shell_open_path`, `shell_reveal`, `shell_notify_test`, `shell_window`, `shell_meta`.
+- Capabilities in `capabilities/default.json` allow only the window, dialog, opener, notification and autostart permissions the UI uses.
+
+### `src/` — the interface
+
+- **Router**: `lib/router.tsx` — hash routes (`#/…`), `useRoute`, `matchRoute`, `navigate`, `useQueryState`.
+- **Store**: `lib/store.tsx` — one context holding `status`, `boot`, `exposure`, `tools`, toasts and theme; `useAsync` for page data; an SSE subscription to `/api/events` that revalidates the pages affected by each event kind, with a polling fallback that only revalidates when `status` changes.
+- **API client**: `lib/api.ts` — typed wrappers for every endpoint, `apiBase()` (`window.__EPHEMORA_API_PORT__` in the shell, `47820` in dev), OS helpers, the Tauri bridge, `downloadUrl`, `openExternal`.
+- **Pages**: Overview, My Exposure, Live CVE Feed, Watchlists, Vulnerabilities (search + detail), Assets (list, project detail with Findings/Components/Dependency graph/Scan history/SBOM tabs, component detail), Findings, Finding detail, Remediation (tasks, activity), Task detail, Reports, System (engine, sources, scanners, activity log), Settings (general, notifications, background, data & sources, about).
+- **Components**: `Shell.tsx` (sidebar, top bar, global search with `⌘K`, theme button, notification popover, engine light, toasts), `GraphView.tsx`, `ui.tsx` primitives (Button, Badge, SeverityBadge, Score, KevTag, ChartSpark, Modal, Switch, Tabs, Empty, Banner, Skeleton…).
+
+## Data flow
+
+1. **Ingest** — the engine loop calls each due source adapter. Adapters upsert `cves`, `advisories` and `feed_items` in a batch, then `feed::ingest_batch` evaluates watchlists and asset relevance and may insert `notifications`.
+2. **Scan** — a scan (manual, scheduled, verify, or CLI) resolves the project source, produces components (`components`) and an SBOM (`sboms`), correlates them with local `advisories`/`cves`, and upserts `findings`.
+3. **Lifecycle** — a rescan marks findings no longer reported by any engine as `resolved`; if evidence exists from before the change, the after-state is recorded and the finding becomes `verified`. If a previously resolved finding is reported again, it is reopened.
+4. **Read** — the UI asks the API for `bootstrap` + page data; the CLI calls the same library functions. The API emits an SSE event after mutations (`feed`, `projects`, `findings`, `settings`, `status`) so open windows refresh together.
+
+## Concurrency and locking
+
+`Db` wraps a `parking_lot::Mutex<Connection>`. Because SQLite access is synchronous and fast, code holds the lock only for the duration of a query batch. The guard type detects re-entrant locking on the same thread (which would deadlock a non-reentrant mutex) and panics with a backtrace. As a rule: **never call a `Db`-taking helper while holding a `DbGuard`** — use the `*_conn` variant or drop the guard first. Long-running work (scanners, network) never holds the lock; results are written in short transactions.
+
+## Events
+
+| SSE event | Emitted when |
+| --- | --- |
+| `feed` | source sync stored new items / feed state changed |
+| `projects` | project created, updated, removed or scanned |
+| `findings` | a finding changed status, evidence, priority, note or task link |
+| `settings` | settings or sources changed |
+| `status` | engine status/tray state changed (also forwarded by the shell as `ephemora://status`) |
+
+## Testing and validation
+
+- `cargo test -p ephemora-core --lib` — unit tests for version comparison, manifest parsing, fixers, correlation and reports.
+- `./scripts/smoke.sh` — starts `trace serve` on a throwaway database, runs the CLI and API checks (status, sources, project add + scan, graph, SBOM, finding detail, fix + verify, tasks, watchlists, notifications, reports, SSE, 404s), then stops the server.
+- The UI is validated by type-checking (`tsc --noEmit`), a production build (`vite build`) and headless browser smoke runs across every route.
+- `bash tests/e2e/run.sh` (`npm run test:e2e`) — full end-to-end suite on a fresh throwaway database: starts `trace serve` (127.0.0.1:47820) and Vite (127.0.0.1:5178), reads the session token from the server stderr, seeds an SBOM project, and runs `tests/e2e/api-e2e.py` (HTTP API checks incl. token auth, SSE), `tests/e2e/ui-smoke.mjs` (all routes) and `tests/e2e/ui-interact.mjs` (UI interactions). Playwright Chromium is required (`PLAYWRIGHT_MODULE` selects the module); screenshots go to `${TMPDIR:-/tmp}/ephemora-e2e-shots`. See `tests/e2e/README.md`.

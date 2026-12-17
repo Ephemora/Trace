@@ -1,0 +1,1596 @@
+//! Local HTTP API (bound to 127.0.0.1). Shared by the desktop app's webview,
+//! the local API toggle, the CLI in server mode and the GitHub Action helper.
+
+use crate::db::Db;
+use crate::engine::Engine;
+use crate::models::*;
+use crate::feed::FeedQuery;
+use crate::findings::FindingQuery;
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::limit::RequestBodyLimitLayer;
+
+/// Hard cap for request bodies (settings/notes/task payloads are KB-scale).
+/// Without this a 1-MB body would be accepted and persisted verbatim.
+pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// Header the UI sends with every API request. `X-Ephemora-Token` carries the
+/// per-process session token (desktop shell / `serve`); in CLI-server mode
+/// (`ephemora serve`) the static `api_token` setting is used instead.
+pub const TOKEN_HEADER: &str = "x-ephemora-token";
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Arc<Db>,
+    pub engine: Option<Engine>,
+    /// Random per-process token handed to the webview through the injected
+    /// initialization script. `None` disables the token check (tests only).
+    pub token: Option<String>,
+}
+
+impl AppState {
+    pub fn new(db: Arc<Db>, engine: Option<Engine>, token: Option<String>) -> Self {
+        Self { db, engine, token }
+    }
+}
+
+/// Origins allowed to make cross-origin calls to the API: the Tauri webview
+/// (`tauri://localhost`, `http://tauri.localhost`), the Vite dev server and
+/// the server itself (relative paths / `curl`).
+fn origin_allowed(origin: &str) -> bool {
+    matches!(origin, "http://127.0.0.1:5178" | "http://localhost:5178" | "http://127.0.0.1:47820" | "http://localhost:47820" | "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost")
+}
+
+/// The tokens a request may present (currently the per-process token injected
+/// into the webview / printed by `ephemora serve`).
+fn expected_tokens(st: &AppState) -> Vec<String> {
+    st.token.iter().filter(|t| !t.is_empty()).cloned().collect()
+}
+
+fn token_ok(st: &AppState, headers: &HeaderMap, query: Option<&str>) -> bool {
+    // No token configured (dev / tests): the server relies on the loopback bind
+    // and the origin check alone.
+    if st.token.is_none() { return true; }
+    let token = headers
+        .get(TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty())
+        // EventSource cannot set headers; SSE and downloads may pass ?token=… instead.
+        .or_else(|| query.and_then(|q| q.split('&').filter_map(|kv| kv.split_once('=')).find(|(k, _)| *k == "token").map(|(_, v)| v)));
+    let Some(got) = token else { return false };
+    if got.is_empty() { return false; }
+    expected_tokens(st).iter().any(|t| t == got)
+}
+
+fn origin_ok(headers: &HeaderMap, query: Option<&str>) -> bool {
+    // Same-origin/CLI requests have no Sec-Fetch-Site or an explicit "same-origin".
+    // Browsers always send Sec-Fetch-Site for cross-site fetches; a missing header
+    // is treated as non-browser (curl, tests).
+    // The browser UI (Vite dev server on 127.0.0.1:5178) is a different origin than
+    // the API port; EventSource cannot send headers, so an explicit token in the
+    // query is accepted as proof of possession for that one long-lived request.
+    if query.and_then(|q| q.split('&').filter_map(|kv| kv.split_once('=')).find(|(k, _)| *k == "token")).is_some() {
+        return true;
+    }
+    match headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        Some(v) if v.eq_ignore_ascii_case("same-origin") || v.eq_ignore_ascii_case("none") => true,
+        // "same-site" (UI port → API port on the same host, e.g. 5178 → 47820) and
+        // "cross-site" both identify a browser request: accept it only when its
+        // Origin is on the allowlist; without an Origin header it cannot be
+        // attributed to an allowed context → reject.
+        Some(_) => match headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+            Some(o) => origin_allowed(o),
+            None => false,
+        },
+        None => match headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+            Some(o) => origin_allowed(o),
+            None => true,
+        },
+    }
+}
+
+async fn gate(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    // CORS preflight requests carry no credentials; the CorsLayer decides whether
+    // the origin is allowed (it answers 200 with or without the allow-origin header).
+    if req.method() == Method::OPTIONS {
+        return next.run(req).await;
+    }
+    let (parts, body) = req.into_parts();
+    if !origin_ok(&parts.headers, parts.uri.query()) {
+        return ApiError(StatusCode::FORBIDDEN, "Cross-origin request rejected".into()).into_response();
+    }
+    if !token_ok(&st, &parts.headers, parts.uri.query()) {
+        // Truth about where the token lives: the desktop shell injects a
+        // per-process token into the webview; `ephemora serve` prints it at
+        // startup ("API token: …") and stores it as the `api_token` setting.
+        // `ephemora status` does NOT show it.
+        return ApiError(StatusCode::UNAUTHORIZED, "Missing or invalid API token. Use the desktop app, or `ephemora serve` — the token is printed at startup (\"API token: …\") and stored as the `api_token` setting; send it as the `X-Ephemora-Token` header.".into()).into_response();
+    }
+    next.run(Request::from_parts(parts, body)).await
+}
+
+type ApiResult = Result<Json<Value>, ApiError>;
+
+pub struct ApiError(pub StatusCode, pub String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error": self.1}))).into_response()
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
+    }
+}
+
+impl From<rusqlite::Error> for ApiError {
+    fn from(e: rusqlite::Error) -> Self {
+        ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}"))
+    }
+}
+
+fn bad<T: std::fmt::Display>(msg: T) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, format!("{msg:#}"))
+}
+
+fn ok(v: impl serde::Serialize) -> ApiResult {
+    Ok(Json(serde_json::to_value(v).unwrap_or(Value::Null)))
+}
+
+pub fn router(state: AppState) -> Router {
+    let api = Router::new()
+        .route("/status", get(status))
+        .route("/events", get(events))
+        .route("/bootstrap", get(bootstrap))
+        .route("/exposure", get(exposure))
+        // feed
+        .route("/feed", get(list_feed))
+        .route("/feed/stats", get(feed_stats))
+        .route("/feed/read-all", post(feed_read_all))
+        .route("/feed/{id}/read", post(feed_read))
+        .route("/feed/{id}", get(feed_item).delete(feed_delete))
+        // cves
+        .route("/cves/search", get(cve_search))
+        .route("/cves/{id}", get(cve_detail))
+        .route("/cves/{id}/explain", get(cve_explain))
+        // notifications
+        .route("/notifications", get(notifications))
+        .route("/notifications/read-all", post(notifications_read_all))
+        .route("/notifications/{id}/read", post(notification_read))
+        .route("/notifications/{id}/unread", post(notification_unread))
+        .route("/notifications/{id}", axum::routing::delete(notification_delete))
+        // watchlists
+        .route("/watchlists", get(watchlists).post(watchlist_create))
+        .route("/watchlists/{id}", axum::routing::delete(watchlist_delete).get(watchlist_feed))
+        .route("/watchlists/{id}/items", post(watchlist_add))
+        .route("/watch-items/{id}", axum::routing::delete(watch_item_delete))
+        // projects
+        .route("/projects", get(projects).post(project_create))
+        .route("/projects/{id}", get(project_detail).patch(project_update).delete(project_delete))
+        .route("/projects/{id}/scan", post(project_scan))
+        .route("/projects/{id}/schedule", axum::routing::put(project_schedule))
+        .route("/projects/{id}/graph", get(project_graph))
+        .route("/projects/{id}/sbom", get(project_sbom))
+        .route("/projects/{id}/components", get(project_components))
+        .route("/projects/{id}/verification", get(project_verification))
+        .route("/projects/{id}/ignore", post(project_ignore))
+        // components
+        .route("/components", get(components))
+        .route("/components/{id}", get(component_detail))
+        .route("/components/{id}/fix", post(component_fix))
+        // findings / remediation
+        .route("/findings", get(findings))
+        .route("/findings/{id}", get(finding_detail).patch(finding_update))
+        .route("/findings/{id}/comment", post(finding_comment))
+        .route("/findings/{id}/verify", post(finding_verify))
+        .route("/findings/{id}/aipack", get(finding_aipack))
+        .route("/findings/{id}/ai-advise", post(finding_ai_advise))
+        .route("/ai/test", post(ai_test))
+        .route("/remediation-events", get(remediation_events))
+        .route("/tasks", get(tasks).post(task_create))
+        .route("/tasks/{id}", get(task_detail).patch(task_update).delete(task_delete))
+        // scans
+        .route("/scans", get(scans))
+        .route("/scans/{id}", get(scan_detail))
+        .route("/scans/{id}/cancel", post(scan_cancel))
+        // the web UI calls POST /scans/cancel (no id) to stop the running scan
+        .route("/scans/cancel", post(scan_cancel_any))
+        // sources & engine
+        .route("/sources", get(sources))
+        .route("/sources/{id}", axum::routing::patch(source_update))
+        .route("/sources/{id}/sync", post(source_sync))
+        .route("/sources/sync-all", post(sources_sync_all))
+        .route("/log", get(log))
+        .route("/tools", get(tools))
+        .route("/settings", get(settings_get).patch(settings_patch))
+        .route("/update-check", get(update_check))
+        .route("/engine/tick", post(engine_tick))
+        .route("/engine/check", post(engine_check))
+        .route("/system/launch-agent", get(launch_agent_status))
+        // reports
+        .route("/reports/{scope}/{format}", get(report_export));
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin, _| origin.to_str().map(origin_allowed).unwrap_or(false)))
+        .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::PUT, Method::DELETE, Method::OPTIONS])
+        .allow_headers([header::CONTENT_TYPE, header::ACCEPT, header::HeaderName::from_static(TOKEN_HEADER)]);
+    // Gate runs outside the sub-router so a rejected request never reaches a handler;
+    // the CORS layer wraps it so preflight answers carry the allowed methods/headers.
+    // The body limit sits on the gated router: oversized bodies are rejected before
+    // any handler (or JSON extractor) buffers them.
+    let gated = api
+        .layer(middleware::from_fn_with_state(state.clone(), gate))
+        .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES));
+    Router::new()
+        .nest("/api", gated)
+        .layer(cors)
+        .with_state(state)
+}
+
+pub async fn serve(addr: &str, state: AppState) -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!("EPHEMORA TRACE API listening on http://{addr}");
+    axum::serve(listener, router(state)).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    fn test_state(token: Option<&str>) -> AppState {
+        let dir = std::env::temp_dir().join(format!("ephemora-api-test-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Db::open(&dir.join("trace.db")).unwrap());
+        AppState { db, engine: None, token: token.map(|t| t.to_string()) }
+    }
+
+    fn ok_token() -> (&'static str, &'static str) { (TOKEN_HEADER, "secret-token") }
+
+    #[test]
+    fn origin_allowlist() {
+        assert!(origin_allowed("http://127.0.0.1:5178"));
+        assert!(origin_allowed("tauri://localhost"));
+        assert!(origin_allowed("http://tauri.localhost"));
+        assert!(!origin_allowed("https://evil.example"));
+        assert!(!origin_allowed("http://127.0.0.1:8080"));
+        assert!(!origin_allowed("null"));
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_token() {
+        let app = router(test_state(Some("secret-token")));
+        let res = app.oneshot(HttpRequest::builder().uri("/api/status").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn accepts_valid_token() {
+        let app = router(test_state(Some("secret-token")));
+        let (k, v) = ok_token();
+        let res = app.oneshot(HttpRequest::builder().uri("/api/status").header(k, v).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    }
+
+    #[tokio::test]
+    async fn rejects_wrong_token() {
+        let app = router(test_state(Some("secret-token")));
+        let res = app.oneshot(HttpRequest::builder().uri("/api/status").header(TOKEN_HEADER, "nope").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn accepts_query_token_for_sse() {
+        let app = router(test_state(Some("secret-token")));
+        let res = app.oneshot(HttpRequest::builder().uri("/api/events?token=secret-token").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn rejects_cross_site_requests() {
+        let app = router(test_state(Some("secret-token")));
+        let res = app.oneshot(
+            HttpRequest::builder().uri("/api/status").header(TOKEN_HEADER, "secret-token")
+                .header("sec-fetch-site", "cross-site").header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty()).unwrap(),
+        ).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn allows_dev_origin_with_token() {
+        let app = router(test_state(Some("secret-token")));
+        let res = app.oneshot(
+            HttpRequest::builder().uri("/api/status").header(TOKEN_HEADER, "secret-token")
+                .header("sec-fetch-site", "same-origin").header(header::ORIGIN, "http://127.0.0.1:5178")
+                .body(Body::empty()).unwrap(),
+        ).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(), "http://127.0.0.1:5178");
+    }
+
+    #[tokio::test]
+    async fn preflight_from_unknown_origin_is_rejected() {
+        let app = router(test_state(Some("secret-token")));
+        let res = app.oneshot(
+            HttpRequest::builder().method(Method::OPTIONS).uri("/api/status")
+                .header(header::ORIGIN, "https://evil.example")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                .body(Body::empty()).unwrap(),
+        ).await.unwrap();
+        assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    }
+
+    /// Dev/test mode: no token configured → loopback + origin check still apply.
+    #[tokio::test]
+    async fn token_less_state_allows_local_requests() {
+        let app = router(test_state(None));
+        let res = app.oneshot(HttpRequest::builder().uri("/api/status").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    // ---------------- origin_ok unit tests (CORS gate) ----------------
+
+    fn headers_with(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(header::HeaderName::from_static(k), header::HeaderValue::from_static(v));
+        }
+        h
+    }
+
+    /// (a) UI port 5178 → API port 47820: same host, different port → "same-site";
+    /// the Origin is on the allowlist, so the request must pass.
+    #[test]
+    fn origin_ok_same_site_allowed_origin() {
+        let h = headers_with(&[("sec-fetch-site", "same-site"), ("origin", "http://127.0.0.1:5178")]);
+        assert!(origin_ok(&h, None));
+    }
+
+    /// (b) same-site browser request from an unknown origin stays rejected.
+    #[test]
+    fn origin_ok_same_site_unknown_origin() {
+        let h = headers_with(&[("sec-fetch-site", "same-site"), ("origin", "http://evil.example")]);
+        assert!(!origin_ok(&h, None));
+    }
+
+    /// (c) Tauri webview: cross-site fetch, allowlisted origin → accepted.
+    #[test]
+    fn origin_ok_cross_site_tauri_origin() {
+        let h = headers_with(&[("sec-fetch-site", "cross-site"), ("origin", "tauri://localhost")]);
+        assert!(origin_ok(&h, None));
+    }
+
+    /// (d) explicit same-origin is always fine.
+    #[test]
+    fn origin_ok_same_origin() {
+        let h = headers_with(&[("sec-fetch-site", "same-origin")]);
+        assert!(origin_ok(&h, None));
+    }
+
+    /// (e) no Sec-Fetch-Site / no Origin header → non-browser client (curl, tests).
+    #[test]
+    fn origin_ok_no_headers() {
+        let h = headers_with(&[]);
+        assert!(origin_ok(&h, None));
+    }
+
+    /// Browser request without an Origin header cannot be attributed → rejected.
+    #[test]
+    fn origin_ok_same_site_without_origin_rejected() {
+        let h = headers_with(&[("sec-fetch-site", "same-site")]);
+        assert!(!origin_ok(&h, None));
+    }
+
+    // ---------------- AI pack & advisor routes ----------------
+
+    /// Seed one project with one component, one CVE and one open finding.
+    fn seed_finding(db: &Arc<Db>) -> String {
+        let ts = crate::db::now();
+        let p = crate::projects::create_project(db, &crate::projects::NewProject {
+            name: "AI Route Project".into(),
+            source_type: "local".into(),
+            source_uri: None,
+            local_path: None,
+            description: None,
+            tags: vec![],
+        })
+        .unwrap();
+        let comp_id = crate::db::new_id();
+        let comps = vec![Component {
+            id: comp_id.clone(),
+            project_id: p.id.clone(),
+            name: "left-pad".into(),
+            version: Some("1.3.0".into()),
+            ecosystem: "npm".into(),
+            latest_version: Some("1.3.17".into()),
+            ..Default::default()
+        }];
+        crate::projects::store_inventory(db, &p.id, None, &comps, &[], Some("test")).unwrap();
+        crate::cve::upsert_cve(
+            db,
+            &Cve {
+                id: "CVE-2026-31337".into(),
+                title: Some("AI route test vulnerability".into()),
+                summary: Some("Seeded for the aipack/ai-advise route tests.".into()),
+                severity: "high".into(),
+                cvss31_score: Some(8.1),
+                epss_score: Some(0.31),
+                kev: true,
+                cwes: vec!["CWE-79".into()],
+                technical_details: Some("Some seeded technical details.".into()),
+                fix_versions: vec!["1.3.17".into()],
+                created_at: ts.clone(),
+                updated_at: ts.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fid = crate::db::new_id();
+        {
+            let c = db.lock();
+            c.execute(
+                "INSERT INTO findings (id, project_id, component_id, vuln_id, cve_id, engine, severity, score, epss, kev, status, fix_versions, fix_state, matched_rule, first_seen, last_seen, status_changed_at)
+                 VALUES (?1, ?2, ?3, 'GHSA-route-test-1', 'CVE-2026-31337', 'osv', 'high', 8.1, 0.31, 1, 'open', '[\"1.3.17\"]', 'fixed', 'ecosystem:npm', ?4, ?4, ?4)",
+                rusqlite::params![fid, p.id, comp_id, ts],
+            )
+            .unwrap();
+        }
+        fid
+    }
+
+    async fn body_json(res: axum::response::Response) -> Value {
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn finding_aipack_route_returns_markdown_pack() {
+        let st = test_state(None);
+        let fid = seed_finding(&st.db);
+        let app = router(st);
+        let res = app.oneshot(HttpRequest::builder().uri(format!("/api/findings/{fid}/aipack")).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        let pack = body["pack"].as_str().expect("pack field").to_string();
+        for required in ["## Finding", "## Component", "## Vulnerability", "CVE-2026-31337", "left-pad", "1.3.0", crate::aipack::PACK_TASKS] {
+            assert!(pack.contains(required), "pack missing {required:?}\n---\n{pack}");
+        }
+    }
+
+    #[tokio::test]
+    async fn finding_aipack_unknown_id_is_404() {
+        let app = router(test_state(None));
+        let res = app.oneshot(HttpRequest::builder().uri("/api/findings/does-not-exist/aipack").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// POST /api/projects with source_type "machine" creates the "This
+    /// computer" project with the default name; a second POST is idempotent
+    /// and returns the same project. The response format stays identical to
+    /// the regular project-create response.
+    #[tokio::test]
+    async fn project_create_machine_is_idempotent_with_default_name() {
+        let st = test_state(None);
+        let post_machine = || {
+            let app = router(st.clone());
+            async {
+                app.oneshot(
+                    HttpRequest::builder().method("POST").uri("/api/projects")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"source_type":"machine"}"#)).unwrap(),
+                ).await.unwrap()
+            }
+        };
+        let res = post_machine().await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let first = body_json(res).await;
+        assert_eq!(first["source_type"], "machine");
+        assert_eq!(first["kind"], "machine");
+        let name = first["name"].as_str().unwrap_or_default();
+        assert!(name.starts_with("This computer — "), "default name expected, got {name:?}");
+        // idempotent: same project on repeat
+        let res2 = post_machine().await;
+        assert_eq!(res2.status(), StatusCode::OK);
+        let second = body_json(res2).await;
+        assert_eq!(second["id"], first["id"], "machine project must be idempotent");
+        assert_eq!(second["name"], first["name"]);
+        // and a normal local project can still be created next to it
+        let app = router(st);
+        let res3 = app.oneshot(
+            HttpRequest::builder().method("POST").uri("/api/projects")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"name":"webapp","source_type":"local"}"#)).unwrap(),
+        ).await.unwrap();
+        assert_eq!(res3.status(), StatusCode::OK);
+        let third = body_json(res3).await;
+        assert_ne!(third["id"], first["id"]);
+    }
+
+    #[tokio::test]
+    async fn ai_advise_without_configuration_is_400_with_clear_text() {
+        let st = test_state(None);
+        let fid = seed_finding(&st.db);
+        let app = router(st);
+        let res = app.oneshot(
+            HttpRequest::builder().method("POST").uri(format!("/api/findings/{fid}/ai-advise"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"prompt":"impact"}"#)).unwrap(),
+        ).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(res).await;
+        let msg = body["error"].as_str().unwrap_or_default();
+        assert!(msg.contains("AI is not configured — enable it under Settings → AI and choose a model."), "unexpected error: {msg}");
+    }
+
+    #[tokio::test]
+    async fn settings_get_masks_ai_api_key() {
+        let st = test_state(None);
+        st.db.set_setting("ai_api_key", &json!("sk-supersecret-9876")).unwrap();
+        let app = router(st);
+        let res = app.oneshot(HttpRequest::builder().uri("/api/settings").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        let masked = body["ai_api_key"].as_str().expect("ai_api_key present");
+        assert_eq!(masked, "••••9876");
+        assert!(!masked.contains("supersecret"), "key must never be returned in cleartext");
+    }
+
+    /// GET/PATCH settings must never crash — unknown keys are stored verbatim
+    /// and a raw non-JSON value in the table is surfaced as a string, not a 500.
+    #[tokio::test]
+    async fn settings_get_and_patch_survive_unknown_keys_and_corrupt_values() {
+        let st = test_state(None);
+        {
+            let c = st.db.lock();
+            c.execute("INSERT INTO settings (key, value) VALUES ('raw_corrupt', 'not-json{')", []).unwrap();
+        }
+        let app = router(st);
+        let res = app.oneshot(HttpRequest::builder().uri("/api/settings").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(body["raw_corrupt"], json!("not-json{"), "corrupt value surfaces as string");
+        assert!(body.get("status").is_none(), "internal status key stays masked");
+        // unknown keys are accepted by PATCH and echoed back
+        let app2 = router(test_state(None));
+        let res2 = app2.oneshot(
+            HttpRequest::builder().method("PATCH").uri("/api/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"some_unknown_key": "yes", "notify_scan_complete": "true"}"#)).unwrap(),
+        ).await.unwrap();
+        assert_eq!(res2.status(), StatusCode::OK);
+        let body2 = body_json(res2).await;
+        assert_eq!(body2["some_unknown_key"], json!("yes"));
+        assert_eq!(body2["notify_scan_complete"], json!("true"));
+    }
+
+    #[tokio::test]
+    async fn ai_advise_uses_configured_endpoint_and_reports_sent_to() {
+        let fake = crate::advisor::fakeai::spawn(StatusCode::OK, "FAKE API ANSWER").await;
+        let st = test_state(None);
+        let fid = seed_finding(&st.db);
+        st.db.set_setting("ai_enabled", &json!(true)).unwrap();
+        st.db.set_setting("ai_base_url", &json!(fake.base_url())).unwrap();
+        st.db.set_setting("ai_model", &json!("test-model")).unwrap();
+        let app = router(st);
+        let res = app.oneshot(
+            HttpRequest::builder().method("POST").uri(format!("/api/findings/{fid}/ai-advise"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"prompt":"plan"}"#)).unwrap(),
+        ).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(body["answer"], "FAKE API ANSWER");
+        assert_eq!(body["sent_to"], format!("test-model @ {}", fake.base_url()));
+        // the pack reached the endpoint as the system prompt
+        let req = fake.requests().await;
+        assert_eq!(req.len(), 1);
+        assert_eq!(req[0]["model"], "test-model");
+        assert!(req[0]["messages"][0]["content"].as_str().unwrap().contains("CVE-2026-31337"));
+        assert!(req[0]["messages"][1]["content"].as_str().unwrap().starts_with("Draft a concrete remediation plan"));
+    }
+
+    #[tokio::test]
+    async fn finding_patch_notes_null_clears_the_note() {
+        let st = test_state(None);
+        let fid = seed_finding(&st.db);
+        let app = router(st);
+        // set a note
+        let res = app.clone().oneshot(
+            HttpRequest::builder().method("PATCH").uri(format!("/api/findings/{fid}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"notes":"hello from the test"}"#)).unwrap(),
+        ).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(body["notes"], "hello from the test");
+        // null clears it (the UI sends null when the note is emptied)
+        let res = app.oneshot(
+            HttpRequest::builder().method("PATCH").uri(format!("/api/findings/{fid}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"notes":null}"#)).unwrap(),
+        ).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert!(body["notes"].is_null(), "notes should be cleared, got {:?}", body["notes"]);
+    }
+}
+
+fn need_engine(st: &AppState) -> Result<&Engine, ApiError> {
+    st.engine.as_ref().ok_or_else(|| ApiError(StatusCode::SERVICE_UNAVAILABLE, "Background engine not available in this mode".into()))
+}
+
+// ---------------- system ----------------
+
+async fn status(State(st): State<AppState>) -> ApiResult {
+    match &st.engine {
+        Some(e) => ok(e.refresh_status()),
+        None => ok(crate::tray::read_status(&st.db)),
+    }
+}
+
+/// Server-sent events: engines emit kinds ("feed", "projects", "findings", "settings", "status").
+async fn events(State(st): State<AppState>) -> Response {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use std::convert::Infallible;
+    use std::time::Duration;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
+    match st.engine.clone() {
+        Some(engine) => {
+            tokio::spawn(async move {
+                let mut sub = engine.events.subscribe();
+                let mut idle = tokio::time::interval(Duration::from_secs(25));
+                idle.tick().await;
+                // greet immediately so clients can tell the stream is live
+                if tx.send(Ok(Event::default().data("ping"))).await.is_err() { return; }
+                loop {
+                    tokio::select! {
+                        ev = sub.recv() => match ev {
+                            Ok(kind) => { if tx.send(Ok(Event::default().data(kind))).await.is_err() { break; } }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => { if tx.send(Ok(Event::default().data("feed"))).await.is_err() { break; } }
+                            Err(_) => break,
+                        },
+                        _ = idle.tick() => { if tx.send(Ok(Event::default().data("ping"))).await.is_err() { break; } }
+                    }
+                }
+            });
+        }
+        None => { tokio::spawn(async move { loop { tokio::time::sleep(Duration::from_secs(3600)).await; if tx.is_closed() { break; } } }); }
+    }
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)).text("keep-alive")).into_response()
+}
+
+async fn bootstrap(State(st): State<AppState>) -> ApiResult {
+    let db = &st.db;
+    let stt = match &st.engine { Some(e) => e.refresh_status(), None => crate::tray::read_status(db).as_object().cloned().map(Value::Object).map(|v| serde_json::from_value::<crate::engine::Status>(v).unwrap_or_default()).unwrap_or_default() };
+    let sources = crate::engine::list_sources(db)?;
+    ok(json!({
+        "status": stt,
+        "version": env!("CARGO_PKG_VERSION"),
+        "sources": sources,
+        "tools": crate::scanners::capability_report(db),
+        "history": if let Some(e) = &st.engine { e.resource_history(60) } else { vec![] },
+    }))
+}
+
+async fn exposure(State(st): State<AppState>) -> ApiResult {
+    ok(crate::exposure::exposure(&st.db)?)
+}
+
+async fn tools(State(st): State<AppState>) -> ApiResult {
+    ok(crate::scanners::capability_report(&st.db))
+}
+
+async fn log(State(st): State<AppState>, Query(q): Query<HashMap2>) -> ApiResult {
+    let limit = q.limit.unwrap_or(200);
+    ok(crate::log::recent(&st.db, limit)?)
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct HashMap2 {
+    pub limit: Option<i64>,
+}
+
+/// Proxy the update-manifest fetch for the desktop webview: its CSP only allows
+/// localhost connections, so a direct https:// manifest URL would silently fail
+/// inside the packaged shell. The engine fetches the manifest configured in the
+/// `update_manifest_url` setting (https only, 10 s timeout, 64 KiB cap) and hands
+/// the JSON through. Any failure — unset URL, non-https, network error, bad JSON —
+/// answers `{"available": false}` so the UI stays silent. Token-protected like the
+/// rest of the API (the UI calls it through its authed request helper).
+async fn update_check(State(st): State<AppState>) -> ApiResult {
+    let unavailable = || ok(json!({ "available": false }));
+    let url = st
+        .db
+        .get_setting("update_manifest_url")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let url = url.trim().to_string();
+    if url.is_empty() || !url.starts_with("https://") {
+        return unavailable();
+    }
+    let client = match reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build() {
+        Ok(c) => c,
+        Err(_) => return unavailable(),
+    };
+    let res = match client.get(&url).send().await {
+        Ok(r) => r,
+        Err(_) => return unavailable(),
+    };
+    if !res.status().is_success() {
+        return unavailable();
+    }
+    let body = match res.text().await {
+        Ok(b) => b,
+        Err(_) => return unavailable(),
+    };
+    if body.len() > 64 * 1024 {
+        return unavailable();
+    }
+    match serde_json::from_str::<Value>(&body) {
+        Ok(v) if v.is_object() => ok(v),
+        _ => unavailable(),
+    }
+}
+
+async fn settings_get(State(st): State<AppState>) -> ApiResult {
+    let c = st.db.lock();
+    let mut m = serde_json::Map::new();
+    for (k, v) in c.prepare("SELECT key, value FROM settings")?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.filter_map(|x| x.ok()) {
+        if k == "status" { continue; }
+        let mut val = serde_json::from_str::<Value>(&v).unwrap_or(Value::String(v));
+        // Never hand out secrets in cleartext: the AI API key is masked (last 4 chars only).
+        if k == "ai_api_key" {
+            if let Some(s) = val.as_str() { val = Value::String(crate::advisor::mask_secret(s)); }
+        }
+        m.insert(k, val);
+    }
+    ok(m)
+}
+
+async fn settings_patch(State(st): State<AppState>, Json(patch): Json<serde_json::Map<String, Value>>) -> ApiResult {
+    let mut out = serde_json::Map::new();
+    for (k, v) in patch {
+        if k == "status" { continue; }
+        st.db.set_setting(&k, &v)?;
+        out.insert(k, v);
+    }
+    if let Some(e) = &st.engine { e.emit("settings"); }
+    ok(out)
+}
+
+async fn engine_tick(State(st): State<AppState>) -> ApiResult {
+    if let Some(e) = &st.engine { e.tick().await; }
+    ok(json!({"ok": true}))
+}
+
+/// Manual "check now" for the UI: runs due feed sources synchronously (bounded
+/// wait) and returns what was actually found — new items, affected assets,
+/// sources not due yet (with minutes), already-running and timed-out sources —
+/// so the app can answer "no new entries" instead of a vague "started".
+async fn engine_check(State(st): State<AppState>) -> ApiResult {
+    match &st.engine {
+        Some(e) => {
+            let r = e.check_now().await;
+            ok(serde_json::to_value(&r).unwrap_or_else(|_| json!({"paused": r.paused})))
+        }
+        None => ok(json!({"paused": true})),
+    }
+}
+
+async fn launch_agent_status() -> ApiResult {
+    // Handled by the desktop shell; the API reports availability generically.
+    ok(json!({"managed_by": "desktop app (Settings → Background service)"}))
+}
+
+// ---------------- feed & cves ----------------
+
+async fn list_feed(State(st): State<AppState>, Query(mut q): Query<FeedQuery>) -> ApiResult {
+    // Convenience: range=24h|7d|30d
+    if let Some(r) = q.since.as_deref().and_then(parse_range) {
+        q.since = Some(r);
+    }
+    let (items, total) = crate::feed::list_feed(&st.db, &q)?;
+    ok(json!({"items": items, "total": total}))
+}
+
+fn parse_range(r: &str) -> Option<String> {
+    let h: i64 = match r { "24h" => 24, "7d" => 24 * 7, "30d" => 24 * 30, "90d" => 24 * 90, _ => return None };
+    Some((chrono::Utc::now() - chrono::Duration::hours(h)).to_rfc3339())
+}
+
+async fn feed_stats(State(st): State<AppState>) -> ApiResult {
+    ok(crate::feed::feed_stats(&st.db)?)
+}
+
+async fn feed_read(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    crate::feed::mark_feed_item_read(&st.db, &id)?;
+    if let Some(e) = &st.engine { e.refresh_status(); e.emit("feed"); }
+    ok(json!({"ok": true}))
+}
+
+async fn feed_read_all(State(st): State<AppState>, Query(q): Query<CveQ>) -> ApiResult {
+    let n = crate::feed::mark_all_feed_read(&st.db, q.cve_id.as_deref())?;
+    if let Some(e) = &st.engine { e.refresh_status(); e.emit("feed"); }
+    ok(json!({"ok": true, "updated": n}))
+}
+
+async fn feed_item(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let Some(mut it) = crate::feed::get_feed_item(&st.db, &id)? else { return Err(ApiError(StatusCode::NOT_FOUND, "feed item not found".into())) };
+    if let Some(v) = it.cve_id.as_ref().or(it.other_id.as_ref()) {
+        let c = st.db.lock();
+        it.affected_assets = crate::feed::asset_hits_for_cve(&c, v)?.into_iter().map(|h| AffectedAsset { project_id: Some(h.project_id), project_name: h.project_name, component: Some(h.component_name), version: h.component_version, severity: Some(h.severity) }).collect();
+    }
+    let cve = match (it.cve_id.clone(), it.other_id.clone()) {
+        (Some(c), _) => crate::cve::cve_detail(&st.db, &c)?.map(|c| json!({"id": c.id, "severity": c.severity, "cvss31_score": c.cvss31_score, "cvss40_score": c.cvss40_score, "epss_score": c.epss_score, "kev": c.kev, "fix_versions": c.fix_versions, "status": c.status})),
+        (None, Some(o)) if crate::cve::get_cve(&st.db, &o)?.is_some() => crate::cve::cve_detail(&st.db, &o)?.map(|c| json!({"id": c.id, "severity": c.severity, "cvss31_score": c.cvss31_score, "cvss40_score": c.cvss40_score, "epss_score": c.epss_score, "kev": c.kev, "fix_versions": c.fix_versions})),
+        _ => None,
+    };
+    ok(json!({"item": it, "cve": cve}))
+}
+
+async fn feed_delete(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    crate::feed::delete_feed_item(&st.db, &id)?;
+    ok(json!({"ok": true}))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct CveQ {
+    pub q: Option<String>,
+    pub cve_id: Option<String>,
+    pub limit: Option<i64>,
+}
+
+async fn cve_search(State(st): State<AppState>, Query(q): Query<CveQ>) -> ApiResult {
+    match q.q.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(s) => ok(crate::cve::search_cves(&st.db, s, q.limit.unwrap_or(20).clamp(1, 100))?),
+        // No query: return the most recent CVEs. The store is the catalogue —
+        // an empty result on first visit reads as "broken", not as "search first".
+        None => ok(crate::cve::search_cves(&st.db, "", q.limit.unwrap_or(50).clamp(1, 100))?),
+    }
+}
+
+async fn cve_detail(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let id = id.to_uppercase();
+    if let Some(c) = crate::cve::cve_detail(&st.db, &id)? { return ok(c); }
+    // GHSA / other advisory id that has no CVE
+    let c = crate::cve::other_timeline(&st.db, &id)?;
+    if c.timeline.is_empty() { return Err(ApiError(StatusCode::NOT_FOUND, format!("{id} is not in the local store yet"))); }
+    ok(c)
+}
+
+async fn cve_explain(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    ok(crate::exposure::explain(&st.db, &id.to_uppercase())?)
+}
+
+// ---------------- notifications ----------------
+
+async fn notifications(State(st): State<AppState>, Query(q): Query<UnreadQ>) -> ApiResult {
+    ok(crate::feed::list_notifications(&st.db, q.unread.unwrap_or(false), q.limit.unwrap_or(200))?)
+}
+#[derive(Debug, Deserialize, Default)]
+pub struct UnreadQ { pub unread: Option<bool>, pub limit: Option<i64> }
+
+async fn notification_read(State(st): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+    crate::feed::mark_notification_read(&st.db, id)?;
+    if let Some(e) = &st.engine { e.refresh_status(); }
+    ok(json!({"ok": true}))
+}
+async fn notification_unread(State(st): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+    crate::feed::mark_notification_unread(&st.db, id)?;
+    if let Some(e) = &st.engine { e.refresh_status(); }
+    ok(json!({"ok": true}))
+}
+async fn notification_delete(State(st): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+    crate::feed::delete_notification(&st.db, id)?;
+    ok(json!({"ok": true}))
+}
+async fn notifications_read_all(State(st): State<AppState>) -> ApiResult {
+    crate::feed::mark_all_notifications_read(&st.db)?;
+    if let Some(e) = &st.engine { e.refresh_status(); }
+    ok(json!({"ok": true}))
+}
+
+// ---------------- watchlists ----------------
+
+async fn watchlists(State(st): State<AppState>) -> ApiResult {
+    ok(crate::watchlists::list_watchlists(&st.db)?)
+}
+#[derive(Deserialize)]
+struct NameDesc { name: String, description: Option<String> }
+async fn watchlist_create(State(st): State<AppState>, Json(b): Json<NameDesc>) -> ApiResult {
+    // map_err(bad): "Name required" (blank name) must be a 400, not a 500.
+    ok(crate::watchlists::create_watchlist(&st.db, &b.name, b.description.as_deref()).map_err(bad)?)
+}
+async fn watchlist_delete(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    crate::watchlists::delete_watchlist(&st.db, &id).map_err(bad)?;
+    ok(json!({"ok": true}))
+}
+async fn watchlist_feed(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let items = crate::watchlists::watchlist_feed(&st.db, &id)?;
+    let all = crate::watchlists::list_watchlists(&st.db)?;
+    let list = all.into_iter().find(|l| l.id == id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "watchlist not found".into()))?;
+    ok(json!({"watchlist": list, "items": items}))
+}
+async fn watchlist_add(State(st): State<AppState>, Path(id): Path<String>, Json(b): Json<WatchAdd>) -> ApiResult {
+    ok(crate::watchlists::add_watch_item(&st.db, &id, &b.kind, &b.value, b.label.as_deref()).map_err(bad)?)
+}
+#[derive(Deserialize)]
+struct WatchAdd { kind: String, value: String, label: Option<String> }
+async fn watch_item_delete(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    crate::watchlists::remove_watch_item(&st.db, &id)?;
+    ok(json!({"ok": true}))
+}
+
+// ---------------- projects ----------------
+
+async fn projects(State(st): State<AppState>) -> ApiResult {
+    ok(crate::projects::list_projects(&st.db)?)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ProjectCreate {
+    name: String,
+    source_type: Option<String>,
+    source_uri: Option<String>,
+    local_path: Option<String>,
+    description: Option<String>,
+    tags: Vec<String>,
+    scan: Option<bool>,
+}
+
+async fn project_create(State(st): State<AppState>, Json(b): Json<ProjectCreate>) -> ApiResult {
+    // "machine" (This computer) is idempotent: at most one project per
+    // database; a repeated POST returns the existing project. The name
+    // defaults to "This computer — {hostname}".
+    let p = if b.source_type.as_deref() == Some(crate::machine::SOURCE_TYPE) {
+        crate::projects::ensure_machine_project(&st.db, &crate::machine::hostname()).map_err(bad)?.0
+    } else {
+        crate::projects::create_project(&st.db, &crate::projects::NewProject {
+            name: b.name, source_type: b.source_type.unwrap_or_else(|| "local".into()), source_uri: b.source_uri, local_path: b.local_path, description: b.description, tags: b.tags,
+        }).map_err(bad)?
+    };
+    if b.scan.unwrap_or(false) {
+        if let Some(e) = &st.engine {
+            let pid = p.id.clone();
+            let eng = e.clone();
+            tokio::spawn(async move { let _ = eng.run_scan_now(&pid, "initial", None).await; });
+        }
+    }
+    if let Some(e) = &st.engine { e.emit("projects"); }
+    ok(p)
+}
+
+async fn project_detail(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let Some(p) = crate::projects::get_project(&st.db, &id)? else { return Err(ApiError(StatusCode::NOT_FOUND, "project not found".into())) };
+    let findings = crate::findings::list_findings(&st.db, &crate::findings::FindingQuery { project_id: Some(id.clone()), ..Default::default() })?;
+    let runs = scans_for_project(&st.db, &id)?;
+    let (comps, _) = crate::projects::list_components(&st.db, Some(&id), None, None, false, false, 1, 5000)?;
+    // Live scan progress while a scan runs ({step, detail, updated_at} or null).
+    let scan_progress = crate::db::get_scan_progress(&st.db, &id);
+    ok(json!({"project": p, "findings": findings, "runs": runs, "components": comps, "scan_progress": scan_progress}))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ProjectPatch {
+    name: Option<String>,
+    description: Option<String>,
+    local_path: Option<String>,
+    source_uri: Option<String>,
+    tags: Option<Vec<String>>,
+}
+
+async fn project_update(State(st): State<AppState>, Path(id): Path<String>, Json(b): Json<ProjectPatch>) -> ApiResult {
+    crate::projects::update_project(&st.db, &id, b.name.as_deref(), b.description.as_deref(), b.local_path.as_deref(), b.source_uri.as_deref(), b.tags).map_err(bad)?;
+    ok(json!({"ok": true}))
+}
+
+async fn project_delete(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    if !crate::projects::delete_project(&st.db, &id)? { return Err(ApiError(StatusCode::NOT_FOUND, "project not found".into())); }
+    if let Some(e) = &st.engine { e.emit("projects"); }
+    ok(json!({"ok": true}))
+}
+
+async fn project_scan(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let eng = need_engine(&st)?;
+    if crate::projects::get_project(&st.db, &id)?.is_none() { return Err(ApiError(StatusCode::NOT_FOUND, "project not found".into())); }
+    let key = format!("scan:{id}");
+    if !eng.begin(&key).await { return Err(ApiError(StatusCode::CONFLICT, "A scan for this project is already running".into())); }
+    eng.refresh_status();
+    eng.emit("status");
+    let eng2 = eng.clone();
+    tokio::spawn(async move {
+        let res = crate::scan::run_scan(&eng2.db, &id, &crate::scan::ScanRequest { trigger: "manual".into(), use_network: true }).await;
+        eng2.end(&key).await;
+        eng2.refresh_status();
+        eng2.emit("projects");
+        eng2.emit("findings");
+        eng2.emit("status");
+        if let Err(e) = res { eng2.db.log("error", &format!("scan failed: {e:#}")); }
+    });
+    ok(json!({"started": true}))
+}
+
+/// Cancel the scan with the given id. A nonexistent scan id must not silently
+/// set the global cancel flag — that would abort an unrelated running scan.
+async fn scan_cancel(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    {
+        let c = st.db.lock();
+        let exists: Option<String> = c.query_row("SELECT id FROM scan_runs WHERE id = ?1", rusqlite::params![id], |r| r.get(0)).ok();
+        if exists.is_none() { return Err(ApiError(StatusCode::NOT_FOUND, "scan not found".into())); }
+    }
+    crate::scanners::request_cancel();
+    ok(json!({"ok": true}))
+}
+
+/// Cancel whatever scan is currently running (the route the web UI calls).
+async fn scan_cancel_any(State(st): State<AppState>) -> ApiResult {
+    let _ = st;
+    crate::scanners::request_cancel();
+    ok(json!({"ok": true}))
+}
+
+async fn project_schedule(State(st): State<AppState>, Path(id): Path<String>, Json(b): Json<ScheduleBody>) -> ApiResult {
+    // 404 (not a 500 from a FK violation) when the project does not exist.
+    if crate::projects::get_project(&st.db, &id)?.is_none() { return Err(ApiError(StatusCode::NOT_FOUND, "project not found".into())); }
+    crate::projects::set_schedule(&st.db, &id, b.enabled, b.interval_minutes.unwrap_or(60))?;
+    ok(json!({"ok": true}))
+}
+#[derive(Deserialize)]
+struct ScheduleBody { enabled: bool, interval_minutes: Option<i64> }
+
+async fn project_graph(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    // dependency_graph returns a bare anyhow error for unknown projects —
+    // that must surface as 404, never as a 500.
+    if crate::projects::get_project(&st.db, &id)?.is_none() { return Err(ApiError(StatusCode::NOT_FOUND, "project not found".into())); }
+    Ok(Json(crate::projects::dependency_graph(&st.db, &id)?))
+}
+
+async fn project_sbom(State(st): State<AppState>, Path(id): Path<String>, Query(q): Query<FormatQ>) -> Response {
+    let Some(p) = crate::projects::get_project(&st.db, &id).ok().flatten() else { return (StatusCode::NOT_FOUND, "project not found").into_response() };
+    let comps: Vec<crate::models::Component> = {
+        let c = st.db.lock();
+        let sql = format!("{} WHERE c.project_id = ?1", crate::projects::COMPONENT_SELECT);
+        let res = c.prepare(&sql).and_then(|mut s| s.query_map(rusqlite::params![id], crate::projects::component_from_row).map(|r| r.filter_map(|x| x.ok()).collect::<Vec<_>>()));
+        match res { Ok(v) => v, Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response() }
+    };
+    let edges: Vec<(String, String)> = {
+        let c = st.db.lock();
+        let res = c.prepare("SELECT from_comp, to_comp FROM component_edges WHERE project_id = ?1").and_then(|mut s| s.query_map(rusqlite::params![id], |r| Ok((r.get(0)?, r.get(1)?))).map(|r| r.filter_map(|x| x.ok()).collect::<Vec<_>>()));
+        res.unwrap_or_default()
+    };
+    let findings = crate::findings::list_findings(&st.db, &crate::findings::FindingQuery { project_id: Some(id.clone()), ..Default::default() }).unwrap_or_default();
+    let (name, bytes, ct) = match q.format.as_deref().unwrap_or("cyclonedx") {
+        "cyclonedx" | "cdx" => (format!("{}-sbom.cdx.json", slug(&p.name)), serde_json::to_string_pretty(&crate::scanners::sbom::export_cyclonedx(&p, &comps, &edges, &findings)).unwrap().into_bytes(), "application/json"),
+        "spdx" => (format!("{}-sbom.spdx.json", slug(&p.name)), serde_json::to_string_pretty(&crate::scanners::sbom::export_spdx(&p, &comps)).unwrap().into_bytes(), "application/json"),
+        "vex" => (format!("{}-vex.json", slug(&p.name)), serde_json::to_string_pretty(&crate::scanners::sbom::export_vex(&p, &findings)).unwrap().into_bytes(), "application/json"),
+        "raw" => { let raw = crate::projects::get_sbom(&st.db, &id).ok().flatten().map(|s| s.0).unwrap_or_else(|| "{}".into()); (format!("{}-sbom.raw.cdx.json", slug(&p.name)), raw.into_bytes(), "application/json") }
+        other => return (StatusCode::BAD_REQUEST, format!("unsupported format {other}: cyclonedx, spdx, vex or raw")).into_response(),
+    };
+    download(&name, bytes, ct)
+}
+
+pub fn slug(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect::<String>().trim_matches('-').to_string()
+}
+
+fn download(name: &str, bytes: Vec<u8>, ct: &'static str) -> Response {
+    let mut h = HeaderMap::new();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) { h.insert(header::CONTENT_DISPOSITION, v); }
+    (StatusCode::OK, h, bytes).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct FormatQ { format: Option<String> }
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ComponentQ { project_id: Option<String>, q: Option<String>, ecosystem: Option<String>, vulnerable_only: Option<bool>, outdated_only: Option<bool>, page: Option<i64>, per_page: Option<i64> }
+
+async fn components(State(st): State<AppState>, Query(q): Query<ComponentQ>) -> ApiResult {
+    let (items, total) = crate::projects::list_components(&st.db, q.project_id.as_deref(), q.q.as_deref(), q.ecosystem.as_deref(), q.vulnerable_only.unwrap_or(false), q.outdated_only.unwrap_or(false), q.page.unwrap_or(1), q.per_page.unwrap_or(100))?;
+    ok(json!({"items": items, "total": total}))
+}
+
+async fn project_components(State(st): State<AppState>, Path(id): Path<String>, Query(q): Query<ComponentQ>) -> ApiResult {
+    let (items, total) = crate::projects::list_components(&st.db, Some(&id), q.q.as_deref(), q.ecosystem.as_deref(), q.vulnerable_only.unwrap_or(false), q.outdated_only.unwrap_or(false), q.page.unwrap_or(1), q.per_page.unwrap_or(100))?;
+    ok(json!({"items": items, "total": total}))
+}
+
+async fn component_detail(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let Some((comp, findings)) = crate::projects::component_detail(&st.db, &id)? else { return Err(ApiError(StatusCode::NOT_FOUND, "component not found".into())) };
+    let neighbors = { let c = st.db.lock(); component_neighbors(&c, &comp) };
+    ok(json!({"component": comp, "findings": findings, "depends_on": neighbors.0, "required_by": neighbors.1}))
+}
+
+fn component_neighbors(c: &rusqlite::Connection, comp: &crate::models::Component) -> (Vec<Value>, Vec<Value>) {
+    let deps = c.prepare("SELECT co.id, co.name, co.version FROM component_edges e JOIN components co ON co.id = e.to_comp WHERE e.project_id = ?1 AND e.from_comp = ?2").ok().and_then(|mut s| s.query_map(rusqlite::params![comp.project_id, comp.id], |r| Ok(json!({"id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "version": r.get::<_, Option<String>>(2)?}))).ok().map(|r| r.filter_map(|x| x.ok()).collect())).unwrap_or_default();
+    let rev = c.prepare("SELECT co.id, co.name, co.version FROM component_edges e JOIN components co ON co.id = e.from_comp WHERE e.project_id = ?1 AND e.to_comp = ?2").ok().and_then(|mut s| s.query_map(rusqlite::params![comp.project_id, comp.id], |r| Ok(json!({"id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "version": r.get::<_, Option<String>>(2)?}))).ok().map(|r| r.filter_map(|x| x.ok()).collect())).unwrap_or_default();
+    (deps, rev)
+}
+
+#[derive(Deserialize, Default)]
+struct FixBody { version: Option<String>, command: Option<String> }
+
+async fn component_fix(State(st): State<AppState>, Path(id): Path<String>, Json(b): Json<FixBody>) -> ApiResult {
+    let Some((comp, findings)) = crate::projects::component_detail(&st.db, &id)? else { return Err(ApiError(StatusCode::NOT_FOUND, "component not found".into())); };
+    let mut version = b.version.clone();
+    if version.is_none() {
+        let mut vs: Vec<String> = findings.iter().filter_map(|f| f.fix_versions.iter().find(|v| *v != "*").cloned()).collect();
+        vs.sort_by(|a, b| crate::version::compare(a, b));
+        version = vs.last().cloned();
+    }
+    let Some(version) = version else { return Err(bad("No fix version is recorded for this component. Check the vendor advisory.")); };
+    let root = {
+        let c = st.db.lock();
+        c.query_row("SELECT local_path FROM projects WHERE id = ?1", rusqlite::params![comp.project_id], |r| r.get::<_, Option<String>>(0)).ok().flatten()
+    };
+    let root = root.filter(|r| std::path::Path::new(r).is_dir());
+    let mut updated_files: Vec<String> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    if let Some(root) = &root {
+        for m in crate::scan::find_manifests(std::path::Path::new(root)) {
+            if let Ok(res) = crate::fixers::apply_fix(&m, &comp.ecosystem, &comp.name, comp.purl.as_deref(), &version) {
+                if res.changed { updated_files.push(res.path); }
+                for s in res.skipped { skipped.push(s); }
+            }
+        }
+    }
+    let command = match comp.ecosystem.as_str() {
+        "npm" => format!("npm install {}@{}", comp.name, version),
+        "pypi" => format!("pip install '{}>={}'", comp.name, version),
+        "cargo" => format!("cargo update -p {} --precise {}", comp.name, version),
+        "go" => format!("go get {}@{}", comp.name, version),
+        _ => format!("Update {} to {}", comp.name, version),
+    };
+    ok(json!({"version": version, "updated_files": updated_files, "skipped": skipped, "command": command, "manual": updated_files.is_empty(), "dry_run": b.command.is_some()}))
+}
+
+// ---------------- findings ----------------
+
+async fn findings(State(st): State<AppState>, Query(q): Query<FindingQuery>) -> ApiResult {
+    ok(crate::findings::list_findings(&st.db, &q)?)
+}
+
+async fn finding_detail(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let Some(f) = crate::findings::get_finding(&st.db, &id)? else { return Err(ApiError(StatusCode::NOT_FOUND, "finding not found".into())) };
+    let events = crate::findings::finding_events(&st.db, &id)?;
+    let evidence = crate::evidence::load(&st.db, &id);
+    let cve = match &f.cve_id { Some(c) => crate::cve::cve_detail(&st.db, c)?, None => crate::cve::get_cve(&st.db, &f.vuln_id)? };
+    let explain = crate::exposure::explain(&st.db, f.cve_id.as_deref().unwrap_or(&f.vuln_id))?;
+    ok(json!({"finding": f, "events": events, "evidence": evidence, "cve": cve, "explanation": explain, "suggested_fix": crate::findings::suggested_fix(&f)}))
+}
+
+async fn finding_update(State(st): State<AppState>, Path(id): Path<String>, Json(patch): Json<crate::findings::FindingPatch>) -> ApiResult {
+    let f = crate::findings::update_finding(&st.db, &id, &patch).map_err(bad)?;
+    if let Some(e) = &st.engine { e.refresh_status(); e.emit("findings"); }
+    ok(f)
+}
+
+#[derive(Deserialize)]
+struct CommentBody { text: String }
+async fn finding_comment(State(st): State<AppState>, Path(id): Path<String>, Json(b): Json<CommentBody>) -> ApiResult {
+    crate::findings::annotate(&st.db, &id, &b.text).map_err(bad)?;
+    ok(json!({"ok": true}))
+}
+
+async fn finding_verify(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let Some(f) = crate::findings::get_finding(&st.db, &id)? else { return Err(ApiError(StatusCode::NOT_FOUND, "finding not found".into())) };
+    if f.verified_at.is_some() { return ok(json!({"verified": true, "evidence": crate::evidence::load(&st.db, &id), "note": "Already verified"})); }
+    let pid = f.project_id.clone();
+    // run a synchronous rescan (network on) and report the outcome
+    let res = crate::scan::run_scan(&st.db, &pid, &crate::scan::ScanRequest { trigger: "verify".into(), use_network: true }).await;
+    match res {
+        Ok(run) => {
+            let after = crate::findings::get_finding(&st.db, &id)?;
+            ok(json!({"verified": after.as_ref().map(|f| f.verified_at.is_some()).unwrap_or(false), "finding": after, "evidence": crate::evidence::load(&st.db, &id), "run": run}))
+        }
+        Err(e) => Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("Rescan for verification failed: {e:#}"))),
+    }
+}
+
+async fn remediation_events(State(st): State<AppState>, Query(q): Query<HashMap2>) -> ApiResult {
+    ok(crate::findings::recent_events(&st.db, q.limit.unwrap_or(80))?)
+}
+
+// ---------------- AI pack & advisor ----------------
+
+/// Canonical AI context pack (Markdown) for one finding — pure local data.
+async fn finding_aipack(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    if crate::findings::get_finding(&st.db, &id)?.is_none() { return Err(ApiError(StatusCode::NOT_FOUND, "finding not found".into())); }
+    ok(json!({ "pack": crate::aipack::finding_pack(&st.db, &id)? }))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct AiAdviseBody { prompt: Option<String>, text: Option<String> }
+
+/// Ask the configured AI (Settings → AI) about a finding. Nothing leaves the
+/// machine unless the user explicitly enabled the AI (`ai_enabled` = true).
+async fn finding_ai_advise(State(st): State<AppState>, Path(id): Path<String>, Json(b): Json<AiAdviseBody>) -> ApiResult {
+    if !st.db.setting_bool("ai_enabled", false) {
+        return Err(bad("AI is not configured — enable it under Settings → AI and choose a model."));
+    }
+    if crate::findings::get_finding(&st.db, &id)?.is_none() { return Err(ApiError(StatusCode::NOT_FOUND, "finding not found".into())); }
+    let pack = crate::aipack::finding_pack(&st.db, &id)?;
+    let user_prompt = crate::advisor::build_user_prompt(b.prompt.as_deref(), b.text.as_deref());
+    let cfg = crate::advisor::ai_config_from_settings(&st.db).map_err(bad)?;
+    let answer = crate::advisor::advise(&cfg, &pack, &user_prompt).await.map_err(bad)?;
+    ok(json!({ "answer": answer, "sent_to": format!("{} @ {}", cfg.model, cfg.base_url) }))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct AiTestBody { base_url: Option<String>, model: Option<String>, api_key: Option<String> }
+
+/// Probe an AI endpoint for the Settings → AI "Test connection" button. Tests
+/// exactly what is passed in; empty fields fall back to the stored settings (and
+/// then to the built-in Ollama default). Never echoes the API key. This route
+/// does NOT require `ai_enabled` — it is the tool to check a configuration
+/// before enabling it.
+async fn ai_test(State(st): State<AppState>, body: Option<Json<AiTestBody>>) -> ApiResult {
+    let b = body.map(|Json(b)| b).unwrap_or_default();
+    let pick = |v: Option<&String>, setting: &str| -> String {
+        v.map(|s| s.trim()).filter(|s| !s.is_empty()).map(|s| s.to_string())
+            .unwrap_or_else(|| st.db.setting_str(setting, ""))
+    };
+    let base = pick(b.base_url.as_ref(), "ai_base_url");
+    let base = if base.is_empty() { "http://127.0.0.1:11434/v1".to_string() } else { base };
+    let model = pick(b.model.as_ref(), "ai_model");
+    let key = pick(b.api_key.as_ref(), "ai_api_key");
+    let key_opt = if key.is_empty() { None } else { Some(key.as_str()) };
+    let res = crate::advisor::probe_endpoint(&base, key_opt).await;
+    let model_known = if model.is_empty() { None } else { Some(res.models.iter().any(|m| m.as_str() == model)) };
+    ok(json!({
+        "ok": res.ok,
+        "models": res.models,
+        "base_url": res.effective_base,
+        "latency_ms": res.latency_ms as u64,
+        "model_known": model_known,
+        "error": res.error,
+    }))
+}
+
+async fn tasks(State(st): State<AppState>) -> ApiResult {
+    ok(crate::findings::list_tasks(&st.db)?)
+}
+async fn task_create(State(st): State<AppState>, Json(b): Json<crate::findings::NewTask>) -> ApiResult {
+    ok(crate::findings::create_task(&st.db, &b).map_err(bad)?)
+}
+async fn task_detail(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    match crate::findings::get_task(&st.db, &id)? { Some(t) => ok(t), None => Err(ApiError(StatusCode::NOT_FOUND, "task not found".into())) }
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TaskPatch { title: Option<String>, description: Option<String>, owner: Option<String>, due_date: Option<String>, status: Option<String>, priority: Option<String> }
+async fn task_update(State(st): State<AppState>, Path(id): Path<String>, Json(b): Json<TaskPatch>) -> ApiResult {
+    crate::findings::update_task(&st.db, &id, b.title.as_deref(), b.description.as_deref(), b.owner.as_deref(), b.due_date.as_deref(), b.status.as_deref(), b.priority.as_deref()).map_err(bad)?;
+    ok(json!({"ok": true}))
+}
+async fn task_delete(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    crate::findings::delete_task(&st.db, &id)?;
+    ok(json!({"ok": true}))
+}
+
+// ---------------- scans ----------------
+
+fn scans_for_project(db: &Db, pid: &str) -> Result<Vec<ScanRun>, rusqlite::Error> {
+    let c = db.lock();
+    let rows = c.prepare("SELECT r.id, r.project_id, p.name, r.status, r.trigger, r.engines, r.components, r.findings_total, r.findings_new, r.resolved_now, r.verified_now, r.reopened, r.error, r.started_at, r.finished_at, r.duration_ms FROM scan_runs r JOIN projects p ON p.id = r.project_id WHERE r.project_id = ?1 ORDER BY r.started_at DESC LIMIT 100")?
+        .query_map(rusqlite::params![pid], scan_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn scan_from_row(r: &rusqlite::Row) -> rusqlite::Result<ScanRun> {
+    let engines: String = r.get(5)?;
+    Ok(ScanRun {
+        id: r.get(0)?, project_id: r.get(1)?, project_name: r.get(2)?, status: r.get(3)?, trigger: r.get(4)?, engines: serde_json::from_str(&engines).unwrap_or_default(),
+        components: r.get(6)?, findings_total: r.get(7)?, findings_new: r.get(8)?, resolved_now: r.get(9)?, verified_now: r.get(10)?, reopened: r.get(11)?,
+        error: r.get(12)?, started_at: r.get(13)?, finished_at: r.get(14)?, duration_ms: r.get(15)?,
+    })
+}
+
+async fn scans(State(st): State<AppState>, Query(q): Query<ProjQ>) -> ApiResult {
+    let c = st.db.lock();
+    let rows: Vec<ScanRun> = match q.project_id.as_deref() {
+        Some(pid) => c.prepare("SELECT r.id, r.project_id, p.name, r.status, r.trigger, r.engines, r.components, r.findings_total, r.findings_new, r.resolved_now, r.verified_now, r.reopened, r.error, r.started_at, r.finished_at, r.duration_ms FROM scan_runs r JOIN projects p ON p.id = r.project_id WHERE r.project_id = ?1 ORDER BY r.started_at DESC LIMIT 200")?.query_map(rusqlite::params![pid], scan_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?,
+        None => c.prepare("SELECT r.id, r.project_id, p.name, r.status, r.trigger, r.engines, r.components, r.findings_total, r.findings_new, r.resolved_now, r.verified_now, r.reopened, r.error, r.started_at, r.finished_at, r.duration_ms FROM scan_runs r JOIN projects p ON p.id = r.project_id ORDER BY r.started_at DESC LIMIT 200")?.query_map([], scan_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?,
+    };
+    ok(rows)
+}
+#[derive(Deserialize, Default)]
+struct ProjQ { project_id: Option<String> }
+
+async fn scan_detail(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let c = st.db.lock();
+    let run = c.query_row("SELECT r.id, r.project_id, p.name, r.status, r.trigger, r.engines, r.components, r.findings_total, r.findings_new, r.resolved_now, r.verified_now, r.reopened, r.error, r.started_at, r.finished_at, r.duration_ms FROM scan_runs r JOIN projects p ON p.id = r.project_id WHERE r.id = ?1", rusqlite::params![id], scan_from_row).ok();
+    match run { Some(r) => ok(r), None => Err(ApiError(StatusCode::NOT_FOUND, "scan not found".into())) }
+}
+
+async fn project_verification(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let findings = crate::findings::list_findings(&st.db, &crate::findings::FindingQuery { project_id: Some(id.clone()), ..Default::default() })?;
+    let out: Vec<Value> = findings.iter().map(|f| json!({"finding": f, "evidence": crate::evidence::load(&st.db, &f.id)})).collect();
+    ok(json!({"items": out}))
+}
+
+#[derive(Deserialize)]
+struct IgnoreBody { vuln_id: String, reason: Option<String> }
+async fn project_ignore(State(st): State<AppState>, Path(id): Path<String>, Json(b): Json<IgnoreBody>) -> ApiResult {
+    // 404 (not a 500 from a FK violation) when the project does not exist.
+    if crate::projects::get_project(&st.db, &id)?.is_none() { return Err(ApiError(StatusCode::NOT_FOUND, "project not found".into())); }
+    let c = st.db.lock();
+    c.execute("INSERT OR REPLACE INTO ignored_vulns (project_id, vuln_id, reason, created_at) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![id, b.vuln_id, b.reason, crate::db::now()])?;
+    let n = c.execute("UPDATE findings SET status = 'ignored', status_changed_at = ?3 WHERE project_id = ?1 AND (vuln_id = ?2 OR cve_id = ?2)", rusqlite::params![id, b.vuln_id, crate::db::now()])?;
+    ok(json!({"ignored": n}))
+}
+
+// ---------------- sources ----------------
+
+async fn sources(State(st): State<AppState>) -> ApiResult {
+    ok(crate::engine::list_sources(&st.db)?)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SourcePatch { enabled: Option<bool>, interval_minutes: Option<i64> }
+async fn source_update(State(st): State<AppState>, Path(id): Path<String>, Json(b): Json<SourcePatch>) -> ApiResult {
+    // Unknown source id → 404 instead of a silent 200 that changed nothing.
+    if crate::engine::list_sources(&st.db)?.iter().all(|s| s.id != id) {
+        return Err(ApiError(StatusCode::NOT_FOUND, format!("source {id} not found")));
+    }
+    crate::engine::update_source(&st.db, &id, b.enabled, b.interval_minutes)?;
+    ok(json!({"ok": true}))
+}
+
+async fn sources_sync_all(State(st): State<AppState>) -> ApiResult {
+    let eng = need_engine(&st)?;
+    let eng2 = eng.clone();
+    tokio::spawn(async move {
+        let ids: Vec<String> = crate::engine::list_sources(&eng2.db).map(|v| v.into_iter().filter(|s| s.enabled).map(|s| s.id).collect()).unwrap_or_default();
+        for id in ids { eng2.run_source(&id, true).await; }
+    });
+    ok(json!({"started": true}))
+}
+
+async fn source_sync(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let eng = need_engine(&st)?;
+    // Unknown source id → 404 instead of "started: true" followed by a logged error.
+    if crate::engine::list_sources(&st.db)?.iter().all(|s| s.id != id) {
+        return Err(ApiError(StatusCode::NOT_FOUND, format!("source {id} not found")));
+    }
+    // A sync that is already running must answer 409, not {"started": true}
+    // while begin() silently rejects the request.
+    let key = format!("source:{id}");
+    if !eng.begin(&key).await {
+        return Err(ApiError(StatusCode::CONFLICT, "sync already running".into()));
+    }
+    let eng2 = eng.clone();
+    let id2 = id.clone();
+    tokio::spawn(async move {
+        eng2.run_source_locked(&id2).await;
+        eng2.end(&key).await;
+        eng2.emit("feed");
+        eng2.emit("status");
+    });
+    ok(json!({"started": true}))
+}
+
+// ---------------- reports ----------------
+
+async fn report_export(State(st): State<AppState>, Path((scope, format)): Path<(String, String)>, Query(q): Query<ProjQ>) -> Response {
+    match crate::reports::export(&st.db, &scope, &format, q.project_id.as_deref()) {
+        Ok((name, bytes, ct)) => download(&name, bytes, ct),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": format!("{e:#}")}))).into_response(),
+    }
+}
+
+/// Checklist: the fix chain over HTTP — fix without prior scan, missing
+/// lockfile and a double fix must all be clean, with no corrupt state.
+#[cfg(test)]
+mod fix_route_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    /// Local copy of the tests-module helper (that module is private).
+    fn test_state(token: Option<&str>) -> AppState {
+        let dir = std::env::temp_dir().join(format!("ephemora-api-fixtest-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Db::open(&dir.join("trace.db")).unwrap());
+        AppState { db, engine: None, token: token.map(|t| t.to_string()) }
+    }
+
+    async fn post_fix(app: axum::Router, id: &str, body: &str) -> (axum::http::StatusCode, Value) {
+        let res = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/components/{id}/fix"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let code = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        (code, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    /// Project (with or without a real local dir), one npm component with fix
+    /// versions, one open finding carrying fix_versions.
+    fn seed(db: &Arc<Db>, with_lockfile: bool, with_fix: bool) -> (String, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        if with_lockfile {
+            std::fs::write(dir.path().join("package-lock.json"), r#"{"name":"app","lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/lodash":{"version":"4.17.20"}}}"#).unwrap();
+        }
+        let ts = crate::db::now();
+        let p = crate::projects::create_project(db, &crate::projects::NewProject {
+            name: "fix route project".into(),
+            source_type: "local".into(),
+            local_path: Some(dir.path().to_string_lossy().to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        let comp_id = crate::db::new_id();
+        let comps = vec![Component {
+            id: comp_id.clone(),
+            project_id: p.id.clone(),
+            name: "lodash".into(),
+            version: Some("4.17.20".into()),
+            ecosystem: "npm".into(),
+            ..Default::default()
+        }];
+        crate::projects::store_inventory(db, &p.id, None, &comps, &[], Some("test")).unwrap();
+        let fixes = if with_fix { r#"["4.17.21"]"# } else { r#"[]"# };
+        {
+            let c = db.lock();
+            c.execute(
+                &format!("INSERT INTO findings (id, project_id, component_id, vuln_id, engine, status, fix_versions, first_seen, last_seen, status_changed_at) VALUES (?1, ?2, ?3, 'GHSA-fix-route-1', 'test', 'open', '{fixes}', ?4, ?4, ?4)"),
+                rusqlite::params![crate::db::new_id(), p.id, comp_id, ts],
+            )
+            .unwrap();
+        }
+        (comp_id, dir)
+    }
+
+    /// A fix for a component that was never recorded (no scan ever produced it)
+    /// is a 404, never a panic or a 500.
+    #[tokio::test]
+    async fn fix_of_unknown_component_is_404() {
+        let app = router(test_state(None));
+        let (code, body) = post_fix(app, "no-such-component", "{}").await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        assert!(body["error"].as_str().unwrap_or_default().contains("component not found"), "{body}");
+    }
+
+    /// Without a recorded fix version the route answers 400 with guidance.
+    #[tokio::test]
+    async fn fix_without_recorded_version_is_400() {
+        let st = test_state(None);
+        let (comp, _dir) = seed(&st.db, true, false);
+        let app = router(st);
+        let (code, body) = post_fix(app, &comp, "{}").await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(body["error"].as_str().unwrap_or_default().contains("No fix version is recorded"), "{body}");
+    }
+
+    /// Missing lockfile: the route stays 200, reports manual=true and an empty
+    /// updated_files list, and writes nothing.
+    #[tokio::test]
+    async fn fix_with_missing_lockfile_reports_manual_cleanly() {
+        let st = test_state(None);
+        let (comp, dir) = seed(&st.db, false, true);
+        let app = router(st);
+        let (code, body) = post_fix(app, &comp, "{}").await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["manual"], json!(true));
+        assert_eq!(body["updated_files"], json!([]));
+        assert_eq!(body["version"], json!("4.17.21"));
+        assert!(body["command"].as_str().unwrap_or_default().contains("npm install"));
+        // nothing was written
+        assert!(dir.path().read_dir().unwrap().next().is_none(), "no lockfile was created");
+    }
+
+    /// The same fix applied twice: the first call rewrites the lockfile, the
+    /// second is a clean no-op with unchanged file content.
+    #[tokio::test]
+    async fn fix_twice_is_idempotent() {
+        let st = test_state(None);
+        let (comp, dir) = seed(&st.db, true, true);
+        let app = router(st);
+        let (code1, body1) = post_fix(app.clone(), &comp, "{}").await;
+        assert_eq!(code1, StatusCode::OK, "{body1}");
+        assert_eq!(body1["updated_files"].as_array().map(|a| a.len()), Some(1), "{body1}");
+        let lockfile = dir.path().join("package-lock.json");
+        let after_first = std::fs::read_to_string(&lockfile).unwrap();
+        assert!(after_first.contains("4.17.21"));
+        let (code2, body2) = post_fix(app, &comp, "{}").await;
+        assert_eq!(code2, StatusCode::OK, "{body2}");
+        assert_eq!(body2["updated_files"], json!([]), "second fix must not rewrite");
+        assert_eq!(std::fs::read_to_string(&lockfile).unwrap(), after_first, "file byte-identical after second fix");
+    }
+}
+
+/// Checklist: POST /api/sources/{id}/sync must answer 409 while a sync for the
+/// same source is already running (never {"started": true} when begin() refused).
+#[cfg(test)]
+mod sync_route_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    fn test_state_with_engine(token: Option<&str>) -> (AppState, Arc<crate::engine::Engine>) {
+        let dir = std::env::temp_dir().join(format!("ephemora-api-synctest-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Db::open(&dir.join("trace.db")).unwrap());
+        let eng = Arc::new(crate::engine::Engine::new(db.clone()).unwrap());
+        (AppState { db, engine: Some(eng.as_ref().clone()), token: token.map(|t| t.to_string()) }, eng)
+    }
+
+    fn post_sync(id: &str) -> axum::http::Request<axum::body::Body> {
+        HttpRequest::builder()
+            .method("POST")
+            .uri(format!("/api/sources/{id}/sync"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn source_sync_409_when_running_404_when_unknown_200_when_free() {
+        let (st, eng) = test_state_with_engine(None); // auth is covered by its own tests
+        // A source whose sync fails fast (connection refused on port 1, no network wait).
+        {
+            let c = st.db.lock();
+            c.execute(
+                "INSERT OR IGNORE INTO sources (id, name, url) VALUES ('sync-test', 'Sync Test', 'http://127.0.0.1:1/feed.xml')",
+                [],
+            )
+            .unwrap();
+        }
+        let app = router(st);
+
+        // Unknown source id -> 404 instead of {"started": true} + logged error.
+        let res = app.clone().oneshot(post_sync("does-not-exist")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        // Occupy the running flag manually -> handler must answer 409 with an error body.
+        assert!(eng.begin("source:sync-test").await, "flag must be free before we occupy it");
+        let res = app.clone().oneshot(post_sync("sync-test")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        assert!(body["error"].as_str().unwrap_or_default().contains("sync already running"), "{body}");
+        eng.end("source:sync-test").await;
+
+        // Flag free again -> the sync is accepted.
+        let res = app.oneshot(post_sync("sync-test")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        // Let the spawned (fast-failing) sync finish so end() runs before the test process ends.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!eng.active_tasks().await.iter().any(|k| k == "source:sync-test"), "flag must be released after the sync");
+    }
+}

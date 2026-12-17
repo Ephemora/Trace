@@ -1,0 +1,433 @@
+<!doctype html>
+<!--
+  EPHEMORA TRACE — Download-Seite (self-contained: inline CSS, 1 Script-Block, kein Framework)
+  1. CONFIG anpassen (erstes Objekt im <script> im <head>): REPO ("owner/repo"), VERSION, ggf. CDN_PREFIX / CHECKSUMS_URL.
+  2. Diese Datei auf die Webseite hochladen (z. B. example.com/download.html) oder direkt verlinken bzw. per <iframe> einbetten.
+  3. Fertig — die Buttons verlinken https://github.com/Ephemora/trace/releases/latest/download/<Asset> (Asset-Namen = exakt wie im Release, URL-encoded).
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Download — EPHEMORA TRACE</title>
+<meta name="description" content="Download EPHEMORA TRACE — local-first vulnerability intelligence for macOS, Windows and Linux. No account, no cloud, scans only when you start them.">
+<meta property="og:title" content="Download — EPHEMORA TRACE">
+<meta property="og:description" content="Local-first vulnerability intelligence for macOS, Windows and Linux. No account, no cloud.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23f2efe7'/%3E%3Ctext x='16' y='23' font-family='monospace' font-size='20' text-anchor='middle' fill='%231a1814'%3EO%3C/text%3E%3C/svg%3E">
+<style>
+  /* EPHEMORA TRACE "paper archive" palette — mirrored from src/styles/app.css :root */
+  :root {
+    --paper: #f2efe7;
+    --paper-2: #ebe7dc;
+    --paper-3: #e3dfd3;
+    --surface: #faf8f3;
+    --ink: #1a1814;
+    --ink-2: #45413a;
+    --ink-3: #736d62;
+    --ink-4: #a39d91;
+    --rule: rgba(26, 24, 20, 0.13);
+    --rule-2: rgba(26, 24, 20, 0.26);
+    --rule-strong: rgba(26, 24, 20, 0.55);
+    --red: #cf3421;
+    --red-ink: #b42a19;
+    --red-wash: rgba(207, 52, 33, 0.1);
+    --green: #1e7b52;
+    --green-wash: rgba(30, 123, 82, 0.11);
+    --amber: #9a6212;
+    --amber-wash: rgba(154, 98, 18, 0.12);
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    --radius: 3px;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --paper: #15130f;
+      --paper-2: #1b1915;
+      --paper-3: #24211b;
+      --surface: #1e1c17;
+      --ink: #ece6d8;
+      --ink-2: #c2bbab;
+      --ink-3: #948d7e;
+      --ink-4: #655f54;
+      --rule: rgba(236, 230, 216, 0.11);
+      --rule-2: rgba(236, 230, 216, 0.22);
+      --rule-strong: rgba(236, 230, 216, 0.5);
+      --red: #ff5a41;
+      --red-ink: #ff6d57;
+      --red-wash: rgba(255, 90, 65, 0.13);
+      --green: #3fbf87;
+      --green-wash: rgba(63, 191, 135, 0.13);
+      --amber: #d99a3a;
+      --amber-wash: rgba(217, 154, 58, 0.14);
+      color-scheme: dark;
+    }
+  }
+
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: 16px;
+    line-height: 1.55;
+  }
+  .wrap { max-width: 860px; margin: 0 auto; padding: 28px 20px 64px; }
+
+  /* masthead */
+  header {
+    display: flex; align-items: baseline; justify-content: space-between;
+    gap: 12px; flex-wrap: wrap;
+    padding-bottom: 14px;
+    border-bottom: 2px solid var(--rule-strong);
+  }
+  .wordmark {
+    font-size: 15px; font-weight: 700; letter-spacing: 0.22em;
+    text-transform: uppercase;
+  }
+  .wordmark .accent { color: var(--red); }
+  .version-chip {
+    font-family: var(--font-mono); font-size: 12.5px; color: var(--ink-2);
+    border: 1px solid var(--rule-2); border-radius: var(--radius);
+    padding: 2px 8px;
+  }
+
+  /* hero card */
+  .card {
+    margin-top: 28px;
+    background: var(--surface);
+    border: 1px solid var(--rule);
+    border-radius: var(--radius);
+    box-shadow: 0 1px 2px rgba(26, 24, 20, 0.08), 0 12px 32px -8px rgba(26, 24, 20, 0.22);
+    padding: 30px 28px 26px;
+  }
+  h1 { font-size: 30px; line-height: 1.15; margin: 0 0 6px; letter-spacing: -0.01em; }
+  .sub { margin: 0 0 22px; color: var(--ink-2); max-width: 58ch; }
+
+  .primary-btn {
+    display: inline-flex; align-items: center; gap: 10px;
+    background: var(--red); color: var(--paper);
+    text-decoration: none; font-weight: 600; font-size: 17px;
+    padding: 15px 24px; border-radius: var(--radius);
+    border: 1px solid var(--red-ink);
+    transition: background 120ms ease;
+  }
+  .primary-btn:hover { background: var(--red-ink); }
+  .primary-btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+  .primary-btn .arrow { font-weight: 400; }
+  .under-btn { margin: 10px 0 0; font-size: 13.5px; color: var(--ink-3); }
+
+  /* platform rows */
+  .section-label {
+    margin: 30px 0 4px;
+    font-size: 11.5px; font-weight: 700; letter-spacing: 0.18em; text-transform: uppercase;
+    color: var(--ink-3);
+    border-bottom: 1px solid var(--rule);
+    padding-bottom: 6px;
+  }
+  ul.platforms { list-style: none; margin: 0; padding: 0; }
+  ul.platforms li {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 14px; flex-wrap: wrap;
+    padding: 13px 2px;
+    border-bottom: 1px solid var(--rule);
+  }
+  ul.platforms li:last-child { border-bottom: 0; }
+  ul.platforms li.is-current { background: var(--paper-2); }
+  ul.platforms li.is-current .plat-name::after {
+    content: "your platform";
+    font-family: var(--font-mono); font-size: 10.5px; font-weight: 400;
+    letter-spacing: 0.06em; text-transform: uppercase;
+    color: var(--green);
+    border: 1px solid var(--green);
+    border-radius: var(--radius);
+    background: var(--green-wash);
+    padding: 1px 6px; margin-left: 8px;
+    vertical-align: 2px;
+  }
+  .plat-name { font-weight: 600; }
+  .plat-meta { font-size: 13px; color: var(--ink-3); margin-top: 1px; }
+  .plat-meta code {
+    font-family: var(--font-mono); font-size: 12px; color: var(--ink-2);
+    background: var(--paper-3); border-radius: var(--radius); padding: 1px 5px;
+  }
+  .plat-links { display: flex; gap: 10px; flex-wrap: wrap; }
+  .dl {
+    font-family: var(--font-mono); font-size: 13px;
+    color: var(--red-ink); text-decoration: none;
+    border: 1px solid var(--rule-2); border-radius: var(--radius);
+    padding: 6px 10px; background: var(--paper);
+    transition: border-color 120ms ease, background 120ms ease;
+  }
+  .dl:hover { border-color: var(--red); background: var(--red-wash); }
+  .dl:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+  .dl .fmt { color: var(--ink-3); }
+
+  /* hint + info boxes */
+  .note {
+    margin: 18px 0 0;
+    background: var(--amber-wash);
+    border-left: 3px solid var(--amber);
+    border-radius: var(--radius);
+    padding: 12px 14px;
+    font-size: 14px; color: var(--ink-2);
+  }
+  .note strong { color: var(--ink); }
+  .note code { font-family: var(--font-mono); font-size: 12.5px; }
+
+  /* text sections */
+  section { margin-top: 40px; }
+  h2 {
+    font-size: 12px; font-weight: 700; letter-spacing: 0.18em; text-transform: uppercase;
+    color: var(--ink-3); border-bottom: 1px solid var(--rule);
+    padding-bottom: 6px; margin: 0 0 14px;
+  }
+  ul.bullets { margin: 0; padding: 0; list-style: none; }
+  ul.bullets li {
+    padding: 9px 0 9px 20px; position: relative;
+    border-bottom: 1px solid var(--rule);
+  }
+  ul.bullets li:last-child { border-bottom: 0; }
+  ul.bullets li::before {
+    content: "—"; position: absolute; left: 0; color: var(--red); font-weight: 700;
+  }
+  ul.bullets strong { font-weight: 650; }
+  .reqs { display: flex; gap: 10px; flex-wrap: wrap; margin: 0; padding: 0; list-style: none; }
+  .reqs li {
+    font-family: var(--font-mono); font-size: 13px; color: var(--ink-2);
+    border: 1px solid var(--rule-2); border-radius: var(--radius);
+    background: var(--paper-2); padding: 6px 10px;
+  }
+  p.small { font-size: 14px; color: var(--ink-2); }
+  p.small code { font-family: var(--font-mono); font-size: 12.5px; background: var(--paper-3); border-radius: var(--radius); padding: 1px 5px; }
+  a.textlink { color: var(--red-ink); text-decoration: underline; text-underline-offset: 3px; }
+  a.textlink:hover { color: var(--red); }
+
+  footer {
+    margin-top: 48px; padding-top: 14px;
+    border-top: 2px solid var(--rule-strong);
+    font-size: 12.5px; color: var(--ink-3);
+    display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  }
+
+  @media (max-width: 560px) {
+    .card { padding: 22px 18px; }
+    .primary-btn { width: 100%; justify-content: center; }
+    h1 { font-size: 25px; }
+    ul.platforms li { align-items: flex-start; flex-direction: column; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .primary-btn, .dl { transition: none; }
+  }
+</style>
+
+<!-- ===== SCRIPT-BLOCK 1/1: OS-Erkennung + Links aus CONFIG bauen ===== -->
+<script defer>
+(function () {
+  "use strict";
+
+  /* ======================================================================
+     CONFIG — HIER ANPASSEN
+     ====================================================================== */
+  var CONFIG = {
+    // GitHub-Repository als "owner/repo"  →  Releases unter
+    // https://github.com/Ephemora/trace/releases
+    REPO: "Ephemora/trace",
+
+    // Version der AKTUELLEN Release-Tags (ohne führendes "v").
+    // Muss zu den hochgeladenen Asset-Dateinamen passen (siehe Release-Workflow).
+    VERSION: "0.1.0",
+
+    // Optional: eigenes CDN / eigener Mirror, der die Assets 1:1 spiegelt,
+    // z. B. "https://dl.example.com/ephemora-trace" (Dateinamen identisch!).
+    // Leer ("") = GitHub: .../releases/latest/download/<Asset>
+    CDN_PREFIX: "",
+
+    // Optional: explizite URL der Prüfsummendatei (SHA256SUMS.txt).
+    // Leer ("") = Standard-Ort im Release: latest/download/SHA256SUMS.txt
+    CHECKSUMS_URL: ""
+  };
+  /* ===================== Ende CONFIG ==================================== */
+
+  // Kanonische Asset-Namen — identisch mit .github/workflows/release.yml
+  // (umbenannt OHNE Leerzeichen; encodeURIComponent macht die URLs robust,
+  //  falls je ein Name ein Leerzeichen enthalten sollte).
+  var ASSETS = {
+    macArm:        "EPHEMORA-TRACE_" + CONFIG.VERSION + "_aarch64.dmg",
+    macIntel:      "EPHEMORA-TRACE_" + CONFIG.VERSION + "_x64.dmg",
+    winMsi:        "EPHEMORA-TRACE_" + CONFIG.VERSION + "_x64.msi",
+    winSetup:      "EPHEMORA-TRACE_" + CONFIG.VERSION + "_x64-setup.exe",
+    linuxAppImage: "EPHEMORA-TRACE_" + CONFIG.VERSION + "_amd64.AppImage",
+    linuxDeb:      "EPHEMORA-TRACE_" + CONFIG.VERSION + "_amd64.deb",
+    checksums:     "SHA256SUMS.txt"
+  };
+
+  function assetUrl(name) {
+    var encoded = encodeURIComponent(name);
+    if (CONFIG.CDN_PREFIX) {
+      return CONFIG.CDN_PREFIX.replace(/\/+$/, "") + "/" + encoded;
+    }
+    return "https://github.com/" + CONFIG.REPO + "/releases/latest/download/" + encoded;
+  }
+  function releasesUrl() {
+    return "https://github.com/" + CONFIG.REPO + "/releases";
+  }
+  function checksumsUrl() {
+    return CONFIG.CHECKSUMS_URL || assetUrl(ASSETS.checksums);
+  }
+
+  // Plattform per UserAgent: "mac" | "win" | "linux" | null
+  function detectOS() {
+    var ua = navigator.userAgent || "";
+    if (/Macintosh|Mac OS X|iPhone|iPad|iPod/i.test(ua)) return "mac";
+    if (/Windows/i.test(ua)) return "win";
+    if (/Linux|X11/i.test(ua) && !/Android/i.test(ua)) return "linux";
+    return null;
+  }
+
+  var PRIMARY = {
+    mac:   { asset: "macArm",        label: "Download for macOS (.dmg)",      fallback: "Apple Silicon (.dmg) — Intel-Version in der Liste unten." },
+    win:   { asset: "winSetup",      label: "Download for Windows (.exe)",    fallback: "Installer (.exe) — MSI für verteilte Installationen in der Liste unten." },
+    linux: { asset: "linuxAppImage", label: "Download for Linux (.AppImage)", fallback: "AppImage — .deb-Paket in der Liste unten." }
+  };
+
+  function $(sel, root) { return (root || document).querySelector(sel); }
+  function $all(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+
+  document.addEventListener("DOMContentLoaded", function () {
+    // 1) Version überall eintragen
+    $all("[data-version-text]").forEach(function (el) { el.textContent = CONFIG.VERSION; });
+
+    // 2) Alle Asset-Links aus CONFIG bauen
+    $all("[data-asset]").forEach(function (a) {
+      var key = a.getAttribute("data-asset");
+      if (ASSETS[key]) a.setAttribute("href", assetUrl(ASSETS[key]));
+    });
+    $all("[data-checksums]").forEach(function (a) { a.setAttribute("href", checksumsUrl()); });
+    $all("[data-releases]").forEach(function (a) { a.setAttribute("href", releasesUrl()); });
+
+    // 3) OS-Autoerkennung → primärer Button + Zeilen-Markierung
+    var os = detectOS();
+    var btn = $("#primary-btn");
+    var label = $("#primary-label");
+    var under = $("#primary-under");
+    if (os && PRIMARY[os]) {
+      var p = PRIMARY[os];
+      if (btn) btn.setAttribute("href", assetUrl(ASSETS[p.asset]));
+      if (label) label.textContent = p.label;
+      if (under) under.textContent = p.fallback;
+      var row = $('[data-platform="' + os + '"]');
+      if (row) row.classList.add("is-current");
+    } else {
+      // Unbekannte Plattform: sicherer Fallback auf die Release-Übersicht
+      if (btn) btn.setAttribute("href", releasesUrl());
+      if (label) label.textContent = "See all downloads";
+      if (under) under.textContent = "macOS, Windows und Linux — unten direkt wählen.";
+    }
+  });
+})();
+</script>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <div class="wordmark">EPHEMORA <span class="accent">TRACE</span></div>
+    <div class="version-chip">v<span data-version-text>0.1.0</span> · stable</div>
+  </header>
+
+  <main class="card">
+    <h1>Download EPHEMORA TRACE</h1>
+    <p class="sub">Local-first vulnerability intelligence — the feed, the scans and every finding live on your machine. One download, no installer account, no cloud.</p>
+
+    <a id="primary-btn" class="primary-btn"
+       href="https://github.com/Ephemora/trace/releases/latest/download/EPHEMORA-TRACE_0.1.0_aarch64.dmg">
+      <span id="primary-label">Download for macOS (.dmg)</span><span class="arrow">↓</span>
+    </a>
+    <p class="under-btn" id="primary-under">Apple Silicon (.dmg) — Intel version in the list below.</p>
+
+    <div class="section-label">All platforms</div>
+    <ul class="platforms">
+      <li data-platform="mac">
+        <div>
+          <div class="plat-name">macOS — Apple Silicon</div>
+          <div class="plat-meta">macOS 10.15+ · <code>EPHEMORA-TRACE_<span data-version-text>0.1.0</span>_aarch64.dmg</code></div>
+        </div>
+        <div class="plat-links"><a class="dl" data-asset="macArm" href="https://github.com/Ephemora/trace/releases/latest/download/EPHEMORA-TRACE_0.1.0_aarch64.dmg">Download <span class="fmt">.dmg</span></a></div>
+      </li>
+      <li data-platform="mac">
+        <div>
+          <div class="plat-name">macOS — Intel</div>
+          <div class="plat-meta">macOS 10.15+ · <code>EPHEMORA-TRACE_<span data-version-text>0.1.0</span>_x64.dmg</code></div>
+        </div>
+        <div class="plat-links"><a class="dl" data-asset="macIntel" href="https://github.com/Ephemora/trace/releases/latest/download/EPHEMORA-TRACE_0.1.0_x64.dmg">Download <span class="fmt">.dmg</span></a></div>
+      </li>
+      <li data-platform="win">
+        <div>
+          <div class="plat-name">Windows</div>
+          <div class="plat-meta">Windows 10+ · <code>EPHEMORA-TRACE_<span data-version-text>0.1.0</span>_x64-setup.exe</code> / <code>…_x64.msi</code></div>
+        </div>
+        <div class="plat-links">
+          <a class="dl" data-asset="winSetup" href="https://github.com/Ephemora/trace/releases/latest/download/EPHEMORA-TRACE_0.1.0_x64-setup.exe">Installer <span class="fmt">.exe</span></a>
+          <a class="dl" data-asset="winMsi" href="https://github.com/Ephemora/trace/releases/latest/download/EPHEMORA-TRACE_0.1.0_x64.msi">MSI <span class="fmt">.msi</span></a>
+        </div>
+      </li>
+      <li data-platform="linux">
+        <div>
+          <div class="plat-name">Linux</div>
+          <div class="plat-meta">glibc-Distributionen · <code>…_<span data-version-text>0.1.0</span>_amd64.AppImage</code> / <code>…_amd64.deb</code></div>
+        </div>
+        <div class="plat-links">
+          <a class="dl" data-asset="linuxAppImage" href="https://github.com/Ephemora/trace/releases/latest/download/EPHEMORA-TRACE_0.1.0_amd64.AppImage">Download <span class="fmt">.AppImage</span></a>
+          <a class="dl" data-asset="linuxDeb" href="https://github.com/Ephemora/trace/releases/latest/download/EPHEMORA-TRACE_0.1.0_amd64.deb">Download <span class="fmt">.deb</span></a>
+        </div>
+      </li>
+    </ul>
+
+    <div class="note" data-platform-note>
+      <strong>macOS, first launch:</strong> this build is <strong>not signed with an Apple Developer certificate</strong>, so Gatekeeper asks for confirmation once.
+      Right-click <code>EPHEMORA TRACE.app</code> → <strong>Open</strong> → <strong>Open</strong> again — or allow it under <em>System Settings → Privacy &amp; Security</em> (“Open Anyway”). This is only needed the first time.
+    </div>
+    <div class="note">
+      <strong>Apple Silicon or Intel?</strong> M-series Macs → <code>aarch64</code>; Intel Macs → <code>x64</code>. Not sure: Apple menu  → <em>About This Mac</em> → “Chip”. The Intel .dmg also runs on Apple Silicon via Rosetta.
+    </div>
+  </main>
+
+  <section>
+    <h2>What is EPHEMORA TRACE?</h2>
+    <ul class="bullets">
+      <li><strong>Local-first.</strong> The engine, the vulnerability feed and every scan run on your machine — one SQLite database, nothing in the cloud.</li>
+      <li><strong>No account.</strong> No sign-up, no telemetry, no phone-home. The only network traffic is the vulnerability intelligence you enable.</li>
+      <li><strong>Explicit scans.</strong> Nothing scans by itself: every scan starts because <em>you</em> started it, and every lockfile fix needs your explicit apply.</li>
+      <li><strong>Source-available.</strong> Licensed under the Functional Source License 1.1 (FSL-1.1-ALv2) — not an OSI-approved open-source license. Each release becomes Apache-2.0 two years after its release date.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>System requirements</h2>
+    <ul class="reqs">
+      <li>macOS 10.15+</li>
+      <li>Windows 10+</li>
+      <li>Linux (x86_64, WebKitGTK 4.1)</li>
+    </ul>
+    <p class="small" style="margin-top:12px">Optional scanners (<code>syft</code>, <code>grype</code>, <code>osv-scanner</code>, <code>trivy</code>) are detected automatically — the built-in engine works without them.</p>
+  </section>
+
+  <section>
+    <h2>Verify your download</h2>
+    <p class="small">Every release ships a <a class="textlink" data-checksums href="https://github.com/Ephemora/trace/releases/latest/download/SHA256SUMS.txt"><code>SHA256SUMS.txt</code></a> with the SHA-256 checksum of each asset. On macOS/Linux:</p>
+    <p class="small"><code>shasum -a 256 -c SHA256SUMS.txt</code> · on Windows: <code>Get-FileHash &lt;file&gt; -Algorithm SHA256</code></p>
+  </section>
+
+  <footer>
+    <div>EPHEMORA TRACE <span data-version-text>0.1.0</span> — source-available under <a class="textlink" href="https://github.com/Ephemora/trace/blob/main/LICENSE.md">FSL-1.1-ALv2</a>, © 2026 Michael Soppa</div>
+    <div class="footer-links">
+      <a class="textlink" data-releases href="https://github.com/Ephemora/trace/releases">All releases &amp; release notes</a>
+    </div>
+  </footer>
+
+</div>
+</body>
+</html>
