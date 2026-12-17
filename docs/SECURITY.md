@@ -40,7 +40,7 @@ The cache folder `~/.ephemora-trace/cache/` holds raw scanner outputs (SBOMs) an
 - The API requires a **session token**: `X-Ephemora-Token: <token>` on every request (SSE and downloads accept `?token=…` instead). The desktop app generates a random per-launch token and injects it into its webview; `trace serve` generates one per process (override with `EPHEMORA_API_TOKEN`), prints it at startup and stores it as the `api_token` setting. Requests without a valid token get `401`; cross-origin requests from an origin outside the allowlist (the Tauri webview and the loopback dev servers on ports 5178/47820) get `403`. The browser UI reads the token once from the `?token=…` URL the server prints and keeps it in `sessionStorage`. A local process that knows the token — it appears in the server output and in the `api_token` setting — can still call the API while `trace serve` is running. For that reason:
   - prefer the desktop app (random port, token injected automatically, loopback CSP in the webview) for day-to-day use;
   - run `trace serve` only while you need it, and never bind it to a non-loopback address (`--addr 0.0.0.0:…` exposes the API beyond your machine).
-- Tauri capabilities are minimal (`core:default`, window show/hide/focus/drag, dialog, opener, notification, autostart). The webview CSP restricts connections to `self` and loopback.
+- Tauri capabilities are minimal (`core:default`, window show/hide/focus/drag, dialog, opener, notification). The webview CSP restricts connections to `self` and loopback.
 
 ## Scanning safety
 
