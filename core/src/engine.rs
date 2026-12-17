@@ -3,7 +3,7 @@
 //! status model consumed by the desktop shell (tray icon state, notifications).
 
 use crate::db::{parse_dt, Db};
-use crate::feed::{unread_notification_count, NotifyKind};
+use crate::feed::NotifyKind;
 use crate::models::*;
 use crate::sources::{sync_source, SyncOutcome};
 use crate::util::bool_col;

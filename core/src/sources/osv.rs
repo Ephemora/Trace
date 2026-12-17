@@ -84,7 +84,7 @@ pub fn parse_osv(v: &Value) -> Option<OsvVuln> {
             severity = severity_from_score(sc).to_string();
         }
     }
-    let mut cwes: Vec<String> = v.pointer("/database_specific/cwe_ids").and_then(|c| c.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+    let cwes: Vec<String> = v.pointer("/database_specific/cwe_ids").and_then(|c| c.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
     let mut refs: Vec<Reference> = Vec::new();
     if let Some(rs) = v.get("references").and_then(|r| r.as_array()) {
         for r in rs {
@@ -300,7 +300,7 @@ pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String
     }
 
     // 2. Advisory stream for ecosystems in use
-    let mut ecos: Vec<String> = db.tx(|tx| {
+    let ecos: Vec<String> = db.tx(|tx| {
         let mut stmt = tx.prepare("SELECT DISTINCT ecosystem FROM components")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
         Ok(rows)

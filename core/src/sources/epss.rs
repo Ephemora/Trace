@@ -10,9 +10,8 @@
 
 use crate::db::Db;
 use crate::feed::NewFeedItem;
-use crate::models::Cve;
 use anyhow::{bail, Context, Result};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::collections::HashSet;
 use std::io::Read;
 use std::time::Duration;

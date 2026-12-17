@@ -284,7 +284,7 @@ fn fix_gemfile_lock(content: &str, name: &str, version: &str) -> Option<String> 
     let mut changed = false;
     let re = regex::Regex::new(&format!(r"^(\s{{4}}{}) \([^)]+\)", regex::escape(name))).unwrap();
     let out = content.lines().map(|l| {
-        if let Some(c) = re.captures(l) {
+        if let Some(_c) = re.captures(l) {
             changed = true;
             format!("    {} ({})", name, version)
         } else { l.to_string() }

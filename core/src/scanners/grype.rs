@@ -73,7 +73,7 @@ pub async fn db_check(timeout_secs: u64) -> Option<bool> {
 pub async fn run_on_sbom(sbom_path: &str, auto_update: bool, timeout_secs: u64) -> Result<Vec<GrypeMatch>> {
     let dir = super::temp_workdir("grype")?;
     let out = dir.join("grype.json");
-    let mut args = vec![
+    let args = vec![
         "sbom:".to_string() + sbom_path,
         "-o".to_string(), "json".to_string(),
         "--file".to_string(), out.display().to_string(),

@@ -8,7 +8,7 @@ use crate::cve::{effective_severity, get_cve, merge_cve, upsert_cve};
 use crate::db::{add_minutes, now, parse_dt, Db};
 use crate::feed::{ingest_batch, NewFeedItem};
 use crate::models::*;
-use crate::util::{clean_text, truncate};
+use crate::util::truncate;
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Value};
@@ -22,7 +22,7 @@ pub struct NvdConfig {
 }
 
 impl NvdConfig {
-    pub fn from_db(db: &Db) -> Self {
+    pub fn from_db(_db: &Db) -> Self {
         NvdConfig {
             max_pages: 3,
             page_size: 2000,
@@ -240,7 +240,7 @@ pub fn parse_nvd_cve(v: &Value) -> Option<(Cve, bool, bool)> {
     if exploit_tag { cve.has_exploit = true; cve.exploit_maturity = Some("Weaponized (NVD exploit reference)".into()); }
     cve.fix_versions = fix_versions;
 
-    (Some((cve, kev_tag, exploit_tag)))
+    Some((cve, kev_tag, exploit_tag))
 }
 
 fn contains_ci(hay: &str, needle: &str) -> bool { hay.to_lowercase().contains(&needle.to_lowercase()) }
@@ -430,7 +430,7 @@ pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String
                 r_st["resume_end"] = json!(r_end);
                 match window {
                     Window::Modified(a, b) => { r_st["mod_open"] = json!(true); r_st["mod_cursor_start"] = json!(a); r_st["mod_cursor_end"] = json!(b); }
-                    Window::Published(a, b) => { r_st["pub_open"] = json!(true); r_st["pub_cursor_start"] = json!(a); }
+                    Window::Published(a, _b) => { r_st["pub_open"] = json!(true); r_st["pub_cursor_start"] = json!(a); }
                 }
                 db.set_source_state("nvd", &r_st)?;
                 r_sig = win_sig.clone();

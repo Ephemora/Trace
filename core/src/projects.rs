@@ -1,7 +1,6 @@
 //! Project, component, SBOM and schedule management.
 
-use crate::cve::{get_cve, upsert_cve};
-use crate::db::{add_minutes, json_opt, json_vec, new_id, now, parse_dt, to_json, Db};
+use crate::db::{add_minutes, json_vec, new_id, now, parse_dt, to_json, Db};
 use crate::util::bool_col;
 use crate::models::*;
 use anyhow::{anyhow, Result};

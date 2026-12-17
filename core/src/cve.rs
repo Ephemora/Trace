@@ -6,7 +6,6 @@ use crate::feed::asset_hits_for_cve;
 use crate::models::*;
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension, Row};
-use serde_json::Value;
 
 pub const CVE_COLS: &str = "id, status, source_identifier, published, modified, title, summary, technical_details, severity, cvss31_score, cvss31_vector, cvss40_score, cvss40_vector, cvss2_score, cwes, epss_score, epss_percentile, epss_updated, kev, kev_date_added, kev_due_date, kev_ransomware, kev_required_action, has_exploit, exploit_maturity, affected_products, refs, fix_versions, workarounds, merged_ids, nvd_synced, osv_synced, local_match, created_at, updated_at";
 

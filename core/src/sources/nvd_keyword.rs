@@ -5,7 +5,6 @@
 use crate::cve::{get_cve, merge_cve, upsert_cve};
 use crate::db::{now, parse_dt, Db};
 use crate::feed::{ingest_batch, NewFeedItem};
-use crate::models::Cve;
 use crate::util::truncate;
 use anyhow::{anyhow, Result};
 use chrono::{Duration, Utc};
@@ -52,7 +51,7 @@ pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String
         cve.created_at = merged.created_at.clone();
         merge_cve(&mut merged, &cve);
         upsert_cve(db, &merged)?;
-        let Some(cve) = (Some(merged)) else { continue };
+        let Some(cve) = Some(merged) else { continue };
         let host = url.split('/').nth(2).unwrap_or("vendor").to_string();
         let product = cve.affected_products.first().map(|p| format!("{} {}", p.vendor, p.product)).unwrap_or_else(|| "see advisory".into());
         items.push(NewFeedItem {

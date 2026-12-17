@@ -4,7 +4,6 @@
 //! (package-lock v2/v3, poetry.lock, Cargo.lock) and from Syft otherwise.
 
 use crate::models::AffectedProduct;
-use crate::scanners::sbom::purl_version;
 use crate::version::at_least;
 use anyhow::{anyhow, Result};
 use serde_json::Value;
@@ -247,7 +246,7 @@ fn parse_poetry_lock(content: &str) -> Vec<ParsedPackage> {
     let mut name = String::new();
     let mut version = String::new();
     let mut deps: Vec<(String, Option<String>)> = Vec::new();
-    let mut flush = |out: &mut Vec<ParsedPackage>, name: &mut String, version: &mut String, deps: &mut Vec<(String, Option<String>)>| {
+    let flush = |out: &mut Vec<ParsedPackage>, name: &mut String, version: &mut String, deps: &mut Vec<(String, Option<String>)>| {
         if !name.is_empty() && !version.is_empty() {
             let n = normalize_py_name(name);
             let purl = format!("pkg:pypi/{n}@{version}");
@@ -878,7 +877,7 @@ pub fn component_affected(p: &AffectedProduct, name: &str, ecosystem: &str, vers
 }
 
 /// Own matching engine against CPE configurations (best-effort by vendor/product name).
-pub fn cpe_matches(products: &[AffectedProduct], name: &str, version: Option<&str>) -> bool {
+pub fn cpe_matches(products: &[AffectedProduct], name: &str, _version: Option<&str>) -> bool {
     let lname = name.to_lowercase();
     for p in products {
         if let Some(cpe) = &p.cpe {
