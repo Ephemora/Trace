@@ -29,7 +29,7 @@ struct Shell {
     last_notified_id: std::sync::Mutex<i64>,
     /// last tray state we rendered
     last_tray: std::sync::Mutex<String>,
-    /// UI language the current tray menu was built for ("en"/"de")
+    /// UI language the current tray menu was built for ("en"/"de"/"ja")
     last_tray_lang: std::sync::Mutex<String>,
     tray_menu: std::sync::Mutex<Option<Menu<tauri::Wry>>>,
     quitting: AtomicBool,
@@ -100,8 +100,8 @@ struct TrayTexts {
 }
 
 fn tray_texts(lang: &str) -> TrayTexts {
-    if lang == "de" {
-        TrayTexts {
+    match lang {
+        "de" => TrayTexts {
             open: "Trace öffnen",
             overview: "Übersicht",
             exposure: "Meine Exposition",
@@ -117,9 +117,25 @@ fn tray_texts(lang: &str) -> TrayTexts {
             crit_hit: "Kritischer Asset-Treffer",
             unread: "ungelesen",
             paused: "Monitoring pausiert",
-        }
-    } else {
-        TrayTexts {
+        },
+        "ja" => TrayTexts {
+            open: "Traceを開く",
+            overview: "概要",
+            exposure: "露出状況",
+            feed: "ライブCVEフィード",
+            findings: "検出結果",
+            pause: "バックグラウンド監視を一時停止",
+            s_normal: "通常 — 未読なし",
+            s_new: "新着 — 新しいフィード項目",
+            s_crit: "重大 — 重大なアセットヒット",
+            quit: "Traceを終了",
+            watch: "監視中",
+            new_intel: "新しい脅威情報",
+            crit_hit: "重大なアセットヒット",
+            unread: "未読",
+            paused: "監視を一時停止中",
+        },
+        _ => TrayTexts {
             open: "Open Trace",
             overview: "Overview",
             exposure: "My Exposure",
@@ -135,7 +151,7 @@ fn tray_texts(lang: &str) -> TrayTexts {
             crit_hit: "Critical asset hit",
             unread: "unread",
             paused: "Monitoring paused",
-        }
+        },
     }
 }
 

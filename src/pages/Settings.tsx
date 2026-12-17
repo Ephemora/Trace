@@ -51,6 +51,7 @@ export function SettingsPage() {
               >
                 <option value="en">{t("set.langEn")}</option>
                 <option value="de">{t("set.langDe")}</option>
+                <option value="ja">{t("set.langJa")}</option>
               </select>
             </SettingRow>
             <SettingRow icon={<Eye size={15} />} title={t("set.themePlatform")} desc={t("set.themePlatformDesc")}><span /></SettingRow>

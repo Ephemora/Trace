@@ -32,7 +32,7 @@ export const ONBOARDING_KEY = "ephemora.onboarding";
 export const LANG_KEY = "ephemora.lang";
 const REPLAY_EVENT = "ephemora:onboarding-replay";
 
-type Lang = "en" | "de";
+type Lang = "en" | "de" | "ja";
 
 /** Replay the introduction (Settings button): reset the done-flag and open the tour now. */
 export function replayOnboarding() {
@@ -230,6 +230,89 @@ const TEXTS: Record<Lang, TourCopy> = {
     close: "Schließen",
     langAria: "Sprache",
   },
+  ja: {
+    kicker: "ようこそツアー",
+    steps: [
+      {
+        title: "ようこそ",
+        body: "EPHEMORA TRACEはプロジェクトを脆弱性データベースと照合します — すべてマシン上で。",
+        bullets: [
+          { text: "アカウント不要、クラウド不要、テレメトリなし。" },
+          { text: "自動でスキャンされることはありません — すべてのスキャンは自分が明示的に開始します。" },
+          { text: "ツアーの言語はいつでも切り替えられます — このウィンドウの右上。" },
+        ],
+      },
+      {
+        title: "仕組み",
+        body: "プロジェクトごとに1つのループ — スキャンの実行タイミングは自分で決めます。",
+        bullets: [
+          { text: "スキャンはマニフェストとロックファイルをその場で読み取ります — ビルドも実行も行いません。" },
+          { text: "このコンピュータにインストールされたソフトウェアもスキャン:", path: ["アセット", "プロジェクトを追加", "このコンピュータ"] },
+        ],
+      },
+      {
+        title: "常に最新の脅威情報",
+        body: "脆弱性フィードはバックグラウンドで、自分のスケジュールに従って更新されます。",
+        bullets: [
+          { text: "ソース: NVD、CISA KEV、EPSS、OSV、GitHub Advisories。" },
+          { text: "関心のあるものが出現したら通知を受け取る:", path: ["ウォッチリスト"] },
+          { text: "フィードはデータを取得します — スキャンは手動のままです。" },
+        ],
+      },
+      {
+        title: "バックグラウンドで監視を続けますか?",
+        body: "バックグラウンドサービスがあれば、ウィンドウを閉じてもフィードとウォッチリストが動き続け、EPHEMORA TRACEはログイン時に自動起動します。自分で決めて、いつでも変更できます。",
+        bullets: [],
+      },
+      {
+        title: "すべてローカルに留まります",
+        body: "データベースはホームフォルダに保存され、レポートもローカルで生成されます。",
+        bullets: [
+          { text: "ネットワーク通信は有効にした情報源のみ: フィード、古いバージョン確認のためのレジストリメタデータ、スキャナーデータベース。" },
+          { text: "詳細はプロジェクトウェブサイトのセキュリティドキュメントを参照してください。" },
+        ],
+      },
+      {
+        title: "オプション: AIアシスタント",
+        body: "検出結果についてセカンドオピニオンが欲しいですか? 3つの方法があります:",
+        bullets: [],
+      },
+      {
+        title: "準備完了",
+        body: "準備ができたら、最初のプロジェクトを追加して最初のスキャンを実行してください。",
+        bullets: [
+          { text: "初回スキャンには1〜2分かかります — 各ステップがプロジェクトページでリアルタイムに見えます。" },
+          { text: "スキャンは手動のまま: すべて自分が開始します。" },
+        ],
+      },
+    ],
+    loop: ["追加", "スキャン", "確認", "修正", "検証済み"],
+    aiRows: [
+      { icon: "clipboard", title: "AI用にコピー", desc: "完全なブリーフィングをクリップボードに — どのチャットアシスタントでも使えます。", tag: "常時利用可能" },
+      { icon: "cpu", title: "AIに質問 · ローカルモデル", desc: "Ollama、LM Studio、llama.cpp、vLLM — ネットワーク上のGPUサーバーも利用できます。", path: ["設定", "AIアシスタント", "接続テスト"] },
+      { icon: "plug", title: "MCP · 読み取り専用", desc: "外部のAIアシスタントを読み取り専用で接続します。", code: "trace mcp" },
+    ],
+    aiNote: "有効化して「送信」を押すまで、何も送信されません。",
+    bg: {
+      yes: "はい、ログイン時に開始",
+      no: "いいえ、開いたときだけ",
+      later: "後で決める",
+      laterNote: "変更はありません — バックグラウンドサービスは設定 → バックグラウンドでいつでも有効化できます。",
+      savedOn: "保存しました — バックグラウンドサービスはログイン時に開始します。設定 → バックグラウンドでいつでも変更できます。",
+      savedOff: "保存しました — 監視はアプリが開いている間のみ実行されます。バックグラウンドサービスは設定 → バックグラウンドでいつでも有効化できます。",
+      failed: "保存できませんでした — 後で設定 → バックグラウンドで設定できます。",
+      browserHint: "デスクトップアプリで利用できます — 後で設定 → バックグラウンドで設定してください。",
+    },
+    againHint: "いつでも再表示 · 設定 → 全般",
+    stepOf: "ステップ {n} / {total}",
+    back: "戻る",
+    next: "次へ",
+    skip: "ツアーをスキップ",
+    later: "後で",
+    addFirst: "最初のプロジェクトを追加",
+    close: "閉じる",
+    langAria: "言語",
+  },
 };
 
 const STEP_ICONS = [ShieldCheck, RefreshCw, Radio, Power, HardDrive, Sparkles, FolderKanban];
@@ -358,9 +441,10 @@ function StepIn({ children }: { children: ReactNode }) {  const [on, setOn] = us
 function detectLang(): Lang {
   try {
     const stored = localStorage.getItem(LANG_KEY);
-    if (stored === "en" || stored === "de") return stored;
+    if (stored === "en" || stored === "de" || stored === "ja") return stored;
   } catch { /* private mode */ }
   try { if (navigator.language?.toLowerCase().startsWith("de")) return "de"; } catch { /* no navigator */ }
+  try { if (navigator.language?.toLowerCase().startsWith("ja")) return "ja"; } catch { /* no navigator */ }
   return "en";
 }
 
@@ -479,6 +563,7 @@ export function Onboarding() {
             <button type="button" className={cls("ob-lang-btn", lang === "en" && "on")} aria-pressed={lang === "en"} onClick={() => setLang("en")}>EN</button>
             <span className="ob-lang-sep" aria-hidden>/</span>
             <button type="button" className={cls("ob-lang-btn", lang === "de" && "on")} aria-pressed={lang === "de"} onClick={() => setLang("de")}>DE</button>
+            <button type="button" className={cls("ob-lang-btn", lang === "ja" && "on")} aria-pressed={lang === "ja"} onClick={() => setLang("ja")}>JA</button>
           </div>
           <button type="button" className="icon-btn" onClick={finish} aria-label={t.close}><X /></button>
         </div>

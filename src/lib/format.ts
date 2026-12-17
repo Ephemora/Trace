@@ -4,7 +4,8 @@ import type { Severity } from "./types";
 
 /** Locale for absolute dates follows the app language (UX-18), not the OS locale. */
 function localeTag(): string {
-  return getCurrentLang() === "de" ? "de-DE" : "en-US";
+  const lang = getCurrentLang();
+  return lang === "de" ? "de-DE" : lang === "ja" ? "ja-JP" : "en-US";
 }
 
 /**
