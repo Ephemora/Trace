@@ -13,6 +13,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Asset page: the project detail API pages through the whole inventory, so projects with more than 500 components show the real count and the full list instead of a silently truncated page (found by the product self-scan test).
+
 - Cross-engine dedup policy is now explicit and tested: matches merge only on identical asserted advisory identity per component; shared CVE aliases alone never merge different advisories (regression-tested on the path-to-regexp GHSA-37ch / CVE-2026-4867 case).
 - Scanner: npm package scopes are preserved in lockfile parsing.
 - Scanner: the manifest allowlist is case-normalized so Cargo, Pipfile and Gemfile lockfiles are recognized.

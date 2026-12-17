@@ -484,6 +484,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_detail_returns_every_component_beyond_one_page() {
+        // Regression: project_detail once requested per_page 5000 while the
+        // list clamped to 500, so the asset page counted a truncated page
+        // (500 of N components). The handler must page through the full
+        // inventory instead of silently hiding everything past one page.
+        let st = test_state(None);
+        let p = crate::projects::create_project(&st.db, &crate::projects::NewProject {
+            name: "Big Inventory".into(),
+            source_type: "local".into(),
+            source_uri: None,
+            local_path: None,
+            description: None,
+            tags: vec![],
+        })
+        .unwrap();
+        let comps: Vec<Component> = (0..600)
+            .map(|i| Component {
+                id: crate::db::new_id(),
+                project_id: p.id.clone(),
+                name: format!("pkg-{:04}", i),
+                version: Some("1.0.0".into()),
+                ecosystem: "npm".into(),
+                ..Default::default()
+            })
+            .collect();
+        crate::projects::store_inventory(&st.db, &p.id, None, &comps, &[], Some("test")).unwrap();
+        let app = router(st);
+        let res = app
+            .oneshot(HttpRequest::builder().uri(format!("/api/projects/{}", p.id)).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let v = body_json(res).await;
+        let listed = v["components"].as_array().expect("components array").len();
+        assert_eq!(listed, 600, "project_detail must return every component, not one clamped page");
+    }
+
+    #[tokio::test]
     async fn finding_aipack_route_returns_markdown_pack() {
         let st = test_state(None);
         let fid = seed_finding(&st.db);
@@ -1086,7 +1124,20 @@ async fn project_detail(State(st): State<AppState>, Path(id): Path<String>) -> A
     let Some(p) = crate::projects::get_project(&st.db, &id)? else { return Err(ApiError(StatusCode::NOT_FOUND, "project not found".into())) };
     let findings = crate::findings::list_findings(&st.db, &crate::findings::FindingQuery { project_id: Some(id.clone()), ..Default::default() })?;
     let runs = scans_for_project(&st.db, &id)?;
-    let (comps, _) = crate::projects::list_components(&st.db, Some(&id), None, None, false, false, 1, 5000)?;
+    // The asset page renders the whole inventory: page through until the
+    // reported total is reached, so a per_page clamp can never silently hide
+    // components — a project with more components than one page would
+    // otherwise display a truncated count and list.
+    let mut comps: Vec<Component> = Vec::new();
+    let mut page = 1i64;
+    loop {
+        let (items, total) = crate::projects::list_components(&st.db, Some(&id), None, None, false, false, page, 500)?;
+        if items.is_empty() { break; }
+        let done = comps.len() + items.len() >= total as usize;
+        comps.extend(items);
+        if done { break; }
+        page += 1;
+    }
     // Live scan progress while a scan runs ({step, detail, updated_at} or null).
     let scan_progress = crate::db::get_scan_progress(&st.db, &id);
     ok(json!({"project": p, "findings": findings, "runs": runs, "components": comps, "scan_progress": scan_progress}))
