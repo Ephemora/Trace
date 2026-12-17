@@ -20,7 +20,7 @@ jobs:
       - name: Unit and CLI tests
         run: cargo test -p ephemora-core
       - name: Build CLI
-        run: cargo build -p ephemora-core --bin ephemora
+        run: cargo build -p ephemora-core --bin trace
       - name: Smoke test (API + CLI on a fresh database)
         run: ./scripts/smoke.sh
 
@@ -78,7 +78,7 @@ jobs:
           npm install -D playwright@1.49.0 --no-save
           npx playwright install --with-deps chromium
       - name: Build CLI
-        run: cargo build -p ephemora-core --bin ephemora
+        run: cargo build -p ephemora-core --bin trace
       - name: End-to-end tests (API + UI, fresh database)
         env:
           PLAYWRIGHT_MODULE: playwright
