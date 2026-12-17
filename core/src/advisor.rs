@@ -1,5 +1,5 @@
 //! Minimal client for OpenAI-compatible `/chat/completions` endpoints — the
-//! same wire format is spoken by Ollama, LM Studio, Mistral, OpenAI and vLLM,
+//! same wire format is spoken by Ollama, LM Studio, OpenAI and vLLM,
 //! so one client covers all of them.
 //!
 //! Privacy: nothing is sent anywhere unless the user explicitly enables and

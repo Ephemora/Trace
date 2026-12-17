@@ -200,7 +200,7 @@ enum FindingCmd {
     /// desktop app, or CLI: `trace settings set ai_enabled true`, `trace settings set
     /// ai_model <model>`, optional `ai_base_url` (default http://127.0.0.1:11434) and
     /// `ai_api_key`). Uses any OpenAI-compatible /chat/completions endpoint (Ollama, LM Studio,
-    /// Mistral, OpenAI, vLLM).
+    /// OpenAI, vLLM).
     Advise {
         id: String,
         /// impact | plan | ticket, or a custom instruction sent verbatim

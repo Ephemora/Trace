@@ -144,7 +144,7 @@ cargo build -p ephemora-core --bin trace --release
 | **SBOM formats** | Import CycloneDX JSON and SPDX JSON; export CycloneDX, SPDX, VEX or raw; a recorded SBOM per scan. |
 | **Intelligence feeds** | NVD CVE 2.0, CISA KEV, FIRST EPSS, OSV package advisories, GitHub Security Advisories, NVD vendor advisories, exploit intelligence (CISA VEX / NVD exploit references), patch & version updates. |
 | **Lockfile fixers** | npm, PyPI, Cargo, Go, Composer, .NET, Ruby, Maven — one-click with preview; other formats get the exact manual command. |
-| **AI assistants** | Any OpenAI-compatible endpoint — local (Ollama, LM Studio, llama.cpp, vLLM) or cloud (OpenAI, Mistral, Groq, …); plus a built-in read-only MCP server. |
+| **AI assistants** | Any OpenAI-compatible endpoint — local (Ollama, LM Studio, llama.cpp, vLLM) or cloud (OpenAI, Groq, …); plus a built-in read-only MCP server. |
 | **Automation** | `trace` CLI, HTTP API + SSE on `127.0.0.1`, tray/dock integration, SHA-256-verified release bundles. |
 
 ## Using AI assistants
@@ -163,7 +163,7 @@ ollama pull llama3.2
 #    Test connection → choose the model from the list → enable
 ```
 
-Any OpenAI-compatible endpoint works — local (Ollama, LM Studio, llama.cpp server, vLLM, also on another machine in your network, e.g. a GPU box over Tailscale: `http://<host>:8000/v1`) or cloud (OpenAI, Mistral, Groq, … with an API key). The base URL can be entered with or without the `/v1` suffix; TRACE detects the correct path automatically. **Nothing leaves the machine unless `ai_enabled` is on and you press Send on a finding** — every request is manual. With a cloud provider the brief reaches that provider, with a local one it never leaves `127.0.0.1`. The CLI mirrors both paths: `trace finding aipack <id>` prints the brief, `trace finding advise <id> --prompt impact` asks the configured model.
+Any OpenAI-compatible endpoint works — local (Ollama, LM Studio, llama.cpp server, vLLM, also on another machine in your network, e.g. a GPU box over Tailscale: `http://<host>:8000/v1`) or cloud (OpenAI, Groq, … with an API key). The base URL can be entered with or without the `/v1` suffix; TRACE detects the correct path automatically. **Nothing leaves the machine unless `ai_enabled` is on and you press Send on a finding** — every request is manual. With a cloud provider the brief reaches that provider, with a local one it never leaves `127.0.0.1`. The CLI mirrors both paths: `trace finding aipack <id>` prints the brief, `trace finding advise <id> --prompt impact` asks the configured model.
 
 ### Connect an external AI via MCP
 
