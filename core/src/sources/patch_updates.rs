@@ -27,32 +27,39 @@ async fn latest_version_raw(client: &reqwest::Client, eco: &str, name: &str) -> 
         "npm" => {
             let path = if name.starts_with('@') { name.replacen('/', "%2f", 1) } else { urlencoding::encode(name).to_string() };
             let url = format!("https://registry.npmjs.org/{path}/latest");
-            let r: Value = client.get(url).timeout(timeout).send().await.ok()?.json().await.ok()?;
+            let resp = client.get(url).timeout(timeout).send().await.ok()?;
+            let r: Value = crate::util::json_capped(resp, crate::util::MAX_API_BODY_BYTES).await.ok()?;
             r.get("version").and_then(|v| v.as_str()).map(|s| s.to_string())
         }
         "pypi" => {
-            let r: Value = client.get(format!("https://pypi.org/pypi/{name}/json")).timeout(timeout).send().await.ok()?.json().await.ok()?;
+            let resp = client.get(format!("https://pypi.org/pypi/{name}/json")).timeout(timeout).send().await.ok()?;
+            let r: Value = crate::util::json_capped(resp, crate::util::MAX_API_BODY_BYTES).await.ok()?;
             r.pointer("/info/version").and_then(|v| v.as_str()).map(|s| s.to_string())
         }
         "cargo" => {
-            let r: Value = client.get(format!("https://crates.io/api/v1/crates/{name}")).header("User-Agent", "EphemoraTrace/0.1 (local-first vulnerability intelligence)").timeout(timeout).send().await.ok()?.json().await.ok()?;
+            let resp = client.get(format!("https://crates.io/api/v1/crates/{name}")).header("User-Agent", "EphemoraTrace/0.1 (local-first vulnerability intelligence)").timeout(timeout).send().await.ok()?;
+            let r: Value = crate::util::json_capped(resp, crate::util::MAX_API_BODY_BYTES).await.ok()?;
             r.pointer("/crate/max_stable_version").and_then(|v| v.as_str()).map(|s| s.to_string()).or_else(|| r.pointer("/crate/newest_version").and_then(|v| v.as_str()).map(|s| s.to_string()))
         }
         "go" => {
-            let r: Value = client.get(format!("https://proxy.golang.org/{name}/@latest")).timeout(timeout).send().await.ok()?.json().await.ok()?;
+            let resp = client.get(format!("https://proxy.golang.org/{name}/@latest")).timeout(timeout).send().await.ok()?;
+            let r: Value = crate::util::json_capped(resp, crate::util::MAX_API_BODY_BYTES).await.ok()?;
             r.get("Version").and_then(|v| v.as_str()).map(|s| s.to_string())
         }
         "gem" => {
-            let r: Value = client.get(format!("https://rubygems.org/api/v1/gems/{name}.json")).timeout(timeout).send().await.ok()?.json().await.ok()?;
+            let resp = client.get(format!("https://rubygems.org/api/v1/gems/{name}.json")).timeout(timeout).send().await.ok()?;
+            let r: Value = crate::util::json_capped(resp, crate::util::MAX_API_BODY_BYTES).await.ok()?;
             r.get("version").and_then(|v| v.as_str()).map(|s| s.to_string())
         }
         "nuget" => {
-            let r: Value = client.get(format!("https://api.nuget.org/v3-flatcontainer/{}/index.json", name.to_lowercase())).timeout(timeout).send().await.ok()?.json().await.ok()?;
+            let resp = client.get(format!("https://api.nuget.org/v3-flatcontainer/{}/index.json", name.to_lowercase())).timeout(timeout).send().await.ok()?;
+            let r: Value = crate::util::json_capped(resp, crate::util::MAX_API_BODY_BYTES).await.ok()?;
             r.get("versions").and_then(|v| v.as_array()).and_then(|a| a.last()).and_then(|v| v.as_str()).map(|s| s.to_string())
         }
         "maven" => {
             let url = format!("https://search.maven.org/solrsearch/select?q=g:%22{0}%22+AND+a:%22{1}%22&rows=1&wt=json", name.split(':').next().unwrap_or(name), name.split(':').nth(1).unwrap_or(name));
-            let r: Value = client.get(url).timeout(timeout).send().await.ok()?.json().await.ok()?;
+            let resp = client.get(url).timeout(timeout).send().await.ok()?;
+            let r: Value = crate::util::json_capped(resp, crate::util::MAX_API_BODY_BYTES).await.ok()?;
             r.pointer("/response/docs/0/latestVersion").and_then(|v| v.as_str()).map(|s| s.to_string())
         }
         _ => None,

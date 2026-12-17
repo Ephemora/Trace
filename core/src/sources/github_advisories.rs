@@ -46,7 +46,9 @@ pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String
             return Err(anyhow!("GitHub advisories HTTP {} (rate limit? remaining={})", res.status(), res.headers().get("x-ratelimit-remaining").and_then(|v| v.to_str().ok()).unwrap_or("?")));
         }
         let remaining = res.headers().get("x-ratelimit-remaining").and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<i64>().ok()).unwrap_or(100);
-        let arr: Vec<Value> = res.json().await?;
+        let arr: Vec<Value> = crate::util::json_capped(res, crate::util::MAX_FEED_BODY_BYTES)
+            .await
+            .and_then(|v| serde_json::from_value::<Vec<Value>>(v).map_err(|e| anyhow::anyhow!("GitHub advisories: expected a JSON array: {e}")))?;
         if arr.is_empty() { break; }
         for a in &arr {
             fetched += 1;

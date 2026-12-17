@@ -350,6 +350,11 @@ mod launch_agent {
         Some(PathBuf::from(home).join("Library/LaunchAgents/com.ephemora.trace.plist"))
     }
     fn exe() -> Option<String> { std::env::current_exe().ok().map(|p| p.to_string_lossy().to_string()) }
+    /// Escape XML special characters so a path containing `&`, `<`, `>` or
+    /// quotes cannot break (or redefine) the plist structure.
+    fn xml_escape(s: &str) -> String {
+        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\"', "&quot;").replace('\'', "&apos;")
+    }
     pub fn set_enabled(enabled: bool) -> Result<(), String> {
         let Some(path) = plist_path() else { return Ok(()) };
         if enabled {
@@ -358,14 +363,22 @@ mod launch_agent {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>com.ephemora.trace</string>
-  <key>ProgramArguments</key><array><string>{exe}</string><string>--minimized</string></array>
+  <key>ProgramArguments</key><array><string>{}</string><string>--minimized</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ProcessType</key><string>Interactive</string>
 </dict></plist>
-"#);
+"#, xml_escape(&exe));
             std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+            // Remove a pre-existing entry first so a planted symlink cannot
+            // redirect the write, then create the file owner-writable only.
+            let _ = std::fs::remove_file(&path);
             std::fs::write(&path, plist).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
+            }
             let uid = String::from_utf8_lossy(&std::process::Command::new("id").arg("-u").output().map_err(|e| e.to_string())?.stdout).trim().to_string();
             let _ = std::process::Command::new("launchctl").args(["bootout", &format!("gui/{uid}/com.ephemora.trace")]).output();
             let _ = std::process::Command::new("launchctl").args(["bootstrap", &format!("gui/{uid}"), &path.to_string_lossy()]).output();
@@ -388,20 +401,6 @@ fn shell_autostart_set(app: AppHandle, req: AutostartReq) -> Result<Value, Strin
     let r = if req.enabled { launcher.enable() } else { launcher.disable() };
     r.map_err(|e| e.to_string())?;
     Ok(json!({"enabled": req.enabled}))
-}
-
-#[tauri::command]
-async fn shell_open_path(app: AppHandle, path: String) -> Result<(), String> {
-    let p = PathBuf::from(&path);
-    if let Some(parent) = p.parent() {
-        if !parent.exists() { return Err(format!("Path does not exist: {}", parent.display())); }
-    }
-    app.opener().open_path(&path, None::<&str>).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn shell_reveal(app: AppHandle, path: String) -> Result<(), String> {
-    app.opener().reveal_item_in_dir(path).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -503,7 +502,7 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![shell_tools, shell_platform, shell_autostart_get, shell_autostart_set, shell_open_path, shell_reveal, shell_notify_test, shell_window, shell_meta, shell_api_token, shell_background_get, shell_background_set])
+        .invoke_handler(tauri::generate_handler![shell_tools, shell_platform, shell_autostart_get, shell_autostart_set, shell_notify_test, shell_window, shell_meta, shell_api_token, shell_background_get, shell_background_set])
         .setup(move |app| {
             let handle = app.handle().clone();
             // pick a free port on loopback for the local API

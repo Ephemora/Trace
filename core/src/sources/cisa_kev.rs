@@ -14,7 +14,7 @@ pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String
     if !res.status().is_success() {
         return Err(anyhow!("CISA KEV HTTP {}", res.status()));
     }
-    let body: serde_json::Value = res.json().await?;
+    let body: serde_json::Value = crate::util::json_capped(res, crate::util::MAX_FEED_BODY_BYTES).await?;
     let catalog_version = body.get("catalogVersion").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let date_released = body.get("dateReleased").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let vulns = body.get("vulnerabilities").and_then(|v| v.as_array()).cloned().unwrap_or_default();
