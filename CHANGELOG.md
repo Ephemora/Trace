@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Scanner: the manifest allowlist is case-normalized so Cargo, Pipfile and Gemfile lockfiles are recognized.
 - Scanner: direct/transitive flags are only refined for ecosystems with dependency-graph coverage.
 - Scanner: Cargo.lock dependency edges resolve to the locked crate versions, and Cargo.toml semver ranges are no longer recorded as pinned versions.
+- Scanner: Cargo components are now correctly reported as direct when any manifest in the project declares them (dependencies, dev-, build- and target-specific tables); when a crate is locked in several versions, only the version the project depends on is marked. Previously only direct dependencies that no other crate also depended on were flagged.
 
 ### Changed
 

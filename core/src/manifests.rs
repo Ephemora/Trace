@@ -9,7 +9,7 @@ use crate::version::at_least;
 use anyhow::{anyhow, Result};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default)]
 pub struct ParsedPackage {
@@ -422,6 +422,202 @@ fn parse_cargo_toml(content: &str) -> Vec<ParsedPackage> {
     out
 }
 
+/// Directories the manifest walk skips, shared by every walker that collects
+/// manifests (M-01 parity with `crate::scan::find_manifests`).
+pub const WALK_SKIP_DIRS: [&str; 13] = [
+    "node_modules", ".git", "vendor", "target", "dist", "build", ".venv", "venv", "__pycache__",
+    "site-packages", ".next", ".gradle", "test-fixtures",
+];
+
+/// Crate names declared directly in any Cargo.toml under `root`: the union of
+/// the [dependencies], [dev-dependencies] and [build-dependencies] tables and
+/// their `target.*` variants across every manifest in the project tree,
+/// deduplicated by name.
+///
+/// A Cargo.lock itself carries no direct/indirect distinction (every registry
+/// package is just a locked pin), so the member manifests are the source of
+/// truth for the flag. First-party crates — the [package] name of any manifest
+/// in the tree, e.g. workspace members — are excluded, so a member that is also
+/// a path dependency of another member can never be flagged as a third-party
+/// direct dependency. A virtual workspace root without [package] or dependency
+/// tables is tolerated and contributes nothing.
+///
+/// M-01: the walk never follows symbolic links and skips dependency/build
+/// directories, so manifests outside the project folder are never read.
+pub fn cargo_direct_names(root: &Path) -> std::collections::HashSet<String> {
+    let mut manifests = Vec::new();
+    let mut _locks = Vec::new();
+    walk_cargo_files(root, 0, &mut manifests, &mut _locks);
+    let mut first_party: std::collections::HashSet<String> = Default::default();
+    let mut direct: std::collections::HashSet<String> = Default::default();
+    for m in &manifests {
+        let Ok(content) = std::fs::read_to_string(m) else { continue };
+        let (declared, own) = cargo_toml_dependency_names(&content);
+        if let Some(own) = own { first_party.insert(own); }
+        direct.extend(declared);
+    }
+    for own in &first_party { direct.remove(own); }
+    direct
+}
+
+/// Purls (`pkg:cargo/name@version`) of the locked crate versions that a
+/// workspace member depends on with an explicit version entry. Cargo.lock
+/// writes `"name version"` in a package's dependency list exactly when several
+/// versions of that crate are locked, so this set tells the directly-locked
+/// version apart from a transitive second version of the same crate (e.g. a
+/// member pins `sha2 = "0.10"` while another crate still pulls `sha2 0.11`).
+pub fn cargo_lock_member_purls(root: &Path) -> std::collections::HashSet<String> {
+    let mut tomls = Vec::new();
+    let mut locks = Vec::new();
+    walk_cargo_files(root, 0, &mut tomls, &mut locks);
+    let mut out: std::collections::HashSet<String> = Default::default();
+    for l in &locks {
+        let Ok(content) = std::fs::read_to_string(l) else { continue };
+        out.extend(cargo_lock_member_purls_content(&content));
+    }
+    out
+}
+
+/// See `cargo_lock_member_purls`: parses one Cargo.lock.
+pub fn cargo_lock_member_purls_content(content: &str) -> std::collections::HashSet<String> {
+    let mut out: std::collections::HashSet<String> = Default::default();
+    let mut name = String::new();
+    let mut source = String::new();
+    let mut deps: Vec<String> = Vec::new();
+    let flush = |out: &mut std::collections::HashSet<String>, name: &mut String, source: &mut String, deps: &mut Vec<String>| {
+        // workspace members (and single-crate roots) have no registry source;
+        // only their dependency lists define what is direct
+        if !name.is_empty() && !source.starts_with("registry") {
+            for d in deps.iter() {
+                let mut parts = d.split_whitespace();
+                let (Some(dn), Some(dv)) = (parts.next(), parts.next()) else { continue };
+                out.insert(format!("pkg:cargo/{dn}@{dv}"));
+            }
+        }
+        name.clear(); source.clear(); deps.clear();
+    };
+    let mut in_deps = false;
+    for line in content.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            if t == "[[package]]" { flush(&mut out, &mut name, &mut source, &mut deps); }
+            name.clear(); source.clear(); deps.clear();
+            in_deps = false;
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("dependencies = [") {
+            in_deps = true;
+            let _ = rest;
+            if t.ends_with("]") { in_deps = false; }
+            continue;
+        }
+        if in_deps {
+            if t == "]" { in_deps = false; continue; }
+            let d = t.trim_matches(|c| c == '"' || c == ',');
+            if !d.is_empty() { deps.push(d.to_string()); }
+            continue;
+        }
+        if let Some(v) = t.strip_prefix("name = ") { name = v.trim().trim_matches('"').to_string(); }
+        if let Some(v) = t.strip_prefix("source = ") { source = v.trim().trim_matches('"').to_string(); }
+    }
+    flush(&mut out, &mut name, &mut source, &mut deps);
+    out
+}
+
+/// Bounded, symlink-safe walk collecting every Cargo.toml and Cargo.lock under `dir`.
+fn walk_cargo_files(dir: &Path, depth: usize, tomls: &mut Vec<PathBuf>, locks: &mut Vec<PathBuf>) {
+    if depth > 5 || tomls.len() + locks.len() > 800 { return; }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        let fname = e.file_name().to_string_lossy().to_string();
+        // DirEntry::file_type() does not follow symlinks: a link to a
+        // directory or to a manifest outside the project folder is skipped
+        // entirely (M-01) — an outside manifest can never contribute names.
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_symlink() { continue; }
+        if ft.is_dir() {
+            if WALK_SKIP_DIRS.contains(&fname.as_str()) || fname.starts_with('.') && fname != "." { continue; }
+            walk_cargo_files(&p, depth + 1, tomls, locks);
+        } else if fname.eq_ignore_ascii_case("Cargo.toml") {
+            tomls.push(p);
+        } else if fname.eq_ignore_ascii_case("Cargo.lock") {
+            locks.push(p);
+        }
+    }
+}
+
+/// Dependency names declared in one Cargo.toml (all dependency tables incl.
+/// target variants), plus the crate's own [package] name — `None` for a virtual
+/// workspace root that has no [package] table.
+pub fn cargo_toml_dependency_names(content: &str) -> (Vec<String>, Option<String>) {
+    let mut declared: Vec<String> = Vec::new();
+    let mut own: Option<String> = None;
+    let mut in_deps = false;
+    let mut in_package = false;
+    for line in content.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            let header = t.trim_start_matches('[').trim_end_matches(']');
+            let segs: Vec<&str> = header.split('.').map(|s| s.trim().trim_matches(|c| c == '\'' || c == '"')).collect();
+            match dep_section(&segs) {
+                Some(extra) => { in_deps = true; if let Some(n) = extra { declared.push(n); } }
+                None => in_deps = false,
+            }
+            in_package = segs.len() == 1 && segs[0] == "package";
+            continue;
+        }
+        if in_package {
+            if let Some(v) = t.strip_prefix("name = ") {
+                own = Some(v.trim().trim_matches(|c| c == '"' || c == '\'').to_string());
+            }
+            continue;
+        }
+        if !in_deps { continue; }
+        let Some((k, v)) = t.split_once('=') else { continue };
+        let k = k.trim();
+        // A dependency key is a bare or quoted crate name, optionally a dotted
+        // key (`foo.workspace = true`). Continuation lines of multi-line
+        // values (feature lists, comments) never match this shape.
+        let name = if let Some(q) = k.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            q.to_string()
+        } else {
+            let base = k.split('.').next().unwrap_or("");
+            if base.is_empty() || !base.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') { continue; }
+            base.to_string()
+        };
+        if name.is_empty() { continue; }
+        // `foo = { package = "bar", … }` declares the crate `bar`.
+        declared.push(crate_renamed(v).unwrap_or(name));
+    }
+    (declared, own)
+}
+
+/// Is this TOML header a dependency table? Returns an extra crate name for the
+/// nested-table forms `[dependencies.serde]` /
+/// `[target.'cfg(unix)'.dependencies.openssl]`. `[workspace.dependencies]` and
+/// every non-dependency table are rejected.
+fn dep_section(segs: &[&str]) -> Option<Option<String>> {
+    const DEPS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+    let name_ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    match segs.len() {
+        1 => DEPS.contains(&segs[0]).then_some(None),
+        2 if DEPS.contains(&segs[0]) => name_ok(segs[1]).then_some(Some(segs[1].to_string())),
+        3 => (segs[0] == "target" && DEPS.contains(&segs[2])).then_some(None),
+        4 if segs[0] == "target" && DEPS.contains(&segs[2]) => name_ok(segs[3]).then_some(Some(segs[3].to_string())),
+        _ => None,
+    }
+}
+
+/// Resolve a dependency rename to the real crate name. Only the first value
+/// line is inspected: a rename written across several lines falls back to the
+/// declared key, which at worst under-marks an exotic manifest.
+fn crate_renamed(v: &str) -> Option<String> {
+    if !v.contains("package") { return None; }
+    let re = regex::Regex::new(r#"package\s*=\s*["']([^"']+)["']"#).ok()?;
+    re.captures(v).map(|c| c[1].to_string())
+}
+
 fn parse_go_mod(content: &str) -> Vec<ParsedPackage> {
     let mut out = Vec::new();
     let mut in_block = false;
@@ -782,6 +978,126 @@ mod tests {
         assert_eq!(pkgs.len(), 1, "only full x.y.z pins are recorded");
         assert_eq!(pkgs[0].name, "anyhow");
         assert_eq!(pkgs[0].version.as_deref(), Some("1.0.89"));
+    }
+
+    #[test]
+    fn cargo_toml_dependency_names_cover_all_dependency_tables() {
+        let toml = r#"
+[package]
+name = "app"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = [
+  "full",
+] }
+anyhow = "1"
+"quoted-key" = { version = "0.1" }
+winapi = { package = "windows-sys", version = "0.52" }
+foo.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[build-dependencies]
+cc = "1"
+
+[target.'cfg(unix)'.dependencies]
+nix = "0.29"
+
+[target."cfg(windows)".dev-dependencies]
+winreg = "0.52"
+
+[target.'cfg(unix)'.dependencies.openssl]
+version = "0.10"
+
+[workspace.dependencies]
+not-a-member-dep = "1"
+
+[profile.release]
+lto = "thin"
+"#;
+        let (declared, own) = cargo_toml_dependency_names(toml);
+        assert_eq!(own.as_deref(), Some("app"));
+        for n in ["serde", "tokio", "anyhow", "quoted-key", "windows-sys", "foo", "tempfile", "cc", "nix", "winreg", "openssl"] {
+            assert!(declared.iter().any(|d| d == n), "missing {n} in {declared:?}");
+        }
+        assert!(!declared.iter().any(|d| d == "winapi"), "rename must resolve to the real crate: {declared:?}");
+        assert!(!declared.iter().any(|d| d == "not-a-member-dep" || d == "lto"), "non-dependency tables must not leak: {declared:?}");
+    }
+
+    #[test]
+    fn cargo_toml_dependency_names_tolerate_virtual_roots() {
+        let root = "[workspace]\nmembers = [\"core\"]\nresolver = \"2\"\n\n[workspace.package]\nversion = \"0.1.0\"\n";
+        let (declared, own) = cargo_toml_dependency_names(root);
+        assert!(declared.is_empty(), "virtual root declares nothing: {declared:?}");
+        assert_eq!(own, None, "virtual root has no [package]");
+        let (declared, own) = cargo_toml_dependency_names("");
+        assert!(declared.is_empty() && own.is_none());
+    }
+
+    /// Synthetic workspace: virtual root, member with every dependency table
+    /// (incl. target variant), a nested member, a first-party path dependency
+    /// and — M-01 — a symlinked directory and a symlinked manifest pointing at
+    /// manifests outside the tree that must never contribute names.
+    #[test]
+    fn cargo_direct_names_from_synthetic_workspace() {
+        let outside = tempfile::tempdir().unwrap();
+        let outside_dir = outside.path().join("elsewhere");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("Cargo.toml"), "[dependencies]\nevil-dir = \"1\"\n").unwrap();
+        std::fs::write(outside.path().join("evil-file.toml"), "[dependencies]\nevil-file = \"1\"\n").unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let write = |rel: &str, content: &str| {
+            let p = base.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, content).unwrap();
+        };
+        write("Cargo.toml", "[workspace]\nmembers = [\"app\", \"crates/lib\", \"crates/lib/sub\"]\nresolver = \"2\"\n");
+        write("app/Cargo.toml", "[package]\nname = \"app\"\n\n[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\ntokio = \"1\"\nlib = { path = \"../crates/lib\" }\n\n[dev-dependencies]\ntempfile = \"3\"\n\n[build-dependencies]\ncc = \"1\"\n\n[target.'cfg(unix)'.dependencies]\nnix = \"0.29\"\n");
+        write("crates/lib/Cargo.toml", "[package]\nname = \"lib\"\n\n[dependencies]\nserde = \"1\"\nrand = \"0.8\"\n");
+        write("crates/lib/sub/Cargo.toml", "[package]\nname = \"sub\"\n\n[dependencies]\nheapless = \"0.8\"\n");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_dir, base.join("escape")).unwrap();
+            // a symlinked manifest FILE that is itself named Cargo.toml:
+            // without the symlink guard this would be read and "evil-file"
+            // would be marked as a direct dependency.
+            std::fs::create_dir_all(base.join("nested")).unwrap();
+            std::os::unix::fs::symlink(outside.path().join("evil-file.toml"), base.join("nested/Cargo.toml")).unwrap();
+        }
+
+        let direct = cargo_direct_names(base);
+        for n in ["serde", "tokio", "tempfile", "cc", "nix", "rand", "heapless"] {
+            assert!(direct.contains(n), "missing declared dependency {n}: {direct:?}");
+        }
+        for n in ["app", "lib", "sub", "evil-dir", "evil-file"] {
+            assert!(!direct.contains(n), "first-party crates and outside manifests must never be marked: found {n} in {direct:?}");
+        }
+        assert_eq!(direct.len(), 7, "duplicates across manifests collapse: {direct:?}");
+    }
+
+    #[test]
+    fn cargo_direct_names_empty_tree_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(cargo_direct_names(dir.path()).is_empty());
+        // a missing path must not panic either
+        assert!(cargo_direct_names(&dir.path().join("gone")).is_empty());
+    }
+
+    #[test]
+    fn cargo_lock_member_purls_only_from_member_dependency_lists() {
+        let lock = "[[package]]\nname = \"serde\"\nversion = \"1.0.100\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.99\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"pin-project-lite\"\nversion = \"0.2.14\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"tokio\"\nversion = \"1.40.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"pin-project-lite 0.2.14\",\n]\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"serde 1.0.100\",\n \"tokio\",\n \"pin-project-lite\",\n]\n";
+        let purls = cargo_lock_member_purls_content(lock);
+        assert!(purls.contains("pkg:cargo/serde@1.0.100"), "member's version-pinned entry: {purls:?}");
+        assert!(!purls.contains("pkg:cargo/serde@1.0.99"));
+        // tokio/pin-project-lite are referenced name-only here: single-version
+        // names are resolved by name at the call site, not by purl
+        assert!(!purls.contains("pkg:cargo/tokio@1.40.0"));
+        // transitive crates' own dependency lists contribute nothing
+        assert!(purls.len() == 1, "only member entries count: {purls:?}");
     }
     #[test]
     fn requirements_parses() {
