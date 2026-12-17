@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Scanner: npm scoped packages kept their scope. The package-lock/yarn/pnpm parsers stripped `@scope/name` down to the bare name (`@babel/compat-data` → `compat-data`), so Grype matched GitHub **malware** advisories published under those unscoped names against the legitimate dependencies — this produced false "critical malware" findings (e.g. scanning EPHEMORA TRACE itself reported 8 criticals, 7 of them fabricated this way). Full names are kept now; regression tests included.
+- Scanner: the manifest allowlist (`is_manifest`) lowercased the incoming filename but listed `Cargo.toml`, `Cargo.lock`, `Pipfile.lock` and `Gemfile.lock` in mixed case, so those entries could never match and Rust/Pip/Gem projects were silently scanned as empty. The allowlist is lowercase now; scanning a Rust workspace picks up its Cargo.lock (533 crates for EPHEMORA TRACE itself, previously invisible).
+- Scanner: `mark_direct` flipped every component without an incoming dependency edge to "direct". With manifest parsers that record no edges this marked the whole inventory (697 of 743 components) as a direct dependency. It now only refines ecosystems that actually have graph coverage and trusts the parser's flags otherwise; the CycloneDX importer honours the `ephemora:direct` property our own SBOM export writes.
+- Scanner: Cargo.lock dependency edges are resolved to the crate versions recorded in the same lockfile (name-only entries resolve when unambiguous), so the Rust dependency graph is populated instead of empty. `Cargo.toml` "pins" like `serde = "1"` are no longer recorded as version `1` (they are semver ranges, not versions) — that invented components such as `regex@1` and produced false RUSTSEC findings.
+
+### Changed
+
+- Dependencies (own release): vite 5.4.21 → 6.4.6 (fixes GHSA-p4f5-76q4-ffq7 / CVE-2026-140097 critical dev-server RCE plus 8 further vite/launch-editor advisories, and bundles esbuild ≥ 0.25 fixing GHSA-67mh-4wv8-2f99), rusqlite 0.32 → 0.41 (bundles libsqlite3-sys 0.39.1 with SQLite 3.54.1, fixing RUSTSEC-2026-0459 / CVE-2026-119375 uninitialized page-cache memory disclosure).
+
 ## [0.1.0] - 2026-12-17
 
 Initial public release.
