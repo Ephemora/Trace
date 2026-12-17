@@ -87,10 +87,20 @@ pub fn to_json_text(data: &ReportData) -> String {
 }
 
 fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        format!("\"{}\"", s.replace('"', "\"\""))
+    // Formula-injection guard FIRST: CSV quoting alone does not stop
+    // spreadsheet apps from evaluating a cell whose value starts with these
+    // characters. Feed titles/summaries are external data — a hostile advisory
+    // must not be able to plant a formula into an exported CSV. A leading
+    // apostrophe forces text interpretation.
+    let guarded = if matches!(s.chars().next(), Some('=' | '+' | '-' | '@' | '\t' | '\r')) {
+        format!("'{s}")
     } else {
         s.to_string()
+    };
+    if guarded.contains(',') || guarded.contains('"') || guarded.contains('\n') || guarded.contains('\r') {
+        format!("\"{}\"", guarded.replace('"', "\"\""))
+    } else {
+        guarded
     }
 }
 
@@ -156,7 +166,7 @@ pub fn exposure_csv(data: &ReportData) -> String {
 }
 
 fn esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
 }
 
 pub fn to_html(data: &ReportData) -> String {
@@ -195,7 +205,7 @@ table{width:100%;border-collapse:collapse;font-size:12px} th{text-align:left;fon
         h.push_str("<h2>Findings</h2><table><tr><th>Severity</th><th>Vulnerability</th><th>Project / component</th><th>Engine</th><th>Status</th><th>Fix</th><th>Verification</th></tr>");
         for f in &data.findings {
             let ver = match (&f.verified_at, &f.verified_in_scan) {
-                (Some(at), Some(scan)) => format!("verified {} · scan {}", esc(&at[..at.len().min(16)]), &scan[..scan.len().min(18)]),
+                (Some(at), Some(scan)) => format!("verified {} · scan {}", esc(&at.chars().take(16).collect::<String>()), esc(&scan.chars().take(18).collect::<String>())),
                 _ if f.status == "resolved" => "resolved — not verified".into(),
                 _ => "".into(),
             };
@@ -777,5 +787,56 @@ mod tests {
         let html = to_html(&data);
         assert!(!html.contains("<script>alert(1)</script>"), "raw HTML injected into report");
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    }
+
+    /// A hostile feed title (external data) must not turn into a live formula
+    /// when the exported CSV is opened in a spreadsheet app.
+    #[test]
+    fn csv_escape_neutralizes_formula_prefixes() {
+        for input in [
+            "=HYPERLINK(\"https://evil.example\",\"pwn\")",
+            "+SUM(A1:A9)",
+            "-2+3|cmd",
+            "@SUM(1)",
+            "=1 + 1",
+        ] {
+            let out = csv_escape(input);
+            // The parsed cell value (CSV quotes stripped) must start with the
+            // text-forcing apostrophe, never with the formula character.
+            let cell = out.strip_prefix('"').unwrap_or(&out);
+            assert!(cell.starts_with('\''), "input {input:?} → {out:?}");
+        }
+        // Plain values pass through unchanged.
+        assert_eq!(csv_escape("plain value"), "plain value");
+        // Values with a comma get quoted as before.
+        assert_eq!(csv_escape("a,b"), "\"a,b\"");
+    }
+
+    /// The HTML findings table must escape the verification column too —
+    /// verified_in_scan and the verified timestamp are data, not markup.
+    #[test]
+    fn html_escapes_verified_scan_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("trace.db")).unwrap();
+        let ts = crate::db::now();
+        let project = crate::projects::create_project(&db, &crate::projects::NewProject {
+            name: "verify-esc".into(), source_type: "local".into(), ..Default::default()
+        }).unwrap();
+        let comp_id = new_id();
+        crate::projects::store_inventory(&db, &project.id, None, &vec![Component {
+            id: comp_id.clone(), project_id: project.id.clone(), name: "c".into(), ecosystem: "npm".into(), ..Default::default()
+        }], &[], Some("test")).unwrap();
+        {
+            let c = db.lock();
+            c.execute(
+                "INSERT INTO findings (id, project_id, component_id, vuln_id, engine, severity, status, verified_at, verified_in_scan, first_seen, last_seen, status_changed_at)
+                 VALUES ('f-esc', ?1, ?2, 'GHSA-x', 'test', 'high', 'resolved', ?3, '<b>not-markup</b>', ?3, ?3, ?3)",
+                params![project.id, comp_id, ts],
+            ).unwrap();
+        }
+        let data = build(&db, "remediation", None).unwrap();
+        let html = to_html(&data);
+        assert!(!html.contains("<b>not-markup</b>"), "verified_in_scan leaked as HTML");
+        assert!(html.contains("&lt;b&gt;not-markup&lt;/b&gt;"), "expected escaped scan id");
     }
 }
