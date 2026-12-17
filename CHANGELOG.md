@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Scanner: standalone SBOM files in a project tree are ingested as inventory during local/git scans — CycloneDX (`*.cdx.json`) and SPDX (`*.spdx.json`) JSON up to 10 MB per file, content-validated (never trusted by extension), symlink-safe. Components merge into the inventory by ecosystem+name+version: existing lockfile components are kept (missing purl/license/cpe enriched), new ones are recorded with `direct=0` and `found_by` "CycloneDX SBOM"/"SPDX SBOM" and are vulnerability-matched like lockfile components via the generated SBOM (OSV-Scanner/Grype).
+
 ### Fixed
 
 - Scanner: npm package scopes are preserved in lockfile parsing.
