@@ -6,6 +6,12 @@ use serde_json::Value;
 
 use super::{run_cmd, ENGINE_OSV, ENGINE_SYFT};
 
+/// Hard upper bound for a single standalone SBOM file ingested during a
+/// project scan (`*.cdx.json` / `*.spdx.json` in the tree). Real SBOMs are
+/// far below this; the cap only stops a runaway or planted file from being
+/// read into memory wholesale.
+pub const SBOM_FILE_MAX_BYTES: u64 = 10 * 1024 * 1024;
+
 pub async fn syft_version(client: &reqwest::Client) -> Option<String> {
     let _ = client;
     super::tool_version(ENGINE_SYFT)
@@ -339,3 +345,79 @@ pub async fn generate_sbom_text(target: &str, is_image: bool, timeout_secs: u64)
 
 pub fn engine_name_for_osv() -> &'static str { ENGINE_OSV }
 pub fn engine_name_for_syft() -> &'static str { ENGINE_SYFT }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cyclonedx_parser_maps_ecosystem_purl_and_license() {
+        let doc = json!({
+            "bomFormat": "CycloneDX", "specVersion": "1.4", "version": 1,
+            "components": [
+                {"type": "library", "name": "requests", "version": "2.31.0", "purl": "pkg:pypi/requests@2.31.0",
+                 "licenses": [{"license": {"name": "Apache-2.0"}}]},
+                {"type": "library", "name": "lodash", "version": "4.17.15", "purl": "pkg:npm/lodash@4.17.15"},
+                {"type": "library", "name": "mystery", "version": "0.1.0"}
+            ]
+        });
+        let res = parse_cyclonedx(&doc, "p1");
+        assert_eq!(res.components.len(), 3);
+        let req = res.components.iter().find(|c| c.name == "requests").unwrap();
+        assert_eq!(req.ecosystem, "pypi");
+        assert_eq!(req.purl.as_deref(), Some("pkg:pypi/requests@2.31.0"));
+        assert_eq!(req.license.as_deref(), Some("Apache-2.0"));
+        let lod = res.components.iter().find(|c| c.name == "lodash").unwrap();
+        assert_eq!(lod.ecosystem, "npm");
+        // a component without purl falls back to the generic ecosystem
+        let mys = res.components.iter().find(|c| c.name == "mystery").unwrap();
+        assert_eq!(mys.ecosystem, "generic");
+        assert!(mys.purl.is_none());
+    }
+
+    #[test]
+    fn cyclonedx_parser_falls_back_to_purl_version() {
+        let doc = json!({
+            "bomFormat": "CycloneDX",
+            "components": [{"type": "library", "name": "left-pad", "purl": "pkg:npm/left-pad@1.3.0"}]
+        });
+        let res = parse_cyclonedx(&doc, "p1");
+        assert_eq!(res.components[0].version.as_deref(), Some("1.3.0"), "version comes from the purl when the field is missing");
+    }
+
+    #[test]
+    fn spdx_parser_maps_purl_ecosystem_and_license() {
+        let doc = json!({
+            "spdxVersion": "SPDX-2.3", "SPDXID": "SPDXRef-DOCUMENT",
+            "packages": [
+                {"name": "jinja2", "versionInfo": "3.1.2", "SPDXID": "SPDXRef-a",
+                 "licenseDeclared": "BSD-3-Clause",
+                 "externalRefs": [{"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl", "referenceLocator": "pkg:pypi/jinja2@3.1.2"}]},
+                {"name": "nopurl", "versionInfo": "1.0", "SPDXID": "SPDXRef-b", "licenseDeclared": "NOASSERTION"}
+            ]
+        });
+        let res = parse_spdx(&doc, "p1");
+        assert_eq!(res.components.len(), 2);
+        let jin = res.components.iter().find(|c| c.name == "jinja2").unwrap();
+        assert_eq!(jin.ecosystem, "pypi");
+        assert_eq!(jin.purl.as_deref(), Some("pkg:pypi/jinja2@3.1.2"));
+        assert_eq!(jin.license.as_deref(), Some("BSD-3-Clause"));
+        let nop = res.components.iter().find(|c| c.name == "nopurl").unwrap();
+        assert_eq!(nop.ecosystem, "generic", "SPDX package without purl is generic");
+        assert_eq!(nop.license, None, "NOASSERTION is not a license");
+    }
+
+    #[test]
+    fn parse_sbom_validates_content_not_extension() {
+        // content decides the format — an unknown JSON document is rejected
+        let err = parse_sbom(r#"{"some": "random config"}"#, "p1").unwrap_err();
+        assert!(format!("{err:#}").contains("Unrecognised SBOM format"));
+        // SPDX content is recognised by spdxVersion even without bomFormat
+        let res = parse_sbom(r#"{"spdxVersion": "SPDX-2.3", "SPDXID": "SPDXRef-DOCUMENT", "packages": []}"#, "p1").unwrap();
+        assert_eq!(res.format, "SPDX");
+        // CycloneDX content is recognised by bomFormat
+        let res = parse_sbom(r#"{"bomFormat": "CycloneDX", "specVersion": "1.5", "components": []}"#, "p1").unwrap();
+        assert_eq!(res.format, "CycloneDX");
+    }
+}

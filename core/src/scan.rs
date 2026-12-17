@@ -53,17 +53,15 @@ fn record_git_path(db: &Db, project_id: &str, path: &str) {
     let _ = c.execute("UPDATE projects SET local_path = ?2 WHERE id = ?1", params![project_id, path]);
 }
 
-/// Collect dependency manifests inside a directory (bounded depth, skipping
-/// dependency and build directories).
-///
-/// M-01: the walk never follows symbolic links. A link pointing at a directory
-/// or manifest outside the project folder is skipped entirely, so an outside
-/// lockfile is neither inventoried for scanning nor offered to the fixers —
-/// a "fix" click can therefore never rewrite files of other projects.
-pub fn find_manifests(root: &Path) -> Vec<PathBuf> {
+/// Shared directory walk for inventory discovery: bounded depth, bounded
+/// result count, known dependency/build directories skipped, and — M-01 —
+/// symbolic links never followed. A link to a directory is not descended
+/// into, a link to a file is not reported, so nothing outside the project
+/// folder is ever inventoried.
+fn collect_project_files(root: &Path, want: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
     let skip = ["node_modules", ".git", "vendor", "target", "dist", "build", ".venv", "venv", "__pycache__", "site-packages", ".next", ".gradle", "test-fixtures"];
     let mut out = Vec::new();
-    fn walk(dir: &Path, depth: usize, skip: &[&str], out: &mut Vec<PathBuf>) {
+    fn walk(dir: &Path, depth: usize, skip: &[&str], out: &mut Vec<PathBuf>, want: &dyn Fn(&str) -> bool) {
         if depth > 5 || out.len() > 400 { return; }
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         for e in rd.flatten() {
@@ -76,14 +74,21 @@ pub fn find_manifests(root: &Path) -> Vec<PathBuf> {
             if ft.is_symlink() { continue; }
             if ft.is_dir() {
                 if skip.contains(&fname.as_str()) || fname.starts_with('.') && fname != "." { continue; }
-                walk(&p, depth + 1, skip, out);
-            } else if crate::manifests::is_manifest(&fname) {
+                walk(&p, depth + 1, skip, out, want);
+            } else if want(&fname) {
                 out.push(p);
             }
         }
     }
-    walk(root, 0, &skip, &mut out);
+    walk(root, 0, &skip, &mut out, want);
     out.sort();
+    out
+}
+
+/// Collect dependency manifests inside a directory (bounded depth, skipping
+/// dependency and build directories).
+pub fn find_manifests(root: &Path) -> Vec<PathBuf> {
+    let mut out = collect_project_files(root, &|fname| crate::manifests::is_manifest(fname));
     // Prefer lockfiles over manifests when both exist in the same directory
     let locks = ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "Pipfile.lock", "Cargo.lock", "go.mod", "packages.lock.json", "Gemfile.lock", "composer.lock"];
     out.retain(|p| {
@@ -99,6 +104,105 @@ pub fn find_manifests(root: &Path) -> Vec<PathBuf> {
         true
     });
     out
+}
+
+/// Standalone SBOM files inside the project tree: `*.cdx.json` (CycloneDX) and
+/// `*.spdx.json` (SPDX). The extension is only a candidate filter — ingestion
+/// validates the content (`bomFormat: "CycloneDX"` resp. `spdxVersion`) before
+/// a file is trusted, so a foreign JSON that happens to end in `.cdx.json` is
+/// reported as a warning, never ingested. See `merge_standalone_sboms`.
+pub fn find_sbom_files(root: &Path) -> Vec<PathBuf> {
+    collect_project_files(root, &|fname| fname.ends_with(".cdx.json") || fname.ends_with(".spdx.json"))
+}
+
+/// Read one candidate SBOM file under the ingestion guards: symlinks are never
+/// followed (M-01) and oversized files are refused before they are read.
+fn read_sbom_file(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let name = path.file_name().and_then(|f| f.to_str()).unwrap_or("").to_string();
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{name}: unreadable ({e})"))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{name}: skipped — symlinks are never followed"));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!("{name}: skipped — file is {} bytes, above the {} MB SBOM size limit", meta.len(), max_bytes / (1024 * 1024)));
+    }
+    let content = std::fs::read_to_string(path).map_err(|e| format!("{name}: skipped — not readable as UTF-8 text ({e})"))?;
+    if content.len() as u64 > max_bytes {
+        return Err(format!("{name}: skipped — content is {} bytes, above the {} MB SBOM size limit", content.len(), max_bytes / (1024 * 1024)));
+    }
+    Ok(content)
+}
+
+/// Merge summary for the standalone-SBOM ingestion.
+#[derive(Debug, Default)]
+struct SbomFileMerge {
+    files: usize,
+    added: usize,
+    enriched: usize,
+    warnings: Vec<String>,
+}
+
+/// Ingest standalone SBOM files (`*.cdx.json` / `*.spdx.json`) found in the
+/// project tree into the scan's inventory document. Components are merged by
+/// package identity (ecosystem, name, version):
+/// - already inventoried (e.g. from a lockfile) → the existing component is
+///   kept untouched (found_by/direct never regress); only missing purl,
+///   license or cpe are enriched from the SBOM;
+/// - new → added with `direct = false` and
+///   `found_by = "CycloneDX SBOM"` / `"SPDX SBOM"`.
+///
+/// A file that is not a valid SBOM (content-validated: `bomFormat` resp.
+/// `spdxVersion` must be present) yields a warning, never a scan failure.
+/// The returned text is the merged CycloneDX document — the same text the
+/// OSV-Scanner (`--sbom`) and Grype engines consume, so SBOM-only components
+/// are vulnerability-matched like lockfile components.
+fn merge_standalone_sboms(project: &Project, root: &Path, current: &str) -> Result<(String, SbomFileMerge)> {
+    let files = find_sbom_files(root);
+    let mut summary = SbomFileMerge { files: files.len(), ..Default::default() };
+    if files.is_empty() {
+        return Ok((current.to_string(), summary));
+    }
+    let parsed = sbom::parse_sbom(current, &project.id)?;
+    let mut comps = parsed.components;
+    let edges = parsed.edges;
+    for f in &files {
+        let rel = f.strip_prefix(root).unwrap_or(f).to_string_lossy().to_string();
+        let content = match read_sbom_file(f, sbom::SBOM_FILE_MAX_BYTES) {
+            Ok(c) => c,
+            Err(w) => { summary.warnings.push(w); continue; }
+        };
+        match sbom::parse_sbom(&content, &project.id) {
+            Ok(parsed_file) => {
+                let label = format!("{} SBOM", parsed_file.format);
+                for c in parsed_file.components {
+                    let exists = |x: &Component| {
+                        x.ecosystem.eq_ignore_ascii_case(&c.ecosystem)
+                            && x.name.eq_ignore_ascii_case(&c.name)
+                            && x.version == c.version
+                    };
+                    if let Some(existing) = comps.iter_mut().find(|x| exists(x)) {
+                        // Keep the existing component (identity wins over the
+                        // SBOM); only fill fields the inventory is missing.
+                        let mut touched = false;
+                        if existing.purl.is_none() && c.purl.is_some() { existing.purl = c.purl.clone(); touched = true; }
+                        if existing.license.is_none() && c.license.is_some() { existing.license = c.license.clone(); touched = true; }
+                        if existing.cpe.is_none() && c.cpe.is_some() { existing.cpe = c.cpe.clone(); touched = true; }
+                        if touched { summary.enriched += 1; }
+                    } else {
+                        comps.push(Component { direct: false, found_by: Some(label.clone()), ..c });
+                        summary.added += 1;
+                    }
+                }
+            }
+            Err(e) => summary.warnings.push(format!("{rel}: {e}")),
+        }
+    }
+    if summary.added == 0 && summary.enriched == 0 {
+        // Nothing changed: keep the original document byte-for-byte.
+        return Ok((current.to_string(), summary));
+    }
+    let doc = sbom::export_cyclonedx(project, &comps, &edges, &[]);
+    Ok((doc.to_string(), summary))
 }
 
 fn purl_to_type_eco(eco: &str) -> &'static str {
@@ -205,7 +309,7 @@ struct Prepared {
 async fn prepare_source(db: &Db, project: &Project, run: &mut ScanRun, req: &ScanRequest) -> Result<Option<Prepared>, anyhow::Error> {
     let timeout = db.setting_i64("scanner_timeout_seconds", 900).clamp(30, 7200);
     let mut syft_ok = false;
-    let sbom_text;
+    let mut sbom_text;
     let generated_by;
     let path;
     match project.source_type.as_str() {
@@ -378,6 +482,20 @@ async fn prepare_source(db: &Db, project: &Project, run: &mut ScanRun, req: &Sca
                 run.engines.push(EngineOutcome { engine: "ephemora-manifests".into(), status: if blocked.is_empty() { "ok".into() } else { "partial".into() }, version: None, detail: format!("{} packages parsed from {} manifests{}", c, manifests.len(), if blocked.is_empty() { String::new() } else { format!(" · skipped (no pinned versions): {}", blocked.join(", ")) }), findings: 0, duration_ms: 0 });
                 sbom_text = t;
                 generated_by = Some("ephemora-manifests".into());
+            }
+            // Standalone SBOM files in the tree (CycloneDX / SPDX) also feed the
+            // inventory — and with it the OSV-Scanner (--sbom) and Grype engine
+            // inputs, which consume exactly this document.
+            match merge_standalone_sboms(project, &path, &sbom_text) {
+                Ok((merged, s)) => {
+                    if s.added > 0 || s.enriched > 0 { sbom_text = merged; }
+                    if s.files > 0 {
+                        let mut detail = format!("{} new component{}, {} enriched from {} standalone SBOM file{}", s.added, if s.added == 1 { "" } else { "s" }, s.enriched, s.files, if s.files == 1 { "" } else { "s" });
+                        if !s.warnings.is_empty() { detail.push_str(&format!(" · {}", s.warnings.join("; "))); }
+                        run.engines.push(EngineOutcome { engine: "sbom-files".into(), status: if s.warnings.is_empty() { "ok".into() } else { "partial".into() }, version: None, detail, findings: 0, duration_ms: 0 });
+                    }
+                }
+                Err(e) => run.engines.push(EngineOutcome { engine: "sbom-files".into(), status: "error".into(), version: None, detail: format!("standalone SBOM ingestion skipped: {e:#}"), findings: 0, duration_ms: 0 }),
             }
         }
     }
@@ -1236,5 +1354,222 @@ mod tests {
             reconcile_findings(&db, &pid, &new_id(), &correlated(&cid_high, &cid_crit, "3")).unwrap();
             assert_eq!(kinds(&db), vec!["asset_critical".to_string(), "asset_hit".to_string()], "fallback to legacy default must keep notifications on");
         }
+    }
+
+    // --- standalone SBOM files in the project tree (WP2) -------------------
+
+    #[test]
+    fn find_sbom_files_finds_cdx_and_spdx_and_never_follows_symlinks() {
+        let outside = tempfile::tempdir().unwrap();
+        let outside_sbom = outside.path().join("evil.cdx.json");
+        std::fs::write(&outside_sbom, r#"{"bomFormat":"CycloneDX","components":[]}"#).unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("sbom.cdx.json"), r#"{"bomFormat":"CycloneDX"}"#).unwrap();
+        std::fs::create_dir_all(root.path().join("sub")).unwrap();
+        std::fs::write(root.path().join("sub/doc.spdx.json"), r#"{"spdxVersion":"SPDX-2.3"}"#).unwrap();
+        // not a candidate by extension
+        std::fs::write(root.path().join("config.json"), r#"{}"#).unwrap();
+        // skipped directory
+        std::fs::create_dir_all(root.path().join("node_modules")).unwrap();
+        std::fs::write(root.path().join("node_modules/x.cdx.json"), r#"{}"#).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_sbom, root.path().join("link.cdx.json")).unwrap();
+
+        let found = find_sbom_files(root.path());
+        let names: Vec<String> = found.iter().map(|p| p.strip_prefix(root.path()).unwrap().to_string_lossy().to_string()).collect();
+        assert_eq!(names, vec!["sbom.cdx.json".to_string(), "sub/doc.spdx.json".to_string()], "only the project's own candidate files, sorted: {names:?}");
+        #[cfg(unix)]
+        assert!(found.iter().all(|p| !p.starts_with(outside.path())), "the symlinked SBOM must not be reported: {found:?}");
+    }
+
+    #[test]
+    fn read_sbom_file_enforces_size_limit_and_symlink_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = dir.path().join("ok.cdx.json");
+        std::fs::write(&ok, r#"{"bomFormat":"CycloneDX"}"#).unwrap();
+        assert!(read_sbom_file(&ok, 1024).is_ok());
+
+        let big = dir.path().join("big.cdx.json");
+        std::fs::write(&big, "x".repeat(64)).unwrap();
+        let err = read_sbom_file(&big, 16).unwrap_err();
+        assert!(err.contains("size limit"), "unexpected error: {err}");
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.cdx.json");
+            std::os::unix::fs::symlink(&ok, &link).unwrap();
+            let err = read_sbom_file(&link, 1024).unwrap_err();
+            assert!(err.contains("symlink"), "unexpected error: {err}");
+        }
+    }
+
+    /// The merge keeps lockfile identity, enriches missing fields, adds
+    /// unknown packages with direct=false and a "… SBOM" found_by, and
+    /// turns unparseable candidate files into warnings only.
+    #[test]
+    fn merge_standalone_sboms_dedups_by_identity_and_labels_new_components() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // the current inventory document: as built from the lockfiles
+        let current = r#"{"bomFormat":"CycloneDX","specVersion":"1.5","version":1,"components":[
+            {"type":"library","name":"express","version":"4.17.1","purl":"pkg:npm/express@4.17.1",
+             "properties":[{"name":"syft:package:foundBy","value":"npm package-lock.json parser"}]},
+            {"type":"library","name":"minimist","version":"1.2.8","purl":"pkg:npm/minimist@1.2.8",
+             "properties":[{"name":"syft:package:foundBy","value":"npm package-lock.json parser"}]}
+        ]}"#;
+        // a CycloneDX SBOM: express@4.17.1 is already inventoried (gets its
+        // missing license), express@4.17.2 / minimist@1.2.5 / jinja2 are new
+        std::fs::write(root.join("sbom.cdx.json"), r#"{"bomFormat":"CycloneDX","specVersion":"1.4","components":[
+            {"type":"library","name":"express","version":"4.17.1","purl":"pkg:npm/express@4.17.1","licenses":[{"license":{"name":"MIT"}}]},
+            {"type":"library","name":"express","version":"4.17.2","purl":"pkg:npm/express@4.17.2"},
+            {"type":"library","name":"minimist","version":"1.2.5","purl":"pkg:npm/minimist@1.2.5"},
+            {"type":"library","name":"jinja2","version":"3.1.2","purl":"pkg:pypi/jinja2@3.1.2"}
+        ]}"#).unwrap();
+        // foreign JSON with a CDX-ish name: content is not CycloneDX → warning
+        std::fs::write(root.join("foreign.cdx.json"), r#"{"editor":"config"}"#).unwrap();
+        // valid CycloneDX without components: harmless no-op
+        std::fs::write(root.join("empty.cdx.json"), r#"{"bomFormat":"CycloneDX","specVersion":"1.5","components":[]}"#).unwrap();
+        // SPDX with a purl-less package → generic ecosystem
+        std::fs::write(root.join("doc.spdx.json"), r#"{"spdxVersion":"SPDX-2.3","SPDXID":"SPDXRef-DOCUMENT","packages":[
+            {"name":"vendored","versionInfo":"1.0.0","SPDXID":"SPDXRef-a","licenseDeclared":"MIT"}
+        ]}"#).unwrap();
+
+        let project = Project { id: "p1".into(), name: "merge-test".into(), ..Default::default() };
+        let (merged, s) = merge_standalone_sboms(&project, root, current).unwrap();
+        assert_eq!(s.files, 4);
+        assert_eq!(s.added, 4, "express@4.17.2, minimist@1.2.5, jinja2, vendored are new");
+        assert_eq!(s.enriched, 1, "express@4.17.1 gains its missing license");
+        assert_eq!(s.warnings.len(), 1, "only the foreign file warns");
+        assert!(s.warnings[0].contains("foreign.cdx.json"), "warning names the file: {:?}", s.warnings);
+
+        let comps = sbom::parse_sbom(&merged, "p1").unwrap().components;
+        assert_eq!(comps.len(), 6, "2 lockfile comps + 4 SBOM comps");
+        let express = comps.iter().find(|c| c.name == "express" && c.version.as_deref() == Some("4.17.1")).unwrap();
+        assert_eq!(express.found_by.as_deref(), Some("npm package-lock.json parser"), "lockfile identity is kept, never overwritten");
+        assert_eq!(express.license.as_deref(), Some("MIT"), "missing license is enriched from the SBOM");
+        let minimist5 = comps.iter().find(|c| c.name == "minimist" && c.version.as_deref() == Some("1.2.5")).unwrap();
+        assert_eq!(minimist5.found_by.as_deref(), Some("CycloneDX SBOM"));
+        assert!(!minimist5.direct, "SBOM-only components are not direct dependencies");
+        assert_eq!(minimist5.ecosystem, "npm");
+        let jinja = comps.iter().find(|c| c.name == "jinja2").unwrap();
+        assert_eq!(jinja.ecosystem, "pypi", "the purl decides the ecosystem");
+        assert_eq!(jinja.found_by.as_deref(), Some("CycloneDX SBOM"));
+        let vendored = comps.iter().find(|c| c.name == "vendored").unwrap();
+        assert_eq!(vendored.ecosystem, "generic", "SPDX package without purl is generic");
+        assert_eq!(vendored.found_by.as_deref(), Some("SPDX SBOM"));
+        let minimist8 = comps.iter().find(|c| c.name == "minimist" && c.version.as_deref() == Some("1.2.8")).unwrap();
+        assert_eq!(minimist8.found_by.as_deref(), Some("npm package-lock.json parser"), "a different version of the same name stays a separate component");
+    }
+
+    /// No SBOM files in the tree → the inventory document is returned
+    /// byte-for-byte unchanged and nothing is reported.
+    #[test]
+    fn merge_standalone_sboms_without_files_keeps_document_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = r#"{"bomFormat":"CycloneDX","components":[]}"#;
+        let project = Project { id: "p1".into(), name: "t".into(), ..Default::default() };
+        let (merged, s) = merge_standalone_sboms(&project, dir.path(), current).unwrap();
+        assert_eq!(merged, current);
+        assert_eq!((s.files, s.added, s.enriched), (0, 0, 0));
+    }
+
+    /// A very large candidate file is refused by the size limit even when its
+    /// content would parse; the rest of the tree is still ingested.
+    #[test]
+    fn merge_standalone_sboms_skips_oversized_files_with_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("huge.cdx.json"), format!(r#"{{"bomFormat":"CycloneDX","components":[],"pad":"{}"}}"#, "x".repeat(4096))).unwrap();
+        std::fs::write(root.join("small.cdx.json"), r#"{"bomFormat":"CycloneDX","components":[{"type":"library","name":"a","version":"1.0.0"}]}"#).unwrap();
+        let project = Project { id: "p1".into(), name: "t".into(), ..Default::default() };
+        // tiny limit stands in for the 10 MB production constant
+        let files = find_sbom_files(root);
+        assert_eq!(files.len(), 2);
+        let mut added = 0;
+        let mut warnings = Vec::new();
+        for f in &files {
+            match read_sbom_file(f, 1024) {
+                Ok(content) => {
+                    let parsed = sbom::parse_sbom(&content, "p1").unwrap();
+                    added += parsed.components.len();
+                }
+                Err(w) => warnings.push(w),
+            }
+        }
+        assert_eq!(added, 1, "only the small file is ingested");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("huge.cdx.json") && warnings[0].contains("size limit"), "unexpected: {warnings:?}");
+    }
+
+    /// End-to-end: a project with a lockfile and a standalone CycloneDX SBOM.
+    /// SBOM-only components enter the inventory (deduped against the lockfile
+    /// by ecosystem+name+version) and the stored SBOM — the document the
+    /// OSV-Scanner and Grype engines are fed — carries their purls.
+    #[tokio::test]
+    async fn local_scan_ingests_standalone_sbom_into_inventory_and_engine_feed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let root = dir.path().join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("package-lock.json"), r#"{"name":"app","lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/minimist":{"version":"1.2.8"}}}"#).unwrap();
+        std::fs::write(root.join("sbom.cdx.json"), r#"{"bomFormat":"CycloneDX","specVersion":"1.4","components":[
+            {"type":"library","name":"minimist","version":"1.2.8","purl":"pkg:npm/minimist@1.2.8"},
+            {"type":"library","name":"minimist","version":"1.2.5","purl":"pkg:npm/minimist@1.2.5"},
+            {"type":"library","name":"jinja2","version":"3.1.2","purl":"pkg:pypi/jinja2@3.1.2"},
+            {"type":"library","name":"requests","version":"2.31.0","purl":"pkg:pypi/requests@2.31.0"}
+        ]}"#).unwrap();
+        let p = project(&db, &NewProject {
+            name: "with-sbom".into(), source_type: "local".into(),
+            local_path: Some(root.to_string_lossy().to_string()), ..Default::default()
+        });
+        let run = run_scan(&db, &p.id, &ScanRequest { trigger: "test".into(), use_network: false }).await.unwrap();
+        assert_eq!(run.status, "ok");
+        assert_eq!(run.components, 4, "lockfile minimist@1.2.8 + SBOM-only minimist@1.2.5, jinja2, requests (1.2.8 dedups onto the lockfile comp)");
+        let rows: Vec<(String, Option<String>, Option<String>, i64)> = {
+            let c = db.lock();
+            let mut stmt = c.prepare("SELECT name, version, found_by, direct FROM components WHERE project_id = ?1 ORDER BY name, version").unwrap();
+            stmt.query_map(params![p.id], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?, r.get(3)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        let sbom_only = |name: &str, ver: &str| rows.iter().find(|(n, v, _, _)| n == name && v.as_deref() == Some(ver)).unwrap();
+        let (_, _, found_by, direct) = sbom_only("minimist", "1.2.5");
+        assert_eq!(found_by.as_deref(), Some("CycloneDX SBOM"), "SBOM-only component carries the SBOM label: {rows:?}");
+        assert_eq!(*direct, 0, "SBOM-only components are recorded with direct=0");
+        let (_, _, found_by_lock, _) = sbom_only("minimist", "1.2.8");
+        assert_eq!(found_by_lock.as_deref(), Some("npm package-lock.json parser"), "the lockfile component keeps its found_by");
+        // engine feed: the stored SBOM (what OSV-Scanner --sbom / Grype read) contains the SBOM-only purls
+        let (text, count, generated_by, _) = crate::projects::get_sbom(&db, &p.id).unwrap().unwrap();
+        assert_eq!(count, 4);
+        assert!(text.contains("pkg:pypi/jinja2@3.1.2") && text.contains("pkg:pypi/requests@2.31.0") && text.contains("pkg:npm/minimist@1.2.5"), "engine feed must carry SBOM-only purls");
+        assert_eq!(generated_by.as_deref(), Some("ephemora-manifests"));
+        // the scan reported the ingestion as its own engine outcome
+        let sbom_files = run.engines.iter().find(|e| e.engine == "sbom-files").expect("sbom-files engine outcome recorded");
+        assert_eq!(sbom_files.status, "ok");
+        assert!(sbom_files.detail.contains("3 new components"), "unexpected detail: {}", sbom_files.detail);
+    }
+
+    /// An invalid candidate file never breaks the scan: it is reported as a
+    /// warning on the sbom-files engine outcome and the rest is ingested.
+    #[tokio::test]
+    async fn local_scan_survives_invalid_sbom_file_with_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let root = dir.path().join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("package-lock.json"), r#"{"name":"app","lockfileVersion":3,"packages":{"node_modules/lodash":{"version":"4.17.20"}}}"#).unwrap();
+        std::fs::write(root.join("broken.cdx.json"), "{ this is not json").unwrap();
+        std::fs::write(root.join("foreign.cdx.json"), r#"{"not":"an sbom"}"#).unwrap();
+        std::fs::write(root.join("good.cdx.json"), r#"{"bomFormat":"CycloneDX","components":[{"type":"library","name":"jinja2","version":"3.1.2","purl":"pkg:pypi/jinja2@3.1.2"}]}"#).unwrap();
+        let p = project(&db, &NewProject {
+            name: "broken-sbom".into(), source_type: "local".into(),
+            local_path: Some(root.to_string_lossy().to_string()), ..Default::default()
+        });
+        let run = run_scan(&db, &p.id, &ScanRequest { trigger: "test".into(), use_network: false }).await.unwrap();
+        assert_eq!(run.status, "ok", "parse errors are warnings, never a scan failure");
+        assert_eq!(run.components, 2, "lockfile comp + the one valid SBOM component");
+        let sbom_files = run.engines.iter().find(|e| e.engine == "sbom-files").expect("sbom-files engine outcome recorded");
+        assert_eq!(sbom_files.status, "partial");
+        assert!(sbom_files.detail.contains("broken.cdx.json"), "warning names the broken file: {}", sbom_files.detail);
+        assert!(sbom_files.detail.contains("foreign.cdx.json"), "warning names the foreign file: {}", sbom_files.detail);
     }
 }

@@ -141,7 +141,7 @@ cargo build -p ephemora-core --bin trace --release
 | Group | Details |
 | --- | --- |
 | **Scan engines** | Optional external: `syft` (SBOM), `grype`, `trivy`, `osv-scanner` — detected automatically; plus a built-in lockfile advisory engine that needs no external tools. See [docs/SCANNERS.md](docs/SCANNERS.md). |
-| **SBOM formats** | Import CycloneDX JSON and SPDX JSON; export CycloneDX, SPDX, VEX or raw; a recorded SBOM per scan. |
+| **SBOM formats** | Import CycloneDX JSON and SPDX JSON; standalone SBOM files in a project tree (`*.cdx.json`, `*.spdx.json`) are ingested as inventory during scans; export CycloneDX, SPDX, VEX or raw; a recorded SBOM per scan. |
 | **Intelligence feeds** | NVD CVE 2.0, CISA KEV, FIRST EPSS, OSV package advisories, GitHub Security Advisories, NVD vendor advisories, exploit intelligence (CISA VEX / NVD exploit references), patch & version updates. |
 | **Lockfile fixers** | npm, PyPI, Cargo, Go, Composer, .NET, Ruby, Maven — one-click with preview; other formats get the exact manual command. |
 | **AI assistants** | Any OpenAI-compatible endpoint — local (Ollama, LM Studio, llama.cpp, vLLM) or cloud (OpenAI, Groq, …); plus a built-in read-only MCP server. |

@@ -83,6 +83,7 @@ go install github.com/google/osv-scanner/v2/cmd/osv-scanner@latest
 - **Recorded**: the last scan's SBOM is stored (`sboms` table) and downloadable from the project's **SBOM** tab or `GET /api/projects/{id}/sbom`.
 - **Export formats**: `cyclonedx` (JSON), `spdx` (JSON), `vex` (OpenVEX-style statements for findings), `raw` (original scanner output).
 - **Import**: add a project of type `sbom` with a CycloneDX JSON or SPDX JSON file (`trace project add <name> --type sbom --sbom file.json --scan`). The project is inventoried from the file and matched with the local advisory data; grype/osv-scanner can scan the SBOM directly, trivy is skipped for imported SBOMs.
+- **SBOM files inside a project as inventory source (CycloneDX/SPDX)**: a local/git project scan also picks up standalone SBOM files in the tree (`*.cdx.json`, `*.spdx.json`, up to 10 MB each). Content is validated before use (`bomFormat: "CycloneDX"` resp. `spdxVersion` — the extension alone is never trusted; symlinks are never followed); components are merged into the inventory by ecosystem+name+version (existing lockfile components are kept, missing purl/license/cpe are enriched, new components are recorded with `direct=0` and found by `CycloneDX SBOM` / `SPDX SBOM`) and reach OSV-Scanner/Grype through the same generated SBOM. An unparseable candidate file is reported as a warning on the `sbom-files` engine outcome and never aborts the scan.
 
 ## Advisory data used for correlation
 
