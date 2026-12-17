@@ -22,3 +22,6 @@
 .idea/
 .vscode/
 *.iml
+
+# internal working documents (not part of the public repo)
+/marketing/
