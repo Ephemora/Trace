@@ -15,7 +15,6 @@ use std::sync::Arc;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
-use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_notification::NotificationExt as _;
 // tauri-plugin-opener is initialized below for the webview's JS `open_url`
 // command, which enforces the plugin scope. No Rust code calls the unchecked
@@ -331,14 +330,11 @@ fn shell_platform() -> Value {
     json!({"os": std::env::consts::OS, "arch": std::env::consts::ARCH, "version": env!("CARGO_PKG_VERSION")})
 }
 
-#[derive(Deserialize)]
-struct AutostartReq { enabled: bool }
-
-/// Background-monitoring settings (autostart at login + launch agent on macOS).
+/// Background-monitoring settings (tray-on-close behaviour + pause state).
 #[tauri::command]
 fn shell_background_get(db_state: State<'_, Arc<Shell>>) -> Value {
     let db = &db_state.db;
-    json!({"keep_running_on_close": db.setting_bool("keep_running_on_close", true), "launch_at_login": db.setting_bool("launch_agent", false), "paused": db.setting_bool("service_paused", false), "installed": true})
+    json!({"keep_running_on_close": db.setting_bool("keep_running_on_close", true), "paused": db.setting_bool("service_paused", false), "installed": true})
 }
 
 /// Toggle "Keep monitoring in the background": when off, closing the window
@@ -349,86 +345,6 @@ fn shell_keep_running_set(db_state: State<'_, Arc<Shell>>, enabled: bool) -> Res
     let _ = db.set_setting("keep_running_on_close", &json!(enabled));
     db_state.engine.refresh_status();
     Ok(json!({"keep_running_on_close": enabled}))
-}
-
-#[tauri::command]
-fn shell_background_set(app: AppHandle, db_state: State<'_, Arc<Shell>>, enabled: bool) -> Result<Value, String> {
-    let db = &db_state.db;
-    let _ = db.set_setting("launch_agent", &json!(enabled));
-    #[cfg(target_os = "macos")]
-    {
-        let _ = launch_agent::set_enabled(enabled);
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let launcher = app.autolaunch();
-        if enabled { launcher.enable().map_err(|e| e.to_string())?; } else { launcher.disable().map_err(|e| e.to_string())?; }
-    }
-    db_state.engine.refresh_status();
-    Ok(json!({"launch_at_login": enabled}))
-}
-
-/// macOS LaunchAgent: keeps EPHEMORA TRACE (background engine + tray) running
-/// without the dashboard window. Equivalent to autostart at login.
-#[cfg(target_os = "macos")]
-mod launch_agent {
-    use std::path::PathBuf;
-    fn plist_path() -> Option<PathBuf> {
-        let home = std::env::var("HOME").ok()?;
-        Some(PathBuf::from(home).join("Library/LaunchAgents/com.ephemora.trace.plist"))
-    }
-    fn exe() -> Option<String> { std::env::current_exe().ok().map(|p| p.to_string_lossy().to_string()) }
-    /// Escape XML special characters so a path containing `&`, `<`, `>` or
-    /// quotes cannot break (or redefine) the plist structure.
-    fn xml_escape(s: &str) -> String {
-        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\"', "&quot;").replace('\'', "&apos;")
-    }
-    pub fn set_enabled(enabled: bool) -> Result<(), String> {
-        let Some(path) = plist_path() else { return Ok(()) };
-        if enabled {
-            let exe = exe().ok_or("cannot resolve executable")?;
-            let plist = format!(r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>com.ephemora.trace</string>
-  <key>ProgramArguments</key><array><string>{}</string><string>--minimized</string></array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
-  <key>ProcessType</key><string>Interactive</string>
-</dict></plist>
-"#, xml_escape(&exe));
-            std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-            // Remove a pre-existing entry first so a planted symlink cannot
-            // redirect the write, then create the file owner-writable only.
-            let _ = std::fs::remove_file(&path);
-            std::fs::write(&path, plist).map_err(|e| e.to_string())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
-            }
-            let uid = String::from_utf8_lossy(&std::process::Command::new("id").arg("-u").output().map_err(|e| e.to_string())?.stdout).trim().to_string();
-            let _ = std::process::Command::new("launchctl").args(["bootout", &format!("gui/{uid}/com.ephemora.trace")]).output();
-            let _ = std::process::Command::new("launchctl").args(["bootstrap", &format!("gui/{uid}"), &path.to_string_lossy()]).output();
-        } else {
-            let uid = String::from_utf8_lossy(&std::process::Command::new("id").arg("-u").output().map_err(|e| e.to_string())?.stdout).trim().to_string();
-            let _ = std::process::Command::new("launchctl").args(["bootout", &format!("gui/{uid}/com.ephemora.trace")]).output();
-            let _ = std::fs::remove_file(&path);
-        }
-        Ok(())
-    }
-}
-#[tauri::command]
-fn shell_autostart_get(app: AppHandle) -> Value {
-    let launcher = app.autolaunch();
-    json!({"enabled": launcher.is_enabled().unwrap_or(false), "managed": "tauri-autostart"})
-}
-#[tauri::command]
-fn shell_autostart_set(app: AppHandle, req: AutostartReq) -> Result<Value, String> {
-    let launcher = app.autolaunch();
-    let r = if req.enabled { launcher.enable() } else { launcher.disable() };
-    r.map_err(|e| e.to_string())?;
-    Ok(json!({"enabled": req.enabled}))
 }
 
 #[tauri::command]
@@ -455,12 +371,7 @@ fn shell_meta(state: State<'_, Arc<Shell>>) -> Value {
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "data_dir": state.db.get_setting("data_dir"),
-        "launch_agent": launch_agent_setting(&state.db),
     })
-}
-
-fn launch_agent_setting(db: &Db) -> bool {
-    db.setting_bool("launch_agent", false)
 }
 
 /// Re-render the tray from whatever engine owns the database (this process or
@@ -518,7 +429,6 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--minimized"])))
         .manage(shell.clone())
         .on_window_event(|window, ev| {
             if let WindowEvent::CloseRequested { api, .. } = ev {
@@ -541,7 +451,7 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![shell_tools, shell_platform, shell_autostart_get, shell_autostart_set, shell_notify_test, shell_window, shell_meta, shell_background_get, shell_background_set, shell_keep_running_set])
+        .invoke_handler(tauri::generate_handler![shell_tools, shell_platform, shell_notify_test, shell_window, shell_meta, shell_background_get, shell_keep_running_set])
         .setup(move |app| {
             let handle = app.handle().clone();
             // pick a free port on loopback for the local API
@@ -584,11 +494,7 @@ pub fn run() {
                 wb = wb.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
             }
             let main_win = wb.build()?;
-            // show the window unless started minimized at login
-            let args: Vec<String> = std::env::args().collect();
-            if !args.iter().any(|a| a == "--minimized") {
-                let _ = main_win.show();
-            }
+            let _ = main_win.show();
             let _ = shell.port;
             Ok(())
         })

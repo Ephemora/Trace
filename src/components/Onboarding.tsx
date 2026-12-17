@@ -95,7 +95,7 @@ const TEXTS: Record<Lang, TourCopy> = {
       },
       {
         title: "Keep watching in the background?",
-        body: "With the background service, feeds and watchlists keep running while the window is closed — and EPHEMORA TRACE starts automatically at login. Your choice, changeable anytime.",
+        body: "With the background service, feeds and watchlists keep running while the window is closed — the engine lives in the menu bar / system tray. Your choice, changeable anytime.",
         bullets: [],
       },
       {
@@ -128,12 +128,12 @@ const TEXTS: Record<Lang, TourCopy> = {
     ],
     aiNote: "Nothing is sent until you enable it and press Send.",
     bg: {
-      yes: "Yes, start at login",
+      yes: "Yes, keep it running",
       no: "No, only when I open it",
       later: "Decide later",
       laterNote: "Nothing changed — you can enable the background service anytime in Settings → Background.",
-      savedOn: "Saved — the background service starts with your login. Change it anytime in Settings → Background.",
-      savedOff: "Saved — monitoring runs only while the app is open. You can enable the background service anytime in Settings → Background.",
+      savedOn: "Saved — when you close the window, the engine keeps running in the menu bar. Change it anytime in Settings → Background.",
+      savedOff: "Saved — closing the window stops the engine. You can enable the background service anytime in Settings → Background.",
       failed: "Could not save — you can set this later in Settings → Background.",
       browserHint: "Available in the desktop app — set it later in Settings → Background.",
     },
@@ -178,7 +178,7 @@ const TEXTS: Record<Lang, TourCopy> = {
       },
       {
         title: "Im Hintergrund weiter überwachen?",
-        body: "Mit dem Hintergrunddienst laufen Feeds und Watchlists weiter, auch wenn das Fenster geschlossen ist — und EPHEMORA TRACE startet automatisch beim Login. Deine Entscheidung, jederzeit änderbar.",
+        body: "Mit dem Hintergrunddienst laufen Feeds und Watchlists weiter, auch wenn das Fenster geschlossen ist — die Engine lebt in der Menüleiste / im Tray. Deine Entscheidung, jederzeit änderbar.",
         bullets: [],
       },
       {
@@ -211,12 +211,12 @@ const TEXTS: Record<Lang, TourCopy> = {
     ],
     aiNote: "Nichts wird gesendet, bis du es aktivierst und Send drückst.",
     bg: {
-      yes: "Ja, automatisch starten",
+      yes: "Ja, im Hintergrund behalten",
       no: "Nein, nur wenn ich es öffne",
       later: "Später entscheiden",
       laterNote: "Nichts geändert — du kannst den Hintergrunddienst jederzeit unter Einstellungen → Hintergrund aktivieren.",
-      savedOn: "Gespeichert — der Hintergrunddienst startet mit deinem Login. Jederzeit änderbar unter Einstellungen → Hintergrund.",
-      savedOff: "Gespeichert — die Überwachung läuft, solange die App offen ist. Du kannst den Hintergrunddienst jederzeit unter Einstellungen → Hintergrund aktivieren.",
+      savedOn: "Gespeichert — beim Schließen des Fensters läuft die Engine in der Menüleiste weiter. Jederzeit änderbar unter Einstellungen → Hintergrund.",
+      savedOff: "Gespeichert — beim Schließen des Fensters wird alles beendet. Du kannst den Hintergrunddienst jederzeit unter Einstellungen → Hintergrund aktivieren.",
       failed: "Konnte nicht gespeichert werden — du kannst das später unter Einstellungen → Hintergrund einstellen.",
       browserHint: "Verfügbar in der Desktop-App — später einstellbar unter Einstellungen → Hintergrund.",
     },
@@ -261,7 +261,7 @@ const TEXTS: Record<Lang, TourCopy> = {
       },
       {
         title: "バックグラウンドで監視を続けますか?",
-        body: "バックグラウンドサービスがあれば、ウィンドウを閉じてもフィードとウォッチリストが動き続け、EPHEMORA TRACEはログイン時に自動起動します。自分で決めて、いつでも変更できます。",
+        body: "バックグラウンドサービスがあれば、ウィンドウを閉じてもフィードとウォッチリストが動き続けます — エンジンはメニューバー/トレイに常駐します。自分で決めて、いつでも変更できます。",
         bullets: [],
       },
       {
@@ -294,12 +294,12 @@ const TEXTS: Record<Lang, TourCopy> = {
     ],
     aiNote: "有効化して「送信」を押すまで、何も送信されません。",
     bg: {
-      yes: "はい、ログイン時に開始",
+      yes: "はい、バックグラウンドで継続",
       no: "いいえ、開いたときだけ",
       later: "後で決める",
       laterNote: "変更はありません — バックグラウンドサービスは設定 → バックグラウンドでいつでも有効化できます。",
-      savedOn: "保存しました — バックグラウンドサービスはログイン時に開始します。設定 → バックグラウンドでいつでも変更できます。",
-      savedOff: "保存しました — 監視はアプリが開いている間のみ実行されます。バックグラウンドサービスは設定 → バックグラウンドでいつでも有効化できます。",
+      savedOn: "保存しました — ウィンドウを閉じてもエンジンはメニューバーで動き続けます。設定 → バックグラウンドでいつでも変更できます。",
+      savedOff: "保存しました — ウィンドウを閉じるとすべて停止します。設定 → バックグラウンドでいつでも有効化できます。",
       failed: "保存できませんでした — 後で設定 → バックグラウンドで設定できます。",
       browserHint: "デスクトップアプリで利用できます — 後で設定 → バックグラウンドで設定してください。",
     },
@@ -507,7 +507,7 @@ export function Onboarding() {
     if (!open || step !== BG_STEP || bgChoice !== "unset" || bgBusy) return;
     if (!inShell) return;
     shellOrNull("shell_background_get").then((b) => {
-      if (b?.launch_at_login) setBgChoice("yes");
+      if (b?.keep_running_on_close === false) setBgChoice("no");
     }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, step]);
@@ -516,7 +516,7 @@ export function Onboarding() {
   const setBackground = async (enabled: boolean) => {
     setBgBusy(true);
     setBgError(false);
-    const r = await shellOrNull("shell_background_set", { enabled });
+    const r = await shellOrNull("shell_keep_running_set", { enabled });
     setBgBusy(false);
     if (r === null) { setBgError(true); return; }
     setBgChoice(enabled ? "yes" : "no");

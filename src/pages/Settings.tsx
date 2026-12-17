@@ -559,21 +559,14 @@ function EpssThresholdField({ value, onSave }: { value: number; onSave: (v: numb
 function BackgroundTab() {
   const { toast, refreshStatus, status } = useStore();
   const { t } = useI18n();
-  const [autoStart, setAutoStart] = useState(false);
   const [info, setInfo] = useState<any>(null);
   const inShell = isShell();
   const { data: meta } = useAsync(async () => (await shellOrNull("shell_meta")) ?? null, [], { tick: false });
   useEffect(() => {
     if (!inShell) return;
-    Promise.all([shellOrNull("shell_autostart_get"), shellOrNull("shell_background_get")]).then(([a, b]) => { const en = a?.enabled ?? b?.launch_at_login ?? false; setAutoStart(!!en); setInfo(b); }).catch(() => {});
+    shellOrNull("shell_background_get").then((b) => setInfo(b)).catch(() => {});
   }, [inShell]);
 
-  const toggleAutostart = async (v: boolean) => {
-    setAutoStart(v);
-    const r = await shellOrNull("shell_background_set", { enabled: v });
-    if (r === null) { setAutoStart(!v); toast(t("set.bg.toastLoginFail"), "error"); return; }
-    toast(v ? t("set.bg.toastLoginOn") : t("set.bg.toastLoginOff"), "ok");
-  };
   const toggleKeepRunning = async (v: boolean) => {
     setInfo((prev: any) => ({ ...(prev ?? {}), keep_running_on_close: v }));
     const r = await shellOrNull("shell_keep_running_set", { enabled: v });
@@ -587,9 +580,6 @@ function BackgroundTab() {
       {!inShell ? <div className="banner info" style={{ marginTop: 0 }}><Terminal size={15} /><span>{t("set.bg.browserBanner", { cmd: "trace serve" })}</span></div> : null}
       <SettingRow icon={<Power size={15} />} title={t("set.bg.keepRunning")} desc={t("set.bg.keepRunningDesc")}>
         <Switch checked={info?.keep_running_on_close !== false} disabled={!inShell} onChange={toggleKeepRunning} label={t("set.bg.switchKeep")} />
-      </SettingRow>
-      <SettingRow icon={<Monitor size={15} />} title={t("set.bg.startLogin")} desc={t("set.bg.startLoginDesc")}>
-        <Switch checked={autoStart} disabled={!inShell} onChange={toggleAutostart} label={t("set.bg.switchLogin")} />
       </SettingRow>
       <SettingRow icon={<Clock size={15} />} title={t("set.bg.pause")} desc={t("set.bg.pauseDesc")}>
         <Switch checked={!!status?.paused} onChange={togglePause} label={t("set.bg.switchPause")} />

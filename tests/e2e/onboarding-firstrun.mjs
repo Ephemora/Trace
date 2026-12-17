@@ -32,7 +32,7 @@ check('step counter says 4 of 7', /4\s*(of|von)\s*7/i.test(await p.locator('.mod
 await p.screenshot({ path: SHOTS + '/onb-2-background.png' });
 
 // 3. The three choices; write buttons are disabled outside the shell
-const yesBtn = p.locator('.modal-body button', { hasText: /Yes, start|Ja, automatisch/ });
+const yesBtn = p.locator('.modal-body button', { hasText: /Yes, keep|Ja, im Hintergrund/ });
 const noBtn = p.locator('.modal-body button', { hasText: /No, only|Nein, nur/ });
 const laterBtn = p.locator('.modal-body button', { hasText: /Decide later|Später entscheiden/ });
 check('all three choices present', (await yesBtn.count()) === 1 && (await noBtn.count()) === 1 && (await laterBtn.count()) === 1);

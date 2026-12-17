@@ -242,7 +242,6 @@ pub fn router(state: AppState) -> Router {
         .route("/update-check", get(update_check))
         .route("/engine/tick", post(engine_tick))
         .route("/engine/check", post(engine_check))
-        .route("/system/launch-agent", get(launch_agent_status))
         // reports
         .route("/reports/{scope}/{format}", get(report_export));
     let cors = CorsLayer::new()
@@ -903,10 +902,6 @@ async fn engine_check(State(st): State<AppState>) -> ApiResult {
     }
 }
 
-async fn launch_agent_status() -> ApiResult {
-    // Handled by the desktop shell; the API reports availability generically.
-    ok(json!({"managed_by": "desktop app (Settings → Background service)"}))
-}
 
 // ---------------- feed & cves ----------------
 

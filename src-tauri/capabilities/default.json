@@ -12,7 +12,6 @@
     "dialog:default",
     "opener:allow-open-url",
     "opener:allow-default-urls",
-    "notification:default",
-    "autostart:default"
+    "notification:default"
   ]
 }
