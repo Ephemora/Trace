@@ -7,7 +7,7 @@ use anyhow::{anyhow, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-pub const FINDING_SELECT: &str = "SELECT f.id, f.project_id, p.name, f.component_id, c.name, c.version, c.ecosystem, f.cve_id, f.vuln_id, f.engine, f.severity, f.score, f.epss, f.kev, f.status, f.fix_versions, f.fix_state, f.workaround, f.priority, f.notes, f.matched_rule, f.vendor_resolved, f.first_seen, f.last_seen, f.status_changed_at, f.resolved_at, f.verified_at, f.resolved_in_scan, f.verified_in_scan, cv.title, cv.summary, c.latest_version
+pub const FINDING_SELECT: &str = "SELECT f.id, f.project_id, p.name, f.component_id, c.name, c.version, c.ecosystem, f.cve_id, f.vuln_id, f.engine, f.severity, f.score, f.epss, f.kev, f.status, f.fix_versions, f.fix_state, f.workaround, f.priority, f.notes, f.matched_rule, f.vendor_resolved, f.first_seen, f.last_seen, f.status_changed_at, f.resolved_at, f.verified_at, f.resolved_in_scan, f.verified_in_scan, cv.title, cv.summary, c.latest_version, f.aliases
   FROM findings f JOIN projects p ON p.id = f.project_id JOIN components c ON c.id = f.component_id LEFT JOIN cves cv ON cv.id = COALESCE(f.cve_id, f.vuln_id)";
 
 pub fn finding_from_row(r: &rusqlite::Row) -> rusqlite::Result<Finding> {
@@ -21,6 +21,7 @@ pub fn finding_from_row(r: &rusqlite::Row) -> rusqlite::Result<Finding> {
         matched_rule: r.get::<_, Option<String>>(20)?.filter(|s| !s.is_empty()), vendor_resolved: r.get(21)?, first_seen: r.get(22)?, last_seen: r.get(23)?,
         status_changed_at: r.get(24)?, resolved_at: r.get(25)?, verified_at: r.get(26)?, resolved_in_scan: r.get(27)?, verified_in_scan: r.get(28)?,
         cve_title: r.get(29)?, cve_summary: r.get(30)?, component_latest: r.get(31)?, task_id: None,
+        aliases: json_vec(r.get(32)?),
     })
 }
 

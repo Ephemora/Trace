@@ -106,6 +106,11 @@ pub fn parse(v: &Value) -> Vec<GrypeMatch> {
         let constraint = md.pointer("/found/versionConstraint").and_then(|s| s.as_str());
         let cve_list: Vec<String> = vuln.get("relatedVulnerabilities").and_then(|r| r.as_array()).map(|a| a.iter().filter_map(|r| r.get("id").and_then(|i| i.as_str()).filter(|i| i.starts_with("CVE-")).map(|s| s.to_string())).collect()).unwrap_or_default();
         let cve_id = if vuln_id.starts_with("CVE-") { Some(vuln_id.clone()) } else { cve_list.into_iter().find(|c| !c.is_empty()) };
+        // Alias set asserted by grype for this match: every related vulnerability
+        // id plus the native id when it is not itself the canonical CVE. These
+        // identifiers never drive the cross-engine merge (see
+        // `scan::dedupe_correlated`); they are stored on the finding for display.
+        let related_ids: Vec<String> = vuln.get("relatedVulnerabilities").and_then(|r| r.as_array()).map(|a| a.iter().filter_map(|r| r.get("id").and_then(|i| i.as_str()).map(|s| s.to_string())).collect()).unwrap_or_default();
         let mut fixes: Vec<String> = vuln.pointer("/fix/versions").and_then(|f| f.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
         if let Some(s) = &fix_suggested { if !fixes.contains(s) { fixes.push(s.clone()); } }
         let severity = crate::models::severity_from_label(vuln.get("severity").and_then(|s| s.as_str()).unwrap_or("")).to_string();
@@ -125,7 +130,12 @@ pub fn parse(v: &Value) -> Vec<GrypeMatch> {
             engine: ENGINE_GRYPE.into(),
             vuln_id: vuln_id.clone(),
             cve_id: cve_id.clone(),
-            aliases: if vuln_id != cve_id.clone().unwrap_or_default() && !vuln_id.starts_with("CVE-") { vec![vuln_id.clone()] } else { vec![] },
+            aliases: {
+                let mut al: Vec<String> = Vec::new();
+                for id in related_ids { if Some(&id) != cve_id.as_ref() && !al.contains(&id) { al.push(id); } }
+                if !vuln_id.starts_with("CVE-") && Some(&vuln_id) != cve_id.as_ref() && !al.contains(&vuln_id) { al.push(vuln_id.clone()); }
+                al
+            },
             severity,
             score,
             epss,
@@ -173,11 +183,18 @@ pub fn osv_to_raw(v: &Value, pkg: &Value) -> Option<RawFinding> {
         }
     }
     let cve = parsed.cve.clone();
+    // Alias set asserted by the OSV record: every id listed in `aliases` plus
+    // the record's own id, minus the asserted canonical CVE. Different
+    // advisories can cross-list each other's ids; the aliases never drive the
+    // cross-engine merge (see `scan::dedupe_correlated`).
+    let mut aliases: Vec<String> = Vec::new();
+    for a in &parsed.aliases { if Some(a) != cve.as_ref() && !aliases.contains(a) { aliases.push(a.clone()); } }
+    if parsed.id != cve.clone().unwrap_or_default() && !aliases.contains(&parsed.id) { aliases.push(parsed.id.clone()); }
     Some(RawFinding {
         engine: super::ENGINE_OSV.into(),
         vuln_id: parsed.id.clone(),
         cve_id: cve.clone(),
-        aliases: if cve.is_none() { vec![] } else { vec![parsed.id.clone()] },
+        aliases,
         severity: parsed.severity.clone(),
         score: parsed.score,
         epss: None,

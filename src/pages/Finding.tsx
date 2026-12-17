@@ -150,7 +150,8 @@ export function FindingPage({ id }: { id: string }) {
             {f.kev ? <KevTag /> : null}
             {f.score != null ? <Score score={f.score} /> : null}
             {f.epss != null ? <Chip mono outline title={t("fd.epssTitle")}>EPSS {pct(f.epss, 1)}</Chip> : null}
-            <span className="mono" style={{ fontSize: 13, fontWeight: 500 }}>{f.cve_id ?? f.vuln_id}</span>
+            <span className="mono" style={{ fontSize: 13, fontWeight: 500 }} title={f.aliases?.length ? `${t("fd.kAliases")}: ${f.aliases.join(", ")}` : undefined}>{f.cve_id ?? f.vuln_id}</span>
+            {f.aliases?.length ? <span style={{ fontSize: 11.5, color: "var(--ink-3)" }}>· {f.aliases.join(", ")}</span> : null}
           </div>
           <h1 className="dossier-title" style={{ margin: 0 }}>{title}</h1>
           <div className="row wrap gap-8" style={{ marginTop: 10, fontSize: 13, color: "var(--ink-3)" }}>
@@ -363,6 +364,7 @@ export function FindingPage({ id }: { id: string }) {
             <dl className="kv" style={{ gridTemplateColumns: "96px 1fr", fontSize: 12.5 }}>
               <dt>{t("fd.kFinding")}</dt><dd className="mono" style={{ fontSize: 11.5 }}>{f.id}</dd>
               <dt>{t("fd.kScanner")}</dt><dd>{f.engine}{f.matched_rule ? <div className="faint mono" style={{ fontSize: 11 }}>{f.matched_rule}</div> : null}</dd>
+              {f.aliases?.length ? <><dt>{t("fd.kAliases")}</dt><dd className="mono" style={{ fontSize: 11.5 }}>{f.aliases.join(", ")}</dd></> : null}
               <dt>{t("fd.kProject")}</dt><dd><button className="btn xs ghost" style={{ padding: 0, height: "auto" }} onClick={() => navigate(`/assets/${f.project_id}`)}>{f.project_name}</button></dd>
               <dt>{t("fd.kComponent")}</dt><dd className="mono" style={{ fontSize: 12 }}>{f.component_name} {f.component_version ?? ""}</dd>
               <dt>{t("fd.kEcosystem")}</dt><dd>{ecosystemLabel(f.ecosystem)}</dd>

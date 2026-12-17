@@ -303,7 +303,13 @@ fn paint(code: &str, s: &str, color: bool) -> String {
 }
 
 fn sev_label(sev: &str, color: bool) -> String {
-    let s = format!("{:<8}", sev.to_uppercase());
+    // Presentation mapping: the stored `unknown` severity (advisories without
+    // a CVSS score, e.g. RUSTSEC "unmaintained") is shown as Informational.
+    // The table column is 8 characters wide, so list views use the short form
+    // "INFO"; detail views (`finding show`) print the full label via
+    // models::severity_display. The stored value is never rewritten.
+    let label = if sev == "unknown" || sev.is_empty() { "INFO" } else { sev };
+    let s = format!("{:<8}", label.to_uppercase());
     let code = match sev { "critical" => "1;97;41", "high" => "1;30;47", "medium" => "37;100", "low" => "90", _ => "2" };
     paint(code, &s, color)
 }
@@ -716,10 +722,12 @@ async fn run(cli: Cli) -> Result<()> {
                 let ev = evidence::load(&db, &f.id);
                 let events = findings::finding_events(&db, &f.id)?;
                 if json { println!("{}", serde_json::to_string_pretty(&serde_json::json!({"finding": f, "evidence": ev, "events": events}))?); } else {
-                    println!("{} {}  {}", sev_label(&f.severity, color), f.status.to_uppercase(), f.cve_id.clone().unwrap_or(f.vuln_id.clone()));
+                    println!("{} {}  {}", sev_label(&f.severity, color), f.status.to_uppercase(), f.canonical_id());
                     println!("  project      {} ({})", f.project_name, f.project_id);
                     println!("  component    {} {}", f.component_name, f.component_version.clone().unwrap_or_default());
+                    println!("  severity     {} (stored: {})", severity_display(&f.severity), f.severity);
                     println!("  engine       {}  ({})", f.engine, f.matched_rule.clone().unwrap_or_default());
+                    if !f.aliases.is_empty() { println!("  aliases      {}", f.aliases.join(", ")); }
                     println!("  fix          {} [{}]", f.fix_versions.join(", "), f.fix_state.clone().unwrap_or_default());
                     println!("  priority     {}", f.priority);
                     if let Some(n) = &f.notes { println!("  notes        {n}"); }
