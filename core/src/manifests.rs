@@ -8,6 +8,7 @@ use crate::scanners::sbom::purl_version;
 use crate::version::at_least;
 use anyhow::{anyhow, Result};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::Path;
 
 #[derive(Debug, Clone, Default)]
@@ -46,16 +47,32 @@ pub fn parse_manifest(path: &Path, content: &str) -> Result<Vec<ParsedPackage>> 
     }
 }
 
+// All entries lowercase: `is_manifest` lowercases the incoming filename, so
+// mixed-case entries ("Cargo.lock", "Gemfile.lock", …) could never match and
+// those ecosystems were silently skipped by find_manifests.
 pub const SUPPORTED_FILES: [&str; 17] = [
     "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
-    "requirements.txt", "poetry.lock", "pyproject.toml", "Pipfile.lock",
-    "Cargo.toml", "Cargo.lock", "go.mod", "go.sum", "pom.xml", "build.gradle", "build.gradle.kts",
-    "packages.lock.json", "Gemfile.lock",
+    "requirements.txt", "poetry.lock", "pyproject.toml", "pipfile.lock",
+    "cargo.toml", "cargo.lock", "go.mod", "go.sum", "pom.xml", "build.gradle", "build.gradle.kts",
+    "packages.lock.json", "gemfile.lock",
 ];
 
 pub fn is_manifest(fname: &str) -> bool {
     let f = fname.to_lowercase();
     SUPPORTED_FILES.contains(&f.as_str()) || f.ends_with(".csproj") || f == "composer.lock" || f == "directory.packages.props"
+}
+
+#[test]
+fn is_manifest_accepts_mixed_case_lockfiles() {
+    // Regression: cargo/pip/gem lockfiles were skipped because the allowlist
+    // mixed case while the input is lowercased.
+    assert!(is_manifest("Cargo.lock"));
+    assert!(is_manifest("Cargo.toml"));
+    assert!(is_manifest("Pipfile.lock"));
+    assert!(is_manifest("Gemfile.lock"));
+    assert!(is_manifest("cargo.lock"));
+    assert!(is_manifest("package-lock.json"));
+    assert!(!is_manifest("vite.config.ts"));
 }
 
 fn npm_purl(name: &str, version: &str) -> String {
@@ -84,8 +101,12 @@ fn parse_package_lock(content: &str) -> Vec<ParsedPackage> {
             idx.push((p.clone(), purl.clone()));
             if out.iter().any(|x: &ParsedPackage| x.purl.as_deref() == Some(purl.as_str())) { continue; }
             let direct = *p == format!("node_modules/{name}") && all_direct.iter().any(|d| d == &name);
+            // Keep the full package name including the npm scope: `@babel/core`
+            // must not become `core`. Stripping the scope made vulnerability
+            // matchers collide with unrelated unscoped packages (e.g. malware
+            // advisories published under the bare name).
             out.push(ParsedPackage {
-                name: name.split('/').last().unwrap_or(&name).to_string(),
+                name: name.clone(),
                 version: Some(version), ecosystem: "npm".into(), purl: Some(purl), direct,
                 found_by: Some("npm package-lock.json parser".into()), edges: Vec::new(),
             });
@@ -162,7 +183,9 @@ fn parse_yarn_lock(content: &str) -> Vec<ParsedPackage> {
                 let purl = npm_purl(name, ver);
                 if !out.iter().any(|x| x.purl.as_deref() == Some(purl.as_str())) {
                     out.push(ParsedPackage {
-                        name: name.split('/').last().unwrap_or(name).to_string(), version: Some(ver.to_string()), ecosystem: "npm".into(),
+                        // keep the npm scope: yarn keys are "@scope/name@range" and
+                        // rsplitn on '@' already left us with "@scope/name"
+                        name: name.clone(), version: Some(ver.to_string()), ecosystem: "npm".into(),
                         purl: Some(purl), direct: true, found_by: Some("yarn.lock parser".into()), edges: vec![],
                     });
                 }
@@ -191,7 +214,8 @@ fn parse_pnpm_lock(content: &str) -> Vec<ParsedPackage> {
             let name_clean = name.trim_start_matches('/');
             let purl = npm_purl(name_clean, ver);
             if !out.iter().any(|x: &ParsedPackage| x.purl.as_deref() == Some(purl.as_str())) {
-                out.push(ParsedPackage { name: name_clean.split('/').last().unwrap_or(name_clean).to_string(), version: Some(ver.to_string()), ecosystem: "npm".into(), purl: Some(purl), direct: true, found_by: Some("pnpm-lock.yaml parser".into()), edges: vec![] });
+                // keep the npm scope ("@scope/name") — see parse_package_lock
+                out.push(ParsedPackage { name: name_clean.to_string(), version: Some(ver.to_string()), ecosystem: "npm".into(), purl: Some(purl), direct: true, found_by: Some("pnpm-lock.yaml parser".into()), edges: vec![] });
             }
         }
     }
@@ -313,8 +337,7 @@ pub fn parse_cargo_lock(content: &str) -> Vec<ParsedPackage> {
         // workspace members have neither a registry nor a git source: they are not dependencies
         if !name.is_empty() && !version.is_empty() && source.starts_with("registry") {
             let purl = format!("pkg:cargo/{}@{}", name, version);
-            let edges = deps.iter().map(|d| { let p = d.split_whitespace().collect::<Vec<_>>(); format!("pkg:cargo/{}@{}", p.first().cloned().unwrap_or(""), p.get(1).cloned().unwrap_or("")) }).collect();
-            out.push(ParsedPackage { name: name.clone(), version: Some(version.clone()), ecosystem: "cargo".into(), purl: Some(purl), direct: false, found_by: Some("Cargo.lock parser".into()), edges });
+            out.push(ParsedPackage { name: name.clone(), version: Some(version.clone()), ecosystem: "cargo".into(), purl: Some(purl), direct: false, found_by: Some("Cargo.lock parser".into()), edges: deps.clone() });
         }
         name.clear(); version.clear(); source.clear(); deps.clear();
     };
@@ -344,13 +367,36 @@ pub fn parse_cargo_lock(content: &str) -> Vec<ParsedPackage> {
         if let Some(v) = t.strip_prefix("source = ") { source = v.trim().trim_matches('"').to_string(); }
     }
     flush(&mut out, &mut name, &mut version, &mut source, &mut deps);
-    // mark root direct dependencies
-    let root_deps: Vec<String> = content_direct_edges(&out);
-    for p in out.iter_mut() { if root_deps.contains(&p.purl.clone().unwrap_or_default()) { p.direct = true; } }
+    // Resolve dependency entries ("name", "name version", "name version source")
+    // to the purl of the crate version recorded in this same lockfile. Most
+    // entries carry only the name, so rely on the parsed packages; ambiguous
+    // names (multiple versions) resolve only when the entry pins a version.
+    let mut unique_by_name: HashMap<String, String> = HashMap::new();
+    let mut multi: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for p in &out {
+        match unique_by_name.get(p.name.as_str()) {
+            None => { unique_by_name.insert(p.name.clone(), p.purl.clone().unwrap_or_default()); }
+            Some(_) => { multi.insert(p.name.clone()); }
+        }
+    }
+    for p in out.iter_mut() {
+        let entries = std::mem::take(&mut p.edges);
+        for d in entries {
+            let parts = d.split_whitespace().collect::<Vec<_>>();
+            let (dn, dv) = (parts.first().copied().unwrap_or(""), parts.get(1).copied());
+            if dn.is_empty() { continue; }
+            let target = match dv {
+                Some(v) => Some(format!("pkg:cargo/{dn}@{v}")),
+                None => {
+                    if multi.contains(dn) { None }
+                    else { unique_by_name.get(dn).filter(|p| !p.is_empty()).cloned() }
+                }
+            };
+            if let Some(t) = target { p.edges.push(t); }
+        }
+    }
     out
 }
-
-fn content_direct_edges(_out: &[ParsedPackage]) -> Vec<String> { vec![] }
 
 fn parse_cargo_toml(content: &str) -> Vec<ParsedPackage> {
     let mut out = Vec::new();
@@ -363,7 +409,12 @@ fn parse_cargo_toml(content: &str) -> Vec<ParsedPackage> {
                 let k = k.trim().trim_matches('"');
                 let v = v.trim().trim_matches('"');
                 if v.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
-                    out.push(ParsedPackage { name: k.to_string(), version: Some(v.to_string()), ecosystem: "cargo".into(), purl: Some(format!("pkg:cargo/{k}@{v}")), direct: true, found_by: Some("Cargo.toml (exact pins)".into()), edges: vec![] });
+                    // Only full x.y.z versions are pins. Cargo.toml mostly
+                    // carries semver ranges ("1", "0.4") — recording those as
+                    // versions produced junk components and false findings.
+                    if v.matches('.').count() >= 2 {
+                        out.push(ParsedPackage { name: k.to_string(), version: Some(v.to_string()), ecosystem: "cargo".into(), purl: Some(format!("pkg:cargo/{k}@{v}")), direct: true, found_by: Some("Cargo.toml (exact pins)".into()), edges: vec![] });
+                    }
                 }
             }
         }
@@ -679,11 +730,58 @@ mod tests {
         assert!(pkgs.iter().any(|p| p.purl.as_deref() == Some("pkg:npm/ms@2.1.3")));
     }
     #[test]
+    fn package_lock_keeps_npm_scopes() {
+        // Regression: scoped packages kept their scope. Stripping it made
+        // @babel/compat-data look like the unscoped malware package
+        // "compat-data" and produced false "malware" criticals.
+        let lock = r#"{"name":"demo","lockfileVersion":3,"packages":{"":{"name":"demo","devDependencies":{"@vitejs/plugin-react":"^4.3.4"}},"node_modules/@babel/compat-data":{"version":"7.29.17"},"node_modules/@jridgewell/gen-mapping":{"version":"0.3.13"},"node_modules/@vitejs/plugin-react":{"version":"4.7.0"}}}"#;
+        let pkgs = parse_package_lock(lock);
+        assert!(pkgs.iter().any(|p| p.name == "@babel/compat-data" && p.purl.as_deref() == Some("pkg:npm/%40babel/compat-data@7.29.17")));
+        assert!(pkgs.iter().any(|p| p.name == "@jridgewell/gen-mapping" && !p.direct));
+        assert!(pkgs.iter().find(|p| p.name == "@vitejs/plugin-react").unwrap().direct);
+        assert!(!pkgs.iter().any(|p| p.name == "compat-data" || p.name == "gen-mapping" || p.name == "plugin-react"));
+    }
+    #[test]
+    fn yarn_lock_keeps_npm_scopes() {
+        let lock = "# yarn lockfile v1\n\n\"@babel/core@^7.0.0\", \"@babel/core@^7.12.0\":\n  version \"7.29.0\"\n  resolved \"https://registry.yarnpkg.com/@babel/core/-/core-7.29.0.tgz\"\n\nlodash@^4.17.15:\n  version \"4.17.21\"\n  resolved \"https://registry.yarnpkg.com/lodash/-/lodash-4.17.21.tgz\"\n";
+        let pkgs = parse_yarn_lock(lock);
+        assert!(pkgs.iter().any(|p| p.name == "@babel/core" && p.version.as_deref() == Some("7.29.0")));
+        assert!(pkgs.iter().any(|p| p.name == "lodash" && p.version.as_deref() == Some("4.17.21")));
+    }
+    #[test]
+    fn pnpm_lock_keeps_npm_scopes() {
+        let lock = "packages:\n\n  /@babel/core@7.29.0:\n    resolution: {integrity: sha512-xxx}\n\n  /lodash@4.17.21:\n    resolution: {integrity: sha512-yyy}\n";
+        let pkgs = parse_pnpm_lock(lock);
+        assert!(pkgs.iter().any(|p| p.name == "@babel/core"));
+        assert!(pkgs.iter().any(|p| p.name == "lodash"));
+    }
+    #[test]
     fn cargo_lock_parses() {
         let lock = "[[package]]\nname = \"serde\"\nversion = \"1.0.100\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"myapp\"\nversion = \"0.1.0\"\ndependencies = [\n \"serde\",\n]\n";
         let pkgs = parse_cargo_lock(lock);
         assert_eq!(pkgs.len(), 1);
         assert_eq!(pkgs[0].purl.as_deref(), Some("pkg:cargo/serde@1.0.100"));
+    }
+    #[test]
+    fn cargo_lock_resolves_dependency_edges() {
+        // Dependencies are recorded by name (optionally "name version"); the
+        // parser resolves them to purls of the versions in the same lockfile.
+        let lock = "[[package]]\nname = \"serde\"\nversion = \"1.0.100\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"serde_derive\"\nversion = \"1.0.100\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"tokio\"\nversion = \"1.40.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"serde\",\n \"pin-project-lite 0.2.14\",\n]\n\n[[package]]\nname = \"pin-project-lite\"\nversion = \"0.2.14\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"pin-project-lite\"\nversion = \"0.1.12\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"serde_json\"\nversion = \"1.0.128\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"serde 1.0.100\",\n]\n";
+        let pkgs = parse_cargo_lock(lock);
+        let tokio = pkgs.iter().find(|p| p.name == "tokio").unwrap();
+        assert!(tokio.edges.contains(&"pkg:cargo/serde@1.0.100".to_string()), "name-only dep resolved to the single recorded version");
+        assert!(tokio.edges.contains(&"pkg:cargo/pin-project-lite@0.2.14".to_string()), "version-pinned dep keeps its version");
+        assert_eq!(tokio.edges.len(), 2, "ambiguous multi-version names without a pin are dropped");
+        let sj = pkgs.iter().find(|p| p.name == "serde_json").unwrap();
+        assert!(sj.edges.contains(&"pkg:cargo/serde@1.0.100".to_string()));
+    }
+    #[test]
+    fn cargo_toml_skips_bare_ranges() {
+        let toml = "[dependencies]\nserde = \"1\"\nchrono = \"0.4\"\nanyhow = \"1.0.89\"\ntokio = { version = \"1\", features = [\"full\"] }\n";
+        let pkgs = parse_cargo_toml(toml);
+        assert_eq!(pkgs.len(), 1, "only full x.y.z pins are recorded");
+        assert_eq!(pkgs[0].name, "anyhow");
+        assert_eq!(pkgs[0].version.as_deref(), Some("1.0.89"));
     }
     #[test]
     fn requirements_parses() {

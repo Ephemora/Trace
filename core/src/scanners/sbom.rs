@@ -78,7 +78,12 @@ pub fn parse_cyclonedx(v: &Value, project_id: &str) -> SbomResult {
         let found_by = found_by.map(|f| format!("{f}{}", sym.map(|s| format!(" · lang:{s}")).unwrap_or_default()));
         let is_container = ecosystem == "oci" || c.get("type").and_then(|t| t.as_str()) == Some("container");
         let ptype = c.get("type").and_then(|t| t.as_str()).unwrap_or("library");
-        let direct = ptype != "library" && ptype != "file" || matches!(c.get("scope").and_then(|s| s.as_str()), Some("required") | Some("optional"));
+        // Our own SBOM exports carry the manifest parser's verdict in an
+        // ephemora:direct property — trust it. Otherwise fall back to the
+        // CycloneDX type/scope heuristic (mark_direct may refine later).
+        let direct = props.iter().find(|(k, _)| k == "ephemora:direct")
+            .map(|(_, v)| v == "true")
+            .unwrap_or_else(|| ptype != "library" && ptype != "file" || matches!(c.get("scope").and_then(|s| s.as_str()), Some("required") | Some("optional")));
         let id = crate::db::new_id();
         let bref = c.get("bom-ref").and_then(|b| b.as_str()).unwrap_or(&id).to_string();
         by_ref.push((bref, id.clone()));
@@ -195,10 +200,31 @@ pub fn parse_sbom(content: &str, project_id: &str) -> Result<SbomResult> {
 
 /// Compute which top-level components are direct dependencies.
 pub fn mark_direct(components: &mut [Component], edges: &[(String, String)]) {
+    // Without edges there is no graph information: trust the direct flags the
+    // parser already set (e.g. package-lock v2/v3 knows the root dependencies).
+    // Marking every node without an incoming edge "direct" flipped the whole
+    // inventory to direct=1.
+    if edges.is_empty() { return; }
+    // Mixed SBOMs (some ecosystems graphed, others not) must only refine
+    // ecosystems that actually have edge coverage — otherwise every npm
+    // package in a repo that also has a Cargo.lock gets flipped to direct.
+    let mut covered: std::collections::HashSet<String> = Default::default();
+    let ids: std::collections::HashSet<&str> = components.iter().map(|c| c.id.as_str()).collect();
+    for (from, to) in edges {
+        // edges reference component ids; the ecosystem lookup below uses the
+        // same ids, so unknown refs simply contribute nothing
+        if ids.contains(from.as_str()) || ids.contains(to.as_str()) {
+            if let Some(c) = components.iter().find(|c| &c.id == from) { covered.insert(c.ecosystem.clone()); }
+            if let Some(c) = components.iter().find(|c| &c.id == to) { covered.insert(c.ecosystem.clone()); }
+        }
+    }
     let roots: Vec<String> = components.iter().filter(|c| c.is_container || c.direct).map(|c| c.id.clone()).collect();
     let incoming: Vec<String> = edges.iter().map(|(_, to)| to.clone()).collect();
     for c in components.iter_mut() {
-        if !roots.iter().any(|r| r == &c.id) && !incoming.iter().any(|t| t == &c.id) {
+        if covered.contains(&c.ecosystem)
+            && !roots.iter().any(|r| r == &c.id)
+            && !incoming.iter().any(|t| t == &c.id)
+        {
             c.direct = true;
         }
     }
