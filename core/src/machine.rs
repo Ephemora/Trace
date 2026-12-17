@@ -1505,8 +1505,20 @@ mod tests {
         assert_eq!(run.status, "ok");
         assert_eq!(run.components, 2, "the machine SBOM must import through the existing parser");
 
-        // (1) own matching engine — deterministic; on machines WITH scanner
-        // binaries run_scan would have used grype/OSV instead of this fallback.
+        // (1) own matching engine — deterministic on every machine. run_scan
+        // already runs trace_engine_matches + reconcile_findings internally
+        // when no scanner binaries are installed (CI has none); with scanners
+        // installed it skips the fallback. Reset its findings either way so
+        // the manual pipeline below always starts from a clean slate.
+        {
+            let c = db.lock();
+            c.execute(
+                "DELETE FROM finding_events WHERE finding_id IN (SELECT id FROM findings WHERE project_id = ?1)",
+                rusqlite::params![p.id],
+            )
+            .unwrap();
+            c.execute("DELETE FROM findings WHERE project_id = ?1", rusqlite::params![p.id]).unwrap();
+        }
         let comps: Vec<crate::models::Component> = {
             let c = db.lock();
             let sql = format!("{} WHERE c.project_id = ?1", crate::projects::COMPONENT_SELECT);

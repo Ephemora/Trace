@@ -12,18 +12,67 @@ Sources checked (all must match the Cargo workspace version):
                                        link (EPHEMORA-TRACE_<version>_…) and
                                        every <span data-version-text> fallback
 
-Exit code 0 when everything matches, 1 otherwise. Standard library only
-(Python 3.11+ for tomllib) so it runs in CI without extra dependencies.
+Exit code 0 when everything matches, 1 otherwise. Standard library only;
+uses tomllib on Python 3.11+ and a narrow fallback parser on 3.9/3.10
+(e.g. ubuntu-22.04 CI runners) so it runs in CI without extra dependencies.
 """
 from __future__ import annotations
 
 import json
 import re
 import sys
-import tomllib
 from pathlib import Path
 
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    tomllib = None
+
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def load_toml(text: str) -> dict:
+    """Parse the TOML shapes this script reads.
+
+    Full parser on 3.11+; on older interpreters a narrow fallback that handles
+    `key = "string" | true | number` lines, tables and dotted keys — exactly
+    what Cargo manifests use for workspace version inheritance.
+    """
+    if tomllib is not None:
+        return tomllib.loads(text)
+    root: dict = {}
+    current = root
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = root
+            for part in line[1:-1].split("."):
+                current = current.setdefault(part.strip(), {})
+            continue
+        key, sep, val = line.partition("=")
+        if not sep or '"' in key:
+            continue
+        val = val.split("#", 1)[0].strip()
+        if val == "true":
+            parsed: object = True
+        elif val == "false":
+            parsed = False
+        elif val.startswith('"') and val.endswith('"') and len(val) >= 2:
+            parsed = val[1:-1]
+        else:
+            parsed = val
+        target = current
+        parts = [p.strip() for p in key.strip().split(".")]
+        for part in parts[:-1]:
+            nxt = target.get(part)
+            if not isinstance(nxt, dict):
+                nxt = {}
+                target[part] = nxt
+            target = nxt
+        target[parts[-1]] = parsed
+    return root
 
 
 def fail(msg: str) -> None:
@@ -49,14 +98,14 @@ def main() -> int:
             errors.append(f"{label}: expected {expected!r} (from Cargo.toml), found {value!r}")
 
     # --- Cargo workspace (source of truth) ---------------------------------
-    cargo = tomllib.loads(read_text("Cargo.toml"))
+    cargo = load_toml(read_text("Cargo.toml"))
     workspace_version = cargo.get("workspace", {}).get("package", {}).get("version")
     if not isinstance(workspace_version, str) or not workspace_version:
         fail("Cargo.toml: [workspace.package].version is missing")
     ok_lines.append(f"OK   {'Cargo.toml [workspace.package].version':<48} {workspace_version}")
 
     for rel in ("core/Cargo.toml", "src-tauri/Cargo.toml"):
-        manifest = tomllib.loads(read_text(rel))
+        manifest = load_toml(read_text(rel))
         package = manifest.get("package", {})
         if package.get("version") != {"workspace": True}:
             errors.append(f"{rel}: package.version must inherit the workspace version (`version.workspace = true`)")
