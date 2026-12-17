@@ -51,7 +51,7 @@ The cache folder `~/.ephemora-trace/cache/` holds raw scanner outputs (SBOMs) an
 
 ## Remediation safety
 
-- Lockfile edits happen **only** on explicit action (`Apply` in the UI, `ephemora component fix --apply`) and **only inside the project's local folder**. Git projects cloned into the cache and container images are never modified; the user gets the manual command instead.
+- Lockfile edits happen **only** on explicit action (`Apply` in the UI, `trace component fix --apply`) and **only inside the project's local folder**. Git projects cloned into the cache and container images are never modified; the user gets the manual command instead.
 - Fixers edit the specific package entry in `package-lock.json`/`npm-shrinkwrap.json`, `requirements.txt`, `Cargo.lock`, `go.mod`, `composer.lock`, `packages.lock.json`, `Gemfile.lock` and `pom.xml`, skip files they cannot edit safely (yarn/pnpm/poetry/Pipfile locks, `package.json` ranges, `*.csproj`, Gradle) and the CLI prints the manual command for those.
 - The preview (`apply` omitted / `Apply` unchecked) shows exactly which files would change.
 - Every fix is followed by a rescan; a finding is marked **verified** only when the evidence shows the component version at or above the fixed version and the identifier no longer matched in the after-scan. A rescan that finds the vulnerability still present records a verification failure event and reopens the finding.

@@ -71,11 +71,11 @@ Useful when developing the UI or running on a headless box. `trace serve` accept
 ```bash
 cargo build -p ephemora-core --bin trace --release
 export PATH="$PWD/target/release:$PATH"
-ephemora init
+trace init
 trace feed sync            # pull all enabled sources once
-ephemora project add "Storefront" --path ~/code/storefront --scan
-ephemora exposure
-ephemora doctor
+trace project add "Storefront" --path ~/code/storefront --scan
+trace exposure
+trace doctor
 ```
 
 ## 4. Build a distributable bundle
@@ -151,10 +151,10 @@ Pull the source and re-run `npm install && npm run tauri build`. The database sc
 
 ## 9. Troubleshooting
 
-- `ephemora doctor` checks database, tools, exposure totals and source state. Transient upstream rate limits are reported as warnings (exit 0); anything else fails with exit code 2.
-- **Feed empty right after install**: the first NVD backfill takes a few minutes (7 days of CVEs by default). Watch **System → Activity log** or `ephemora status`.
+- `trace doctor` checks database, tools, exposure totals and source state. Transient upstream rate limits are reported as warnings (exit 0); anything else fails with exit code 2.
+- **Feed empty right after install**: the first NVD backfill takes a few minutes (7 days of CVEs by default). Watch **System → Activity log** or `trace status`.
 - **GitHub advisories `403`**: anonymous API quota exhausted — set `GITHUB_TOKEN` in the environment that starts the app.
-- **Scanner not found**: install it on `PATH` or set `EPHEMORA_<NAME>_PATH`; verify with `ephemora tools`.
+- **Scanner not found**: install it on `PATH` or set `EPHEMORA_<NAME>_PATH`; verify with `trace tools`.
 - **Port 5178 already in use**: Vite is configured with `strictPort`; stop the other dev server.
 - **Port 47820 in use** (`trace serve`): pass `--addr 127.0.0.1:<port>`; the desktop app picks a free port automatically.
 

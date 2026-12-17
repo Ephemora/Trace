@@ -13,13 +13,13 @@ Every command accepts `--db <PATH>` (shown as a global option on each subcommand
 
 | Command | Description |
 | --- | --- |
-| `ephemora init` | Create the database if missing, seed sources/settings and print paths |
-| `ephemora status` | Tray state (`O` / `O!`), unread counts, next source sync and scheduled scan |
-| `ephemora doctor` | Check database, scanners, exposure totals and source state. Transient upstream rate limits (HTTP 429/403, timeouts) are warnings; real errors exit with code 2 |
-| `ephemora tools` | List external scanners with availability, version and role |
+| `trace init` | Create the database if missing, seed sources/settings and print paths |
+| `trace status` | Tray state (`O` / `O!`), unread counts, next source sync and scheduled scan |
+| `trace doctor` | Check database, scanners, exposure totals and source state. Transient upstream rate limits (HTTP 429/403, timeouts) are warnings; real errors exit with code 2 |
+| `trace tools` | List external scanners with availability, version and role |
 | `trace serve [--addr 127.0.0.1:47820]` | Run the HTTP API, SSE and the background loop (source syncs, scheduled scans) in the foreground |
 | `trace settings list \| get <key> \| set <key> <value>` | Read or write settings (values parsed as JSON, falling back to string) |
-| `ephemora exposure [--json]` | My Exposure summary |
+| `trace exposure [--json]` | My Exposure summary |
 
 ## Live feed
 
@@ -34,22 +34,22 @@ trace feed read [CVE] | --all            # mark entries read
 ## Vulnerabilities
 
 ```bash
-ephemora vuln search <QUERY> [--limit N] [--json]   # by CVE/advisory id or free text (limit defaults to 20)
-ephemora vuln show <ID> [--json]                    # full analysis: scores, EPSS, KEV, products, fixes, references
-ephemora vuln explain <ID> [--json]                 # plain-language risk explanation
+trace vuln search <QUERY> [--limit N] [--json]   # by CVE/advisory id or free text (limit defaults to 20)
+trace vuln show <ID> [--json]                    # full analysis: scores, EPSS, KEV, products, fixes, references
+trace vuln explain <ID> [--json]                 # plain-language risk explanation
 ```
 
 ## Projects, scans, SBOM, graph
 
 ```bash
-ephemora project list [--json]
-ephemora project add <NAME> [--type local|git|image|sbom] [--path DIR] [--git URL] [--image REF] [--sbom FILE] [--description TEXT] [--scan]
-ephemora project scan <ID> [--trigger cli] [--json]
-ephemora project schedule <ID> --enable|--disable [--every MINUTES]
-ephemora project graph <ID>                 # JSON nodes/edges (project, comp:*, cve:*)
-ephemora project sbom <PROJECT> [--format cyclonedx|spdx|vex|raw] [--import FILE] [-o, --output FILE]
-ephemora project history [--project ID] [--json]
-ephemora project remove <ID>
+trace project list [--json]
+trace project add <NAME> [--type local|git|image|sbom] [--path DIR] [--git URL] [--image REF] [--sbom FILE] [--description TEXT] [--scan]
+trace project scan <ID> [--trigger cli] [--json]
+trace project schedule <ID> --enable|--disable [--every MINUTES]
+trace project graph <ID>                 # JSON nodes/edges (project, comp:*, cve:*)
+trace project sbom <PROJECT> [--format cyclonedx|spdx|vex|raw] [--import FILE] [-o, --output FILE]
+trace project history [--project ID] [--json]
+trace project remove <ID>
 ```
 
 `project scan` resolves the project source (local folder, git clone/update, image pull, SBOM file), runs enabled scanners and the built-in engine, updates the component inventory, correlates findings, resolves findings that are no longer reported, verifies fixes against recorded evidence and prints a summary.
@@ -57,8 +57,8 @@ ephemora project remove <ID>
 ## Components
 
 ```bash
-ephemora component list [--project ID] [--q TEXT] [--outdated] [--vulnerable] [--limit N] [--json]
-ephemora component fix <ID> [--version V] [--apply]
+trace component list [--project ID] [--q TEXT] [--outdated] [--vulnerable] [--limit N] [--json]
+trace component fix <ID> [--version V] [--apply]
 ```
 
 `component fix` picks the smallest recorded fix version that is a real upgrade over the installed version — it never proposes a downgrade; `--version` overrides explicitly. Without `--apply` it previews which lockfiles would change; with `--apply` it edits supported lockfiles in the project's local folder (npm, PyPI, Cargo.lock, go.mod, composer.lock, NuGet, Gemfile.lock, Maven) and prints the manual command when no lockfile can be edited. Run `trace finding verify <id>` (or `trace project scan <project>` / a UI **Rescan now**) afterwards.
@@ -66,16 +66,16 @@ ephemora component fix <ID> [--version V] [--apply]
 ## Findings & remediation
 
 ```bash
-ephemora finding list [--project ID] [--status open|in_progress|resolved|verified|ignored|active] [--severity S] [--kev] [--q TEXT] [--limit N] [--json]
-ephemora finding show <ID> [--json]                 # detail, events, evidence, explanation
-ephemora finding status <ID> <open|in_progress|ignored>
-ephemora finding priority <ID> <none|low|medium|high|urgent>
-ephemora finding note <ID> <TEXT>
-ephemora finding verify <ID> [--json]               # rescan the project; reports resolved/verified and evidence
-ephemora finding evidence <ID> [--json]             # before/after versions and matched identifiers
-ephemora finding aipack <ID>                        # canonical Markdown AI brief — paste it into any LLM chat
-ephemora finding advise <ID> [--prompt impact|plan|ticket|TEXT] [--text CONTEXT]   # ask the configured AI (manual)
-ephemora finding activity [--limit N]               # recent remediation actions
+trace finding list [--project ID] [--status open|in_progress|resolved|verified|ignored|active] [--severity S] [--kev] [--q TEXT] [--limit N] [--json]
+trace finding show <ID> [--json]                 # detail, events, evidence, explanation
+trace finding status <ID> <open|in_progress|ignored>
+trace finding priority <ID> <none|low|medium|high|urgent>
+trace finding note <ID> <TEXT>
+trace finding verify <ID> [--json]               # rescan the project; reports resolved/verified and evidence
+trace finding evidence <ID> [--json]             # before/after versions and matched identifiers
+trace finding aipack <ID>                        # canonical Markdown AI brief — paste it into any LLM chat
+trace finding advise <ID> [--prompt impact|plan|ticket|TEXT] [--text CONTEXT]   # ask the configured AI (manual)
+trace finding activity [--limit N]               # recent remediation actions
 ```
 
 A finding becomes `resolved` when a rescan no longer reports it. It becomes `verified` when the recorded before-evidence shows the component was affected before the change and the after-scan shows the fix is satisfied (version at or above the fixed version and the identifier no longer matched). A previously resolved finding reported again is reopened.
@@ -85,15 +85,15 @@ A finding becomes `resolved` when a rescan no longer reports it. It becomes `ver
 ## Tasks & watchlists
 
 ```bash
-ephemora task list
-ephemora task create <TITLE> [--findings ID,ID] [--owner NAME] [--due DATE] [--priority P] [--description TEXT]
-ephemora task status <ID> <open|in_progress|done>
-ephemora task remove <ID>
+trace task list
+trace task create <TITLE> [--findings ID,ID] [--owner NAME] [--due DATE] [--priority P] [--description TEXT]
+trace task status <ID> <open|in_progress|done>
+trace task remove <ID>
 
-ephemora watch list
-ephemora watch add <VALUE> [--kind cve|keyword|product|vendor|ecosystem|package] [--list ID] [--label TEXT]
-ephemora watch show <ID> [--json]
-ephemora watch remove <ID>
+trace watch list
+trace watch add <VALUE> [--kind cve|keyword|product|vendor|ecosystem|package] [--list ID] [--label TEXT]
+trace watch show <ID> [--json]
+trace watch remove <ID>
 ```
 
 ## Reports
@@ -109,19 +109,19 @@ Without `-o` text formats print to stdout and binary formats (PDF) go to a file 
 
 ```bash
 # add a project and scan it right away
-ephemora project add "Storefront" --path ~/code/storefront --description "Customer-facing storefront" --scan
-ID=$(ephemora project list --json | jq -r '.[0].id')
+trace project add "Storefront" --path ~/code/storefront --description "Customer-facing storefront" --scan
+ID=$(trace project list --json | jq -r '.[0].id')
 
 # what am I exposed to?
-ephemora exposure
-ephemora finding list --severity critical,high --kev
+trace exposure
+trace finding list --severity critical,high --kev
 
 # fix one component and prove it
-CID=$(ephemora component list --project "$ID" --vulnerable --json | jq -r '.items[0].id')
-ephemora component fix "$CID" --apply
-FID=$(ephemora finding list --project "$ID" --status active --q vite --json | jq -r '.[0].id')
-ephemora finding verify "$FID"
-ephemora finding evidence "$FID"
+CID=$(trace component list --project "$ID" --vulnerable --json | jq -r '.items[0].id')
+trace component fix "$CID" --apply
+FID=$(trace finding list --project "$ID" --status active --q vite --json | jq -r '.[0].id')
+trace finding verify "$FID"
+trace finding evidence "$FID"
 
 # nightly report
 trace report --scope full --format pdf -o ephemora-nightly.pdf

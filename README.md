@@ -129,7 +129,7 @@ trace mcp              # JSON-RPC over stdio, read-only, uses the default databa
 Tools exposed: `list_projects`, `list_findings` (filter by project/severity/status/KEV), `get_finding`, `search_advisories`. Example client configuration (Claude Desktop `claude_desktop_config.json`):
 
 ```json
-{ "mcpServers": { "ephemora-trace": { "command": "/usr/local/bin/ephemora", "args": ["mcp"] } } }
+{ "mcpServers": { "ephemora-trace": { "command": "/usr/local/bin/trace", "args": ["mcp"] } } }
 ```
 
 The server only ever reads the database file it was opened with — no network listener, no scans, no writes.
@@ -137,26 +137,26 @@ The server only ever reads the database file it was opened with — no network l
 ## CLI at a glance
 
 ```text
-ephemora status                         tray state, next source sync / scan, resource use
-ephemora doctor                         check the installation for problems (exit 2 on errors)
-ephemora init                           database and installation information
-trace serve --addr 127.0.0.1:47820   run the engine + HTTP API in the foreground
-trace feed sync cisa_kev             pull the CISA KEV catalogue (works on a fresh database)
-trace feed list --since 24h          live feed (also: sync, read, show, sources)
-ephemora vuln search "vite"             search CVEs / advisories; vuln show CVE-2021-44228 (after a KEV sync)
-ephemora project add "Storefront" --path ~/code/storefront --scan
-ephemora project scan <id>              rescan a project (inventory + findings + verification)
-ephemora project graph <id>             dependency graph as JSON
-ephemora project sbom <id> --format cyclonedx --output sbom.json
-ephemora finding list --status open     findings (filters: project, severity, kev, q)
-ephemora finding verify <id>            rescan and report whether the fix is verified
-ephemora component fix <id> --apply     update the lockfile to the smallest fix that upgrades the installed version
-ephemora task list | create | status | remove    remediation tasks
-ephemora watch list | add               watchlists
+trace status                          tray state, next source sync / scan, resource use
+trace doctor                          check the installation for problems (exit 2 on errors)
+trace init                            database and installation information
+trace serve --addr 127.0.0.1:47820    run the engine + HTTP API in the foreground
+trace feed sync cisa_kev              pull the CISA KEV catalogue (works on a fresh database)
+trace feed list --since 24h           live feed (also: sync, read, show, sources)
+trace vuln search "vite"              search CVEs / advisories; vuln show CVE-2021-44228 (after a KEV sync)
+trace project add "Storefront" --path ~/code/storefront --scan
+trace project scan <id>               rescan a project (inventory + findings + verification)
+trace project graph <id>              dependency graph as JSON
+trace project sbom <id> --format cyclonedx --output sbom.json
+trace finding list --status open      findings (filters: project, severity, kev, q)
+trace finding verify <id>             rescan and report whether the fix is verified
+trace component fix <id> --apply      update the lockfile to the smallest fix that upgrades the installed version
+trace task list | create | status | remove    remediation tasks
+trace watch list | add                watchlists
 trace report --scope full --format pdf -o report.pdf
-ephemora exposure                       your exposure summary
-ephemora tools                          which scanners are available
-trace settings list | get | set      engine preferences
+trace exposure                        your exposure summary
+trace tools                           which scanners are available
+trace settings list | get | set       engine preferences
 ```
 
 Full command reference: [docs/CLI.md](docs/CLI.md). The HTTP API every UI action uses is documented in [docs/API.md](docs/API.md).
@@ -174,7 +174,7 @@ core/                 Rust library + CLI (ephemora-core, bin `ephemora`)
   src/fixers.rs       lockfile fixers (npm, PyPI, Cargo, Go, Composer, .NET, Ruby, Maven)
   src/projects.rs     projects, manifests, inventory, advisories, outdated check, ignore rules
   src/reports.rs      report builder (HTML, PDF, JSON, CSV)
-  src/bin/ephemora.rs CLI
+  src/bin/trace.rs      CLI
 src-tauri/            Tauri 2 desktop shell: tray (O / O!), notifications, autostart/LaunchAgent, commands
 src/                  React 18 + TypeScript UI (Vite)
   pages/              Overview, Exposure, Feed, Watchlists, Cves, Assets, Findings, Finding, Remediation, Reports, System, Settings
