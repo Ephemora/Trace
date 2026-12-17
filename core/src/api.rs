@@ -55,6 +55,32 @@ fn expected_tokens(st: &AppState) -> Vec<String> {
     st.token.iter().filter(|t| !t.is_empty()).cloned().collect()
 }
 
+/// Constant-time byte equality for token comparison. The early return on a
+/// length mismatch only leaks the length (both sides are fixed-width UUID/hex
+/// strings anyway); the content comparison never short-circuits, so a local
+/// process cannot measure its way to the token byte by byte.
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() { return false; }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Settings keys that hold credentials. GET /api/settings masks them
+/// (`••••` + last 4 characters) and PATCH never lets the masked placeholder
+/// overwrite the stored value.
+const SECRET_SETTINGS: &[&str] = &["ai_api_key", "nvd_api_key", "github_token", "api_token"];
+
+fn is_secret_setting(key: &str) -> bool {
+    SECRET_SETTINGS.contains(&key)
+}
+
+/// The masked-placeholder prefix produced by `advisor::mask_secret`.
+const SECRET_MASK_PREFIX: &str = "••••";
+
 fn token_ok(st: &AppState, headers: &HeaderMap, query: Option<&str>) -> bool {
     // No token configured (dev / tests): the server relies on the loopback bind
     // and the origin check alone.
@@ -67,7 +93,7 @@ fn token_ok(st: &AppState, headers: &HeaderMap, query: Option<&str>) -> bool {
         .or_else(|| query.and_then(|q| q.split('&').filter_map(|kv| kv.split_once('=')).find(|(k, _)| *k == "token").map(|(_, v)| v)));
     let Some(got) = token else { return false };
     if got.is_empty() { return false; }
-    expected_tokens(st).iter().any(|t| t == got)
+    expected_tokens(st).iter().any(|t| ct_eq(t, got))
 }
 
 fn origin_ok(headers: &HeaderMap, query: Option<&str>) -> bool {
@@ -550,6 +576,74 @@ mod tests {
         assert!(!masked.contains("supersecret"), "key must never be returned in cleartext");
     }
 
+    /// Every credential setting is masked, not only ai_api_key: the NVD key,
+    /// the GitHub token and the `serve`-mode API token must never leave the
+    /// settings endpoint in cleartext.
+    #[tokio::test]
+    async fn settings_get_masks_all_secret_settings() {
+        let st = test_state(None);
+        let secrets = [
+            ("nvd_api_key", "nvd-key-abcd1234"),
+            ("github_token", "ghp_supersecrettoken99"),
+            ("api_token", "0123456789abcdef0123456789abcdef"),
+        ];
+        for (k, v) in secrets {
+            st.db.set_setting(k, &json!(v)).unwrap();
+        }
+        let app = router(st);
+        let res = app.oneshot(HttpRequest::builder().uri("/api/settings").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        for (key, value) in secrets {
+            let masked = body[key].as_str().unwrap_or_else(|| panic!("{key} missing from settings"));
+            assert_eq!(masked, format!("••••{}", &value[value.len() - 4..]), "{key} mask shape");
+            assert!(!masked.contains(&value[..value.len() - 4]), "{key} head must stay masked");
+        }
+    }
+
+    /// PATCHing a secret with the masked placeholder (the value a client got
+    /// from GET) must not overwrite the stored credential, and a real value
+    /// must be echoed back masked, never in cleartext.
+    #[tokio::test]
+    async fn settings_patch_skips_masked_placeholder_and_masks_echo() {
+        let st = test_state(None);
+        st.db.set_setting("nvd_api_key", &json!("real-nvd-key-7777")).unwrap();
+        let db = st.db.clone();
+        let app = router(st);
+        // 1. The masked placeholder is treated as "unchanged": the stored key survives.
+        let res = app.clone().oneshot(
+            HttpRequest::builder().method("PATCH").uri("/api/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"nvd_api_key": "••••7777"}"#)).unwrap(),
+        ).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert!(body.get("nvd_api_key").is_none(), "masked placeholder must not be echoed back");
+        assert_eq!(db.get_setting("nvd_api_key"), Some(json!("real-nvd-key-7777")));
+        // 2. A real value is stored and the response carries only the mask.
+        let res = app.oneshot(
+            HttpRequest::builder().method("PATCH").uri("/api/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"nvd_api_key": "brand-new-key-4321"}"#)).unwrap(),
+        ).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(body["nvd_api_key"], json!("••••4321"));
+        assert!(!body["nvd_api_key"].as_str().unwrap().contains("brand-new"));
+        assert_eq!(db.get_setting("nvd_api_key"), Some(json!("brand-new-key-4321")));
+    }
+
+    /// Constant-time token equality: same content → equal, any byte difference
+    /// → unequal, length mismatch → unequal (checked up front, content-independent).
+    #[test]
+    fn ct_eq_compares_without_short_circuit() {
+        assert!(ct_eq("abc", "abc"));
+        assert!(!ct_eq("abc", "abd"));
+        assert!(!ct_eq("abc", "ab"));
+        assert!(!ct_eq("", "a"));
+        assert!(ct_eq("", ""));
+    }
+
     /// GET/PATCH settings must never crash — unknown keys are stored verbatim
     /// and a raw non-JSON value in the table is surfaced as a string, not a 500.
     #[tokio::test]
@@ -735,14 +829,14 @@ async fn update_check(State(st): State<AppState>) -> ApiResult {
     if !res.status().is_success() {
         return unavailable();
     }
-    let body = match res.text().await {
+    // Cap during the read (not only afterwards): a hostile manifest server
+    // must not be able to stream gigabytes into memory before the check runs.
+    const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+    let body = match crate::util::read_body_capped(res, MAX_MANIFEST_BYTES).await {
         Ok(b) => b,
         Err(_) => return unavailable(),
     };
-    if body.len() > 64 * 1024 {
-        return unavailable();
-    }
-    match serde_json::from_str::<Value>(&body) {
+    match serde_json::from_slice::<Value>(&body) {
         Ok(v) if v.is_object() => ok(v),
         _ => unavailable(),
     }
@@ -754,8 +848,9 @@ async fn settings_get(State(st): State<AppState>) -> ApiResult {
     for (k, v) in c.prepare("SELECT key, value FROM settings")?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.filter_map(|x| x.ok()) {
         if k == "status" { continue; }
         let mut val = serde_json::from_str::<Value>(&v).unwrap_or(Value::String(v));
-        // Never hand out secrets in cleartext: the AI API key is masked (last 4 chars only).
-        if k == "ai_api_key" {
+        // Never hand out secrets in cleartext: credential settings are masked
+        // (last 4 characters only) — the same treatment for every secret key.
+        if is_secret_setting(&k) {
             if let Some(s) = val.as_str() { val = Value::String(crate::advisor::mask_secret(s)); }
         }
         m.insert(k, val);
@@ -767,6 +862,21 @@ async fn settings_patch(State(st): State<AppState>, Json(patch): Json<serde_json
     let mut out = serde_json::Map::new();
     for (k, v) in patch {
         if k == "status" { continue; }
+        if is_secret_setting(&k) {
+            // A masked placeholder (the value the UI received from GET) must
+            // never overwrite the stored secret — skip it as "unchanged".
+            if v.as_str().map(|s| s.starts_with(SECRET_MASK_PREFIX)).unwrap_or(false) {
+                continue;
+            }
+            st.db.set_setting(&k, &v)?;
+            // The echo masks the freshly written value too: the PATCH response
+            // must not become a channel that hands the credential back out.
+            match v.as_str() {
+                Some(s) => { out.insert(k, Value::String(crate::advisor::mask_secret(s))); }
+                None => { out.insert(k, v.clone()); }
+            }
+            continue;
+        }
         st.db.set_setting(&k, &v)?;
         out.insert(k, v);
     }
