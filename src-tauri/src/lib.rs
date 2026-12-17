@@ -69,6 +69,9 @@ fn status_from_db(db: &Db) -> Status {
 /// Tray title: the red-accented O is the app icon; the title carries the state.
 /// O (normal) · O (new, bold dot) · O! (critical asset hit) — the icon itself is
 /// rendered as a template image so the accent follows the system appearance.
+/// While monitoring runs and there is something unread, the count of new items
+/// rides along ("O 5", "O 67"); a paused engine shows the bare mark — the user
+/// must never see the number grow while monitoring is paused.
 fn tray_title(o_state: &str) -> &'static str {
     match o_state {
         "critical" => "O!",
@@ -93,6 +96,7 @@ struct TrayTexts {
     new_intel: &'static str,
     crit_hit: &'static str,
     unread: &'static str,
+    paused: &'static str,
 }
 
 fn tray_texts(lang: &str) -> TrayTexts {
@@ -112,6 +116,7 @@ fn tray_texts(lang: &str) -> TrayTexts {
             new_intel: "Neue Informationen",
             crit_hit: "Kritischer Asset-Treffer",
             unread: "ungelesen",
+            paused: "Monitoring pausiert",
         }
     } else {
         TrayTexts {
@@ -129,6 +134,7 @@ fn tray_texts(lang: &str) -> TrayTexts {
             new_intel: "New intelligence",
             crit_hit: "Critical asset hit",
             unread: "unread",
+            paused: "Monitoring paused",
         }
     }
 }
@@ -168,9 +174,10 @@ fn build_tray_menu(app: &AppHandle, shell: &Shell) -> tauri::Result<Menu<tauri::
 
 fn apply_tray(app: &AppHandle, shell: &Shell, status: &Status) {
     let lang = tray_lang(shell);
+    let paused = status.paused;
     let mut last = shell.last_tray.lock().unwrap();
     let mut last_lang = shell.last_tray_lang.lock().unwrap();
-    let key = format!("{}|{}|{}", status.o_state, status.unread_notifications, status.unread_feed);
+    let key = format!("{}|{}|{}|{}", status.o_state, status.unread_notifications, status.unread_feed, paused);
     let lang_changed = *last_lang != lang;
     if *last == key && !lang_changed {
         return;
@@ -185,9 +192,21 @@ fn apply_tray(app: &AppHandle, shell: &Shell, status: &Status) {
             _ => t.watch,
         };
         let unread = status.unread_notifications.max(status.unread_feed);
-        let _ = tray.set_title(Some(tray_title(&status.o_state)));
+        // Mark plus the unread count while monitoring runs; a paused engine
+        // shows the bare mark — no numbers may grow while paused.
+        let title = if paused || unread == 0 {
+            tray_title(&status.o_state).to_string()
+        } else {
+            format!("{} {}", tray_title(&status.o_state), unread)
+        };
+        let _ = tray.set_title(Some(&title));
         let _ = tray.set_icon_as_template(true);
-        let _ = tray.set_tooltip(Some(&format!("Trace by Ephemora — {} · {} {}", state, unread, t.unread)));
+        let tooltip = if paused {
+            format!("Trace by Ephemora — {}", t.paused)
+        } else {
+            format!("Trace by Ephemora — {} · {} {}", state, unread, t.unread)
+        };
+        let _ = tray.set_tooltip(Some(&tooltip));
         // Rebuild the whole menu when the UI language changed so all labels follow.
         if lang_changed {
             if let Ok(menu) = build_tray_menu(app, shell) {
@@ -213,7 +232,8 @@ fn apply_tray(app: &AppHandle, shell: &Shell, status: &Status) {
     // Dock badge on macOS
     #[cfg(target_os = "macos")]
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.set_badge_count(if status.unread_notifications + status.unread_feed > 0 { Some(status.unread_notifications.max(status.unread_feed)) } else { None });
+        // Dock badge mirrors the tray title: no growing numbers while paused.
+        let _ = win.set_badge_count(if !paused && status.unread_notifications + status.unread_feed > 0 { Some(status.unread_notifications.max(status.unread_feed)) } else { None });
     }
 }
 
