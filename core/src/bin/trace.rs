@@ -525,7 +525,7 @@ async fn run(cli: Cli) -> Result<()> {
             ProjectCmd::List { json } => {
                 let ps = list_projects(&db)?;
                 if json { println!("{}", serde_json::to_string_pretty(&ps)?); return Ok(()); }
-                if ps.is_empty() { println!("No projects yet. Add one: ephemora project add <name> --path <dir> --scan"); }
+                if ps.is_empty() { println!("No projects yet. Add one: trace project add <name> --path <dir> --scan"); }
                 for p in ps { println!("{:<36} {:<10} comps {:>4}  crit {:>2} high {:>2} open {:>3}  {}", p.id, p.source_type, p.components, p.critical_findings, p.high_findings, p.open_findings, p.name); }
             }
             ProjectCmd::Add { name, r#type, path, git, image, sbom, machine, description, scan } => {
@@ -855,7 +855,7 @@ async fn run(cli: Cli) -> Result<()> {
             for t in scanners::capability_report(&db) { println!("  tool {:<12} {}", t.engine, if t.available { format!("ok ({})", t.version.unwrap_or_default()) } else { "not installed (optional; see docs/SCANNERS.md)".into() }); }
             let e = exposure::exposure(&db)?;
             println!("  projects {} · components {} · findings open {} · verified {}", e.projects_total, e.components_total, e.open_findings, e.verified_findings);
-            if e.projects_total == 0 { warnings += 1; println!("  warning    no projects recorded yet — run `ephemora project add <name> --path <dir> --scan`"); }
+            if e.projects_total == 0 { warnings += 1; println!("  warning    no projects recorded yet — run `trace project add <name> --path <dir> --scan`"); }
             let sources = engine::list_sources(&db)?;
             for s in &sources {
                 match &s.last_error {

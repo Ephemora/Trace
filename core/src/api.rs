@@ -24,7 +24,7 @@ pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 
 /// Header the UI sends with every API request. `X-Ephemora-Token` carries the
 /// per-process session token (desktop shell / `serve`); in CLI-server mode
-/// (`ephemora serve`) the static `api_token` setting is used instead.
+/// (`trace serve`) the static `api_token` setting is used instead.
 pub const TOKEN_HEADER: &str = "x-ephemora-token";
 
 #[derive(Clone)]
@@ -50,7 +50,7 @@ fn origin_allowed(origin: &str) -> bool {
 }
 
 /// The tokens a request may present (currently the per-process token injected
-/// into the webview / printed by `ephemora serve`).
+/// into the webview / printed by `trace serve`).
 fn expected_tokens(st: &AppState) -> Vec<String> {
     st.token.iter().filter(|t| !t.is_empty()).cloned().collect()
 }
@@ -135,10 +135,10 @@ async fn gate(State(st): State<AppState>, req: Request, next: Next) -> Response 
     }
     if !token_ok(&st, &parts.headers, parts.uri.query()) {
         // Truth about where the token lives: the desktop shell injects a
-        // per-process token into the webview; `ephemora serve` prints it at
+        // per-process token into the webview; `trace serve` prints it at
         // startup ("API token: …") and stores it as the `api_token` setting.
         // `ephemora status` does NOT show it.
-        return ApiError(StatusCode::UNAUTHORIZED, "Missing or invalid API token. Use the desktop app, or `ephemora serve` — the token is printed at startup (\"API token: …\") and stored as the `api_token` setting; send it as the `X-Ephemora-Token` header.".into()).into_response();
+        return ApiError(StatusCode::UNAUTHORIZED, "Missing or invalid API token. Use the desktop app, or `trace serve` — the token is printed at startup (\"API token: …\") and stored as the `api_token` setting; send it as the `X-Ephemora-Token` header.".into()).into_response();
     }
     next.run(Request::from_parts(parts, body)).await
 }
