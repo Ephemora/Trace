@@ -571,13 +571,19 @@ function BackgroundTab() {
     if (r === null) { setAutoStart(!v); toast(t("set.bg.toastLoginFail"), "error"); return; }
     toast(v ? t("set.bg.toastLoginOn") : t("set.bg.toastLoginOff"), "ok");
   };
+  const toggleKeepRunning = async (v: boolean) => {
+    setInfo((prev: any) => ({ ...(prev ?? {}), keep_running_on_close: v }));
+    const r = await shellOrNull("shell_keep_running_set", { enabled: v });
+    if (r === null) { setInfo((prev: any) => ({ ...(prev ?? {}), keep_running_on_close: !v })); toast(t("set.bg.toastKeepFail"), "error"); return; }
+    toast(v ? t("set.bg.toastKeepOn") : t("set.bg.toastKeepOff"), "ok");
+  };
   const togglePause = async () => { try { await api.settingsPatch({ service_paused: !status?.paused }); refreshStatus(); toast(status?.paused ? t("set.bg.toastResumed") : t("set.bg.toastPaused"), "ok"); } catch (e: any) { toast(e.message, "error"); } };
 
   return (
     <div className="paper panel-pad">
       {!inShell ? <div className="banner info" style={{ marginTop: 0 }}><Terminal size={15} /><span>{t("set.bg.browserBanner", { cmd: "trace serve" })}</span></div> : null}
       <SettingRow icon={<Power size={15} />} title={t("set.bg.keepRunning")} desc={t("set.bg.keepRunningDesc")}>
-        <Switch checked={info?.keep_running_on_close !== false} disabled onChange={() => {}} label={t("set.bg.switchKeep")} />
+        <Switch checked={info?.keep_running_on_close !== false} disabled={!inShell} onChange={toggleKeepRunning} label={t("set.bg.switchKeep")} />
       </SettingRow>
       <SettingRow icon={<Monitor size={15} />} title={t("set.bg.startLogin")} desc={t("set.bg.startLoginDesc")}>
         <Switch checked={autoStart} disabled={!inShell} onChange={toggleAutostart} label={t("set.bg.switchLogin")} />

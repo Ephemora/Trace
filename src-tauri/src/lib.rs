@@ -336,7 +336,17 @@ struct AutostartReq { enabled: bool }
 #[tauri::command]
 fn shell_background_get(db_state: State<'_, Arc<Shell>>) -> Value {
     let db = &db_state.db;
-    json!({"keep_running_on_close": true, "launch_at_login": db.setting_bool("launch_agent", false), "paused": db.setting_bool("service_paused", false), "installed": true})
+    json!({"keep_running_on_close": db.setting_bool("keep_running_on_close", true), "launch_at_login": db.setting_bool("launch_agent", false), "paused": db.setting_bool("service_paused", false), "installed": true})
+}
+
+/// Toggle "Keep monitoring in the background": when off, closing the window
+/// quits the app (engine included) instead of hiding it to the tray.
+#[tauri::command]
+fn shell_keep_running_set(db_state: State<'_, Arc<Shell>>, enabled: bool) -> Result<Value, String> {
+    let db = &db_state.db;
+    let _ = db.set_setting("keep_running_on_close", &json!(enabled));
+    db_state.engine.refresh_status();
+    Ok(json!({"keep_running_on_close": enabled}))
 }
 
 #[tauri::command]
@@ -511,14 +521,26 @@ pub fn run() {
         .manage(shell.clone())
         .on_window_event(|window, ev| {
             if let WindowEvent::CloseRequested { api, .. } = ev {
-                // Closing the window keeps the background engine running in the tray.
+                // "Keep monitoring in the background" (default on): hide the
+                // window and keep the engine running in the tray. When the
+                // user turned it off, closing the window quits the app — the
+                // same path as the tray's Quit item.
+                let keep_running = window.app_handle()
+                    .try_state::<Arc<Shell>>()
+                    .map(|s| s.db.setting_bool("keep_running_on_close", true))
+                    .unwrap_or(true);
+                if !keep_running {
+                    APP_QUITTING.store(true, Ordering::SeqCst);
+                    window.app_handle().exit(0);
+                    return;
+                }
                 if !APP_QUITTING.load(Ordering::SeqCst) {
                     api.prevent_close();
                     let _ = window.hide();
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![shell_tools, shell_platform, shell_autostart_get, shell_autostart_set, shell_notify_test, shell_window, shell_meta, shell_api_token, shell_background_get, shell_background_set])
+        .invoke_handler(tauri::generate_handler![shell_tools, shell_platform, shell_autostart_get, shell_autostart_set, shell_notify_test, shell_window, shell_meta, shell_api_token, shell_background_get, shell_background_set, shell_keep_running_set])
         .setup(move |app| {
             let handle = app.handle().clone();
             // pick a free port on loopback for the local API
