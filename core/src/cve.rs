@@ -1,6 +1,7 @@
 //! CVE record helpers: upsert, merge from multiple sources, detail queries and timelines.
 
 use crate::db::{json_vec, now, to_json, Db};
+use crate::util::bool_col;
 use crate::feed::asset_hits_for_cve;
 use crate::models::*;
 use anyhow::Result;
@@ -29,21 +30,21 @@ pub fn cve_from_row(r: &Row) -> rusqlite::Result<Cve> {
         epss_score: r.get(15)?,
         epss_percentile: r.get(16)?,
         epss_updated: r.get(17)?,
-        kev: r.get::<_, i64>(18)? != 0,
+        kev: bool_col(r, 18)?,
         kev_date_added: r.get(19)?,
         kev_due_date: r.get(20)?,
         kev_ransomware: r.get(21)?,
         kev_required_action: r.get(22)?,
-        has_exploit: r.get::<_, i64>(23)? != 0,
+        has_exploit: bool_col(r, 23)?,
         exploit_maturity: r.get(24)?,
         affected_products: json_vec(r.get(25)?),
         references: json_vec(r.get(26)?),
         fix_versions: json_vec(r.get(27)?),
         workarounds: json_vec(r.get(28)?),
         merged_ids: json_vec(r.get(29)?),
-        nvd_synced: r.get::<_, i64>(30)? != 0,
-        osv_synced: r.get::<_, i64>(31)? != 0,
-        local_match: r.get::<_, i64>(32)? != 0,
+        nvd_synced: bool_col(r, 30)?,
+        osv_synced: bool_col(r, 31)?,
+        local_match: bool_col(r, 32)?,
         created_at: r.get(33)?,
         updated_at: r.get(34)?,
         ..Default::default()
@@ -451,5 +452,30 @@ mod tests {
         let by_id = super::search_cves(&db, "cve-2026-4014", 10).unwrap();
         assert_eq!(by_id.len(), 1);
         assert_eq!(by_id[0].id, "CVE-2026-4014");
+    }
+
+    #[test]
+    fn legacy_text_booleans_do_not_break_reads() {
+        // SQLite does not enforce column types: a database written by an older
+        // build may hold kev/has_exploit as TEXT. One such row must not fail
+        // the whole search or detail read (regression: "Invalid column type
+        // Text at index 18, name: kev" turned /api/cves/search into a 500).
+        let db = crate::db::Db::open_in_memory().unwrap();
+        {
+            let c = db.lock();
+            c.execute(
+                "INSERT INTO cves (id, status, published, modified, title, severity, kev, has_exploit, nvd_synced, osv_synced, local_match, created_at, updated_at)
+                 VALUES ('CVE-2026-9001', 'analyzed', '2026-12-01', '2026-12-02', 'Legacy row', 'high', '1', 'true', '0', 'f', 'no', '2026-12-01', '2026-12-01')",
+                [],
+            ).unwrap();
+            let got = super::get_cve_conn(&c, "CVE-2026-9001").unwrap().expect("row exists");
+            assert!(got.kev, "TEXT '1' reads as true");
+            assert!(got.has_exploit, "TEXT 'true' reads as true");
+            assert!(!got.nvd_synced && !got.osv_synced && !got.local_match, "unknown TEXT reads as false");
+        }
+
+        let hits = super::search_cves(&db, "CVE-2026-9001", 10).unwrap();
+        assert_eq!(hits.len(), 1, "search must survive the TEXT row");
+        assert!(hits[0].kev);
     }
 }

@@ -2,6 +2,7 @@
 
 use crate::cve::{get_cve, upsert_cve};
 use crate::db::{add_minutes, json_opt, json_vec, new_id, now, parse_dt, to_json, Db};
+use crate::util::bool_col;
 use crate::models::*;
 use anyhow::{anyhow, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -175,7 +176,7 @@ pub const COMPONENT_SELECT: &str = "SELECT c.id, c.project_id, c.name, c.version
 pub fn component_from_row(r: &rusqlite::Row) -> rusqlite::Result<Component> {
     Ok(Component {
         id: r.get(0)?, project_id: r.get(1)?, name: r.get(2)?, version: r.get(3)?, ecosystem: r.get(4)?, purl: r.get(5)?, cpe: r.get(6)?,
-        license: r.get(7)?, found_by: r.get(8)?, direct: r.get::<_, i64>(9)? != 0, is_container: r.get::<_, i64>(10)? != 0,
+        license: r.get(7)?, found_by: r.get(8)?, direct: bool_col(r, 9)?, is_container: bool_col(r, 10)?,
         latest_version: r.get(11)?, latest_check_at: r.get(12)?, created_at: r.get(13)?, updated_at: r.get(14)?,
         open_findings: r.get(15)?, highest_severity: r.get(16)?, ..Default::default()
     })
@@ -432,7 +433,7 @@ pub fn dependency_graph(db: &Db, project_id: &str) -> Result<Value> {
         }
         let findings = fstmt.query_map(params![comp.id], |r| Ok((
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<f64>>(4)?,
-            r.get::<_, String>(5)?, json_vec::<String>(r.get(6)?), r.get::<_, Option<f64>>(7)?, r.get::<_, i64>(8)? != 0, r.get::<_, Option<String>>(9)?, r.get::<_, String>(10)?,
+            r.get::<_, String>(5)?, json_vec::<String>(r.get(6)?), r.get::<_, Option<f64>>(7)?, bool_col(r, 8)?, r.get::<_, Option<String>>(9)?, r.get::<_, String>(10)?,
         )))?.collect::<rusqlite::Result<Vec<_>>>()?;
         for (fid, vuln, raw_id, sev, score, status, fixes, epss, kev, verified_at, engine) in findings {
             let nid = format!("cve:{vuln}");

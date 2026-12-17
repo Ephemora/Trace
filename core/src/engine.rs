@@ -6,6 +6,7 @@ use crate::db::{parse_dt, Db};
 use crate::feed::{unread_notification_count, NotifyKind};
 use crate::models::*;
 use crate::sources::{sync_source, SyncOutcome};
+use crate::util::bool_col;
 use anyhow::Result;
 use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -559,7 +560,7 @@ pub fn list_sources(db: &Db) -> Result<Vec<SourceStatus>> {
         .query_map([], |r| {
             let st: String = r.get(9)?;
             Ok(SourceStatus {
-                id: r.get(0)?, name: r.get(1)?, description: r.get(2)?, url: r.get(3)?, enabled: r.get::<_, i64>(4)? != 0, interval_minutes: r.get(5)?,
+                id: r.get(0)?, name: r.get(1)?, description: r.get(2)?, url: r.get(3)?, enabled: bool_col(r, 4)?, interval_minutes: r.get(5)?,
                 last_run_at: r.get(6)?, last_success_at: r.get(7)?, last_error: r.get(8)?, state: serde_json::from_str(&st).unwrap_or(serde_json::Value::Null), items_total: r.get(10)?,
             })
         })?

@@ -34,6 +34,24 @@ pub async fn json_capped(resp: reqwest::Response, max_bytes: usize) -> Result<se
     serde_json::from_slice(&bytes).context("parse JSON response")
 }
 
+/// Tolerant read of a 0/1 boolean column. SQLite does not enforce column
+/// types, so a database written by an older build may store such a value as
+/// TEXT; a strict integer read then fails the entire query on that one row.
+/// Accepts the common textual spellings instead of failing.
+pub fn bool_col(r: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<bool> {
+    match r.get::<_, i64>(idx) {
+        Ok(v) => Ok(v != 0),
+        Err(rusqlite::Error::InvalidColumnType(_, _, rusqlite::types::Type::Text)) => {
+            let s: String = r.get(idx)?;
+            Ok(matches!(
+                s.to_ascii_lowercase().as_str(),
+                "1" | "true" | "t" | "yes" | "y"
+            ))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub fn http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent(format!("EphemoraTrace/{} (+local-first vulnerability intelligence)", env!("CARGO_PKG_VERSION")))

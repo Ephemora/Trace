@@ -1,6 +1,7 @@
 //! Feed ingestion, deduplication, asset correlation, notifications and reads.
 
 use crate::db::{json_opt, json_vec, new_id, now, to_json, Db};
+use crate::util::bool_col;
 use crate::models::*;
 use anyhow::Result;
 use rusqlite::{params, Connection, Row};
@@ -30,7 +31,7 @@ pub fn feed_from_row(r: &Row) -> rusqlite::Result<FeedItem> {
         detected_at: r.get(16)?,
         read_at: r.get(17)?,
         payload: json_opt(r.get(18)?),
-        kev: r.get::<_, i64>(19)? != 0,
+        kev: bool_col(r, 19)?,
         affected_assets: Vec::new(),
     })
 }
@@ -149,7 +150,7 @@ pub fn asset_hits_for_cve(c: &Connection, vuln: &str) -> Result<Vec<AssetHit>> {
                 severity: r.get::<_, String>(7)?,
                 engine: r.get::<_, String>(8)?,
                 fix_versions: json_vec(r.get(9)?),
-                verified: r.get::<_, i64>(10)? != 0,
+                verified: bool_col(r, 10)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

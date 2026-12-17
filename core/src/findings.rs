@@ -1,6 +1,7 @@
 //! Findings: queries, remediation status changes, tasks, history and verification.
 
 use crate::db::{json_vec, new_id, now, Db};
+use crate::util::bool_col;
 use crate::models::*;
 use anyhow::{anyhow, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -13,7 +14,7 @@ pub fn finding_from_row(r: &rusqlite::Row) -> rusqlite::Result<Finding> {
     Ok(Finding {
         id: r.get(0)?, project_id: r.get(1)?, project_name: r.get(2)?, component_id: r.get(3)?, component_name: r.get(4)?, component_version: r.get(5)?,
         ecosystem: r.get(6)?, cve_id: r.get(7)?, vuln_id: r.get(8)?, engine: r.get(9)?, severity: r.get(10)?, score: r.get(11)?, epss: r.get(12)?,
-        kev: r.get::<_, i64>(13)? != 0, status: r.get(14)?, fix_versions: json_vec(r.get(15)?), fix_state: r.get(16)?, workaround: r.get(17)?,
+        kev: bool_col(r, 13)?, status: r.get(14)?, fix_versions: json_vec(r.get(15)?), fix_state: r.get(16)?, workaround: r.get(17)?,
         priority: r.get(18)?, notes: r.get(19)?,
         // Empty stored values ("" from scanners without a rule match) serialize
         // as null so API consumers can treat matched_rule as a plain Option.
