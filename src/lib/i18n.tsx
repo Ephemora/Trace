@@ -1369,6 +1369,35 @@ const en = {
   "upd.download": "Download update",
   "rem.verifyAllTitle": "Runs a verification rescan for each resolved finding (up to 20) — this can take a minute or two.",
   "ev.outdated": "Version check",
+
+  /* ---- Finding detail: fix flow (UX fix team F1/F4) ---- */
+  "fixFlow.previewTarget": "Target version: {v}",
+  "fixFlow.previewWhy": "{v} is the smallest version that covers every open finding on {name} — computed from the recorded fix versions.",
+  "fixFlow.stateUpdatedTitle": "The update is already recorded",
+  "fixFlow.stateUpdatedBody": "The last scan recorded {name} {v} — at or above the fix version {min}. Run a rescan to confirm the fix.",
+  "fixFlow.stateInProgress": "This finding is marked in progress. If you applied the update, run a verification rescan to confirm it.",
+
+  /* ---- Finding detail: ignore dialog (UX fix team F2) ---- */
+  "ignDialog.bodyNote": "Ignoring hides the finding from your open exposure and records a governance entry (reason, optional review and expiry dates).",
+  "ignDialog.reasonLabel": "Reason (required)",
+  "ignDialog.reasonPh": "Why is this finding ignored? e.g. accepted risk, duplicate, not applicable here…",
+  "ignDialog.errReason": "Please enter a reason — the governance record needs one.",
+  "ignDialog.reviewBy": "Review by",
+  "ignDialog.expiresAt": "Expires",
+  "ignDialog.dateHint": "ISO date (YYYY-MM-DD); the expiry date must lie in the future.",
+  "ignDialog.errDate": "Use the ISO date format YYYY-MM-DD.",
+  "ignDialog.errExpiresFuture": "The expiry date must lie in the future.",
+  "ignDialog.submit": "Ignore finding",
+  "ignDialog.toastIgnored": "Finding ignored — the reason and dates are recorded.",
+  "ignDialog.toastFailed": "Could not ignore the finding",
+
+  /* ---- Finding detail: verification (UX fix team F3/F5/F6/F7) ---- */
+  "verify.startRescan": "Start verification rescan",
+  "verify.runningBody": "EPHEMORA TRACE re-reads the project's dependencies and re-runs the scanners. This can take up to a few minutes — you can keep working; the result is recorded on this finding either way.",
+  "verify.confirmedByRescan": "Confirmed by a rescan on {d}.",
+  "verify.afterPending": "Not yet measured — run a rescan.",
+  "verify.evidencePendingChip": "Before-state only — no later scan yet",
+  "verify.scanOrdinal": "Scan {n}",
 } as const;
 
 /** Every key of the English dictionary is a valid message key. */
@@ -2703,6 +2732,35 @@ const de: Dict = {
   "upd.download": "Update laden",
   "rem.verifyAllTitle": "Führt für jeden behobenen Fund einen Bestätigungs-Rescan aus (bis zu 20) — das kann ein bis zwei Minuten dauern.",
   "ev.outdated": "Versionsprüfung",
+
+  /* ---- Finding detail: Fix-Flow (UX-Fix-Team F1/F4) ---- */
+  "fixFlow.previewTarget": "Zielversion: {v}",
+  "fixFlow.previewWhy": "{v} ist die kleinste Version, die alle offenen Findings zu {name} abdeckt — aus den erfassten Fix-Versionen berechnet.",
+  "fixFlow.stateUpdatedTitle": "Das Update ist bereits erfasst",
+  "fixFlow.stateUpdatedBody": "Der letzte Scan hat {name} {v} erfasst — mindestens die Fix-Version {min}. Starte einen Rescan, um die Behebung zu bestätigen.",
+  "fixFlow.stateInProgress": "Dieser Fund ist als „in Bearbeitung“ markiert. Falls du das Update angewendet hast, starte einen Verifizierungs-Rescan zur Bestätigung.",
+
+  /* ---- Finding detail: Ignore-Dialog (UX-Fix-Team F2) ---- */
+  "ignDialog.bodyNote": "Ignorieren blendet den Fund aus deiner offenen Exposition aus und legt einen Governance-Eintrag an (Grund, optionale Prüfungs- und Ablaufdaten).",
+  "ignDialog.reasonLabel": "Grund (Pflicht)",
+  "ignDialog.reasonPh": "Warum wird dieser Fund ignoriert? z. B. Risikoakzeptanz, Duplikat, hier nicht anwendbar…",
+  "ignDialog.errReason": "Bitte einen Grund eingeben — der Governance-Eintrag benötigt ihn.",
+  "ignDialog.reviewBy": "Überprüfen bis",
+  "ignDialog.expiresAt": "Läuft ab",
+  "ignDialog.dateHint": "ISO-Datum (JJJJ-MM-TT); das Ablaufdatum muss in der Zukunft liegen.",
+  "ignDialog.errDate": "ISO-Datumsformat JJJJ-MM-TT verwenden.",
+  "ignDialog.errExpiresFuture": "Das Ablaufdatum muss in der Zukunft liegen.",
+  "ignDialog.submit": "Fund ignorieren",
+  "ignDialog.toastIgnored": "Fund ignoriert — Grund und Daten sind gespeichert.",
+  "ignDialog.toastFailed": "Fund konnte nicht ignoriert werden",
+
+  /* ---- Finding detail: Verifizierung (UX-Fix-Team F3/F5/F6/F7) ---- */
+  "verify.startRescan": "Verifizierungs-Rescan starten",
+  "verify.runningBody": "EPHEMORA TRACE liest die Abhängigkeiten neu und führt die Scanner erneut aus. Das kann bis zu einige Minuten dauern — du kannst weiterarbeiten; das Ergebnis wird auf diesem Fund gespeichert.",
+  "verify.confirmedByRescan": "Durch einen Rescan am {d} bestätigt.",
+  "verify.afterPending": "Noch nicht gemessen — Rescan ausführen.",
+  "verify.evidencePendingChip": "Nur Vor-Zustand — noch kein späterer Scan",
+  "verify.scanOrdinal": "Scan {n}",
 };
 
 /**
@@ -4054,6 +4112,35 @@ const ja: Dict = {
   "upd.download": "アップデートをダウンロード",
   "rem.verifyAllTitle": "解決済みの各検出結果に対して検証再スキャンを実行します (最大20件) — 1〜2分かかることがあります。",
   "ev.outdated": "バージョン確認",
+
+  /* ---- Finding detail: Fixフロー (UX修正チーム F1/F4) ---- */
+  "fixFlow.previewTarget": "ターゲットバージョン: {v}",
+  "fixFlow.previewWhy": "{v}は{name}の全オープン検出結果をカバーする最小バージョンです（記録された修正バージョンから算出）。",
+  "fixFlow.stateUpdatedTitle": "更新はすでに記録されています",
+  "fixFlow.stateUpdatedBody": "最後のスキャンで{name} {v}が記録されています（修正バージョン{min}以上）。レスキャンで修正を確認してください。",
+  "fixFlow.stateInProgress": "この検出結果は「対応中」にマークされています。更新を適用した場合は、検証レスキャンで確認してください。",
+
+  /* ---- Finding detail: 無視ダイアログ (UX修正チーム F2) ---- */
+  "ignDialog.bodyNote": "無視すると検出結果は未対応の露出から非表示になり、ガバナンス記録（理由・任意のレビュー日・失効日）が保存されます。",
+  "ignDialog.reasonLabel": "理由（必須）",
+  "ignDialog.reasonPh": "この検出結果を無視する理由は？（例：リスク受容、重複、ここには適用されない等）",
+  "ignDialog.errReason": "理由を入力してください — ガバナンス記録に必要です。",
+  "ignDialog.reviewBy": "レビュー予定日",
+  "ignDialog.expiresAt": "失効日",
+  "ignDialog.dateHint": "ISO形式の日付（YYYY-MM-DD）。失効日は未来の日付である必要があります。",
+  "ignDialog.errDate": "ISO形式の日付（YYYY-MM-DD）で入力してください。",
+  "ignDialog.errExpiresFuture": "失効日は未来の日付である必要があります。",
+  "ignDialog.submit": "検出結果を無視",
+  "ignDialog.toastIgnored": "検出結果を無視しました — 理由と日付が記録されました。",
+  "ignDialog.toastFailed": "検出結果を無視できませんでした",
+
+  /* ---- Finding detail: 検証 (UX修正チーム F3/F5/F6/F7) ---- */
+  "verify.startRescan": "検証レスキャンを開始",
+  "verify.runningBody": "EPHEMORA TRACEが依存関係を再読み込みし、スキャナーを再実行します。数分かかる場合がありますが、そのまま作業を続けられます。結果はこの検出結果に記録されます。",
+  "verify.confirmedByRescan": "{d}のレスキャンで確認済み。",
+  "verify.afterPending": "まだ測定されていません — レスキャンを実行してください。",
+  "verify.evidencePendingChip": "前の状態のみ — 後のスキャンなし",
+  "verify.scanOrdinal": "スキャン {n}",
 };
 
 const DICTS: Record<Lang, Dict> = { en, de, ja };

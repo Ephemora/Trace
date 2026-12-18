@@ -1,12 +1,13 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, ArrowLeft, ArrowRight, BadgeCheck, Check, CheckCircle2, CircleDot, ClipboardCopy, Clock, Copy, ExternalLink, FileCode2, History, ListPlus, Loader2, Pause, Play, RefreshCw, Send, ShieldCheck, SkipForward, Sparkles, Terminal, Wrench, X, XCircle } from "lucide-react";
+import { AlertTriangle, ArrowLeft, ArrowRight, BadgeCheck, Check, CircleDot, ClipboardCopy, Clock, Copy, ExternalLink, FileCode2, History, ListPlus, Loader2, Pause, Play, RefreshCw, Send, ShieldCheck, SkipForward, Sparkles, Terminal, Wrench, X, XCircle } from "lucide-react";
 import { api, openExternal, type AiPrompt } from "../lib/api";
-import { findingIgnoreFrom, ignoreGovernanceText } from "../lib/ignoreGovernance";
+import { findingIgnoreFrom, ignoreGovernanceText, submitProjectIgnore, toIgnoreBody, validateIgnoreInput, type IgnoreFormErrors } from "../lib/ignoreGovernance";
+import { afterScanMeasured, deriveFixState, minFixVersion } from "../lib/fixFlow";
 import { absTime, cls, dayStamp, duration, ecosystemLabel, eventLabel, priorityLabel, pct, relativeTime, shortDate, statusLabel, trunc } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { Link, navigate } from "../lib/router";
 import { useAsync, useStore } from "../lib/store";
-import type { AiAdvise, Explanation, Finding, VerificationEvidence } from "../lib/types";
+import type { AiAdvise, Explanation, Finding, FixResult, VerificationEvidence } from "../lib/types";
 import { AssetTag, Banner, Button, Chip, CodeLine, Collapsible, CopyButton, EcoChip, ErrorState, KevTag, Modal, PageLoading, Score, SectionHead, Segmented, SeverityBadge, Skeleton, StatusPill } from "../components/ui";
 import { ExplainBox, FixBox, KeyDates, RiskStrip } from "../components/CveDossier";
 import { CreateTaskModal } from "./Findings";
@@ -18,7 +19,7 @@ export function FindingPage({ id }: { id: string }) {
   const { data, loading, error, reload, setData } = useAsync(() => api.finding(id), [id]);
   const [verifyState, setVerifyState] = useState<"idle" | "running" | "done" | "stuck">("idle");
   const [verifyResult, setVerifyResult] = useState<any>(null);
-  const [fixResult, setFixResult] = useState<any>(null);
+  const [fixResult, setFixResult] = useState<FixResult | null>(null);
   const [fixBusy, setFixBusy] = useState(false);
   const [taskOpen, setTaskOpen] = useState(false);
   const [note, setNote] = useState("");
@@ -27,6 +28,13 @@ export function FindingPage({ id }: { id: string }) {
   const [scanning, setScanning] = useState(false);
   const [packBusy, setPackBusy] = useState(false);
   const [packFallback, setPackFallback] = useState<string | null>(null);
+  // F2: ignore-with-governance dialog (reason required, review/expiry optional)
+  const [ignoreOpen, setIgnoreOpen] = useState(false);
+  const [ignoreReason, setIgnoreReason] = useState("");
+  const [ignoreReviewBy, setIgnoreReviewBy] = useState("");
+  const [ignoreExpiresAt, setIgnoreExpiresAt] = useState("");
+  const [ignoreBusy, setIgnoreBusy] = useState(false);
+  const [ignoreErrors, setIgnoreErrors] = useState<IgnoreFormErrors>({});
 
   useEffect(() => { document.querySelector(".content")?.scrollTo(0, 0); setVerifyState("idle"); setVerifyResult(null); setFixResult(null); setEditingNote(false); }, [id]);
   useEffect(() => { if (data) setNote(data.finding.notes ?? ""); }, [data?.finding.id, data?.finding.notes]);
@@ -45,25 +53,13 @@ export function FindingPage({ id }: { id: string }) {
   const cve = data.cve;
   const ex = data.explanation;
   const fixVer = f.fix_versions.filter((v) => v && v !== "*");
-  // Prefer the newest published release when the vendor's fix is older than it
-  // (e.g. vite 5 → 6.4.4 is the minimum, 8.4.4 is the current release).
-  const targetVer = (() => {
-    if (!fixVer.length) return "";
-    const min = fixVer[fixVer.length - 1];
-    const latest = f.component_latest && f.component_latest !== "*" ? f.component_latest : "";
-    if (latest && latest !== f.component_version && oneVersionIsNewer(latest, min)) return latest;
-    return min;
-  })();
-  function oneVersionIsNewer(a: string, b: string): boolean {
-    const pa = a.replace(/^v/, "").split(/[.\-+]/).map((x) => parseInt(x, 10));
-    const pb = b.replace(/^v/, "").split(/[.\-+]/).map((x) => parseInt(x, 10));
-    for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-      const x = pa[i] || 0, y = pb[i] || 0;
-      if (Number.isNaN(x) || Number.isNaN(y)) return false;
-      if (x !== y) return x > y;
-    }
-    return false;
-  }
+  // Smallest recorded fix version, independent of the API list's order (it is a
+  // branch ladder, not a sorted array). Display-only: the fix call below lets
+  // the engine compute its B9 covering target, so "… or later" stays honest.
+  const minFix = minFixVersion(f.fix_versions);
+  // F4: the fix card's state is derived from the record, never from local state —
+  // a reload cannot forget an applied update or a confirming rescan.
+  const fixState = deriveFixState(f);
 
   const patch = async (p: Record<string, unknown>, okMsg: string) => {
     try { await api.findingUpdate(id, p); toast(okMsg, "ok"); reload(); bump(); } catch (e: any) { toast(e.message ?? t("fd.toastUpdateFailed"), "error"); }
@@ -103,11 +99,14 @@ export function FindingPage({ id }: { id: string }) {
     }
     setFixBusy(true);
     try {
-      // Apply gate (M-02): only the explicit "Fix it for me" action edits
-      // lockfiles; the preview path ("Prepare the update command") writes
-      // nothing anywhere — not even the status bump.
+      // Apply gate (M-02) + F1 preview-first: the preview path ("Prepare the update
+      // command") is now the PRIMARY action and writes nothing anywhere — not even
+      // the status bump. Only the explicit Apply inside the preview edits lockfiles.
       if (apply) await api.findingUpdate(id, { status: "in_progress" });
-      const r = await api.componentFix(f.component_id, { version: targetVer || fixVer[fixVer.length - 1], apply });
+      // No version passed on purpose: the engine computes its B9 target — the
+      // smallest single upgrade that covers EVERY open finding on the component
+      // (core version.rs) — and the preview then names that data-derived version.
+      const r = await api.componentFix(f.component_id, { apply });
       setFixResult(r);
       if (apply) {
         reload(); bump();
@@ -115,6 +114,25 @@ export function FindingPage({ id }: { id: string }) {
       }
     } catch (e: any) { toast(e.message ?? t("fd.toastFixFailed"), "error"); }
     finally { setFixBusy(false); }
+  };
+
+  // F2: ignore with governance — the only ignore path (the old one-click
+  // status-only ignore is gone). Validation mirrors the backend rules.
+  const openIgnore = () => { setIgnoreErrors({}); setIgnoreOpen(true); };
+  const closeIgnore = () => { setIgnoreOpen(false); setIgnoreReason(""); setIgnoreReviewBy(""); setIgnoreExpiresAt(""); setIgnoreErrors({}); };
+  const submitIgnore = async () => {
+    const input = { reason: ignoreReason, review_by: ignoreReviewBy, expires_at: ignoreExpiresAt };
+    const errors = validateIgnoreInput(input);
+    setIgnoreErrors(errors);
+    if (Object.keys(errors).length) return;
+    setIgnoreBusy(true);
+    try {
+      await submitProjectIgnore(f.project_id, { vuln_id: f.vuln_id, ...toIgnoreBody(input) });
+      closeIgnore();
+      toast(t("ignDialog.toastIgnored"), "ok");
+      reload(); bump();
+    } catch (e: any) { toast(e.message ?? t("ignDialog.toastFailed"), "error"); }
+    finally { setIgnoreBusy(false); }
   };
 
   const rescan = async () => {
@@ -191,7 +209,10 @@ export function FindingPage({ id }: { id: string }) {
             <BadgeCheck size={18} style={{ color: "var(--green)" }} />
             <div className="grow">
               <div style={{ fontWeight: 650, fontSize: 14 }}>{t("fd.verifiedTitle", { t: f.verified_at ? relativeTime(f.verified_at) : "" })}</div>
-              <div style={{ fontSize: 12.5, color: "var(--ink-3)" }}>{t("fd.verifiedBody", { cve: f.cve_id ?? f.vuln_id, comp: f.component_name, scan: f.verified_in_scan ? t("fd.verifiedInScan", { d: dayStamp(f.verified_in_scan) }) : "" })}</div>
+              {/* Yuki-1: calendar facts use shortDate everywhere on this page
+                  (KeyDates, ignore governance) — the scan date follows suit
+                  instead of mixing dayStamp with relativeTime. */}
+              <div style={{ fontSize: 12.5, color: "var(--ink-3)" }}>{t("fd.verifiedBody", { cve: f.cve_id ?? f.vuln_id, comp: f.component_name, scan: f.verified_in_scan ? t("fd.verifiedInScan", { d: shortDate(f.verified_in_scan) }) : "" })}</div>
             </div>
             {ev ? <Button size="sm" variant="ghost" icon={<History />} onClick={() => document.getElementById("evidence")?.scrollIntoView({ behavior: "smooth", block: "center" })}>{t("fd.seeEvidence")}</Button> : null}
           </div>
@@ -207,7 +228,9 @@ export function FindingPage({ id }: { id: string }) {
       {verifyState !== "idle" && !isVerified && verifyState !== "done" ? (
         <div className="box" style={{ marginTop: 14 }}>
           <div className="box-k"><RefreshCw size={13} className={verifyState === "running" ? "spin" : ""} />{verifyState === "running" ? t("fd.verifyingTitle") : t("fd.stuckTitle")}</div>
-          {verifyState === "running" ? <p>{t("fd.verifyingBody")}</p> : null}
+          {/* F7: honest duration — a verification rescan can take minutes, not
+              seconds. The busy button plus this box prevent repeated clicks. */}
+          {verifyState === "running" ? <p>{t("verify.runningBody")}</p> : null}
         </div>
       ) : null}
 
@@ -216,24 +239,47 @@ export function FindingPage({ id }: { id: string }) {
         <div>
           {isOpen ? (
             <>
-              <SectionHead title={t("fd.fixTitle")} meta={fixVer.length ? `${targetVer === fixVer[fixVer.length - 1] ? t("fd.fixMetaMin") : t("fd.fixMetaSuggested")} ${targetVer}` : t("fd.fixMetaNone")} />
+              <SectionHead title={t("fd.fixTitle")} meta={minFix ? `${t("fd.fixMetaMin")} ${minFix}` : t("fd.fixMetaNone")} />
               <div className="paper panel-pad">
-                {fixVer.length ? (
+                {minFix ? (
+                  fixState.kind === "updated" ? (
+                    // F4: derived from the record — the last scan already recorded a
+                    // version at/above the smallest recorded fix. Survives reloads;
+                    // the confirmation rescan is the offered next step.
+                    <>
+                      <div className="box quiet" style={{ marginBottom: 10 }}>
+                        <div className="box-k">{t("fixFlow.stateUpdatedTitle")}</div>
+                        <p style={{ margin: "6px 0 0", fontSize: 13 }}>{t("fixFlow.stateUpdatedBody", { name: f.component_name, v: fixState.version, min: fixState.minFix })}</p>
+                      </div>
+                      <div className="row gap-8 wrap">
+                        <Button variant="primary" icon={<ShieldCheck />} busy={verifyState === "running"} onClick={runVerify}>{t("fd.verifyByRescan")}</Button>
+                      </div>
+                    </>
+                  ) : (
                   <>
                     <div className="row gap-8 wrap" style={{ marginBottom: 8 }}>
-                      <span style={{ fontSize: 13.5 }}>{t("fd.wUpdate")} <b className="mono">{f.component_name}</b> {t("fd.wFrom")} <span className="mono">{f.component_version ?? "?"}</span> {t("fd.wTo")} <span className="mono green" style={{ fontWeight: 600 }}>{targetVer}</span> {t("fd.orLater")}</span>
+                      <span style={{ fontSize: 13.5 }}>{t("fd.wUpdate")} <b className="mono">{f.component_name}</b> {t("fd.wFrom")} <span className="mono">{f.component_version ?? "?"}</span> {t("fd.wTo")} <span className="mono green" style={{ fontWeight: 600 }}>{minFix}</span> {t("fd.orLater")}</span>
                     </div>
                     {f.component_latest && f.component_latest !== f.component_version ? <div className="muted" style={{ fontSize: 12.5, marginBottom: 8 }}>{t("fd.latestRelease", { name: f.component_name, v: f.component_latest })}</div> : null}
+                    {fixState.kind === "in-progress" ? <div className="muted" style={{ fontSize: 12.5, marginBottom: 8 }}>{t("fixFlow.stateInProgress")}</div> : null}
                     {!fixResult ? (
+                      // F1: preview first — the primary action prepares the update and
+                      // writes NOTHING (no lockfile, no status bump). Applying happens
+                      // only via the explicit second click inside the preview (same
+                      // flow as the Assets page). No instant-apply path remains.
                       <div className="row gap-8 wrap">
-                        <Button variant="primary" icon={<Wrench />} busy={fixBusy} onClick={() => startFixFlow(true)}>{t("fd.fixForMe")}</Button>
-                        <Button icon={<Terminal />} onClick={() => startFixFlow(false)} busy={fixBusy}>{t("fd.prepareCmd")}</Button>
+                        <Button variant="primary" icon={<Terminal />} busy={fixBusy} onClick={() => startFixFlow(false)}>{t("fd.prepareCmd")}</Button>
                         <span className="muted" style={{ fontSize: 12.5 }}>{t("fd.fixEditsHint")}</span>
                       </div>
                     ) : !fixResult.applied ? (
                       // Preview (M-02 apply gate): exactly what WOULD change, nothing written yet.
                       <div className="box quiet" style={{ marginBottom: 10 }}>
                         <div className="box-k">{t("fd.previewTitle")}</div>
+                        {/* F1: name the data-derived target version and why it was
+                            chosen (the engine's B9 covering target), plus the full
+                            file paths below. */}
+                        <div style={{ marginTop: 6, fontSize: 13 }}>{t("fixFlow.previewTarget", { v: fixResult.version })}</div>
+                        <div className="muted" style={{ fontSize: 12.5, marginTop: 2 }}>{t("fixFlow.previewWhy", { v: fixResult.version, name: f.component_name })}</div>
                         {fixResult.updated_files.length ? (
                           <div style={{ marginTop: 6 }}>
                             <div style={{ fontSize: 12.5, marginBottom: 4 }}>{t("fd.previewWouldEdit")}</div>
@@ -274,9 +320,10 @@ export function FindingPage({ id }: { id: string }) {
                     )}
                     <div style={{ borderTop: "1px dashed var(--rule-2)", marginTop: 12, paddingTop: 10 }}>
                       <div className="muted" style={{ fontSize: 12, fontWeight: 550, marginBottom: 4 }}>{t("fd.diy")}</div>
-                      <CodeLine command={f.ecosystem === "npm" ? `npm install ${f.component_name}@${fixVer[fixVer.length - 1]}` : f.ecosystem === "pypi" ? `pip install '${f.component_name}>=${fixVer[fixVer.length - 1]}'` : f.ecosystem === "cargo" ? `cargo update -p ${f.component_name} --precise ${fixVer[fixVer.length - 1]}` : f.ecosystem === "go" ? `go get ${f.component_name}@${fixVer[fixVer.length - 1]}` : t("fd.diyFallback", { name: f.component_name, v: fixVer[fixVer.length - 1] })} />
+                      <CodeLine command={f.ecosystem === "npm" ? `npm install ${f.component_name}@${minFix}` : f.ecosystem === "pypi" ? `pip install '${f.component_name}>=${minFix}'` : f.ecosystem === "cargo" ? `cargo update -p ${f.component_name} --precise ${minFix}` : f.ecosystem === "go" ? `go get ${f.component_name}@${minFix}` : t("fd.diyFallback", { name: f.component_name, v: minFix })} />
                     </div>
                   </>
+                  )
                 ) : (
                   <>
                     <p style={{ fontSize: 13.5, marginTop: 0 }}>{f.workaround ? <>{t("fd.workaround", { w: f.workaround })}</> : cve?.workarounds?.length ? <>{t("fd.workarounds", { list: cve.workarounds.slice(0, 3).join(" · ") })}</> : <>{t("fd.noFixBody", { line: f.fix_state === "fixed" ? t("fd.productLine") : "" })}</>}</p>
@@ -300,7 +347,11 @@ export function FindingPage({ id }: { id: string }) {
           {ex ? (
             <>
               <SectionHead title={t("fd.whyMatters")} />
-              <ExplainBox ex={ex} />
+              {/* F5: once verified, the recommendation must not tell the user to
+                  update + rescan anymore — replace it with the recorded
+                  confirmation (real verified_at date). Standalone UI fix; the
+                  backend text is adjusted in parallel by another fixer. */}
+              <ExplainBox ex={isVerified ? { ...ex, recommendation: t("verify.confirmedByRescan", { d: f.verified_at ? shortDate(f.verified_at) : "" }) } : ex} />
             </>
           ) : null}
 
@@ -352,9 +403,14 @@ export function FindingPage({ id }: { id: string }) {
                 {isOpen ? <Button variant={f.status === "in_progress" ? undefined : "primary"} icon={f.status === "in_progress" ? <Pause /> : <Play />} busy={statusBusy} onClick={() => setStatus(f.status === "in_progress" ? "open" : "in_progress")}>{f.status === "in_progress" ? t("fd.backToOpen") : t("fd.markInProgress")}</Button> : null}
                 <div className="row gap-6">
                   <Button icon={<ListPlus />} onClick={() => setTaskOpen(true)} style={{ flex: 1 }}>{f.task_id ? t("fd.addToAnotherTask") : t("fd.addToTask")}</Button>
-                  <Button icon={<XCircle />} variant="ghost" onClick={() => setStatus("ignored")} title={t("fd.ignoreTitle")}>{t("fd.ignore")}</Button>
+                  {/* F2: opens the governance dialog — the old one-click status-only
+                      ignore is removed, so no duplicate ignore path exists. */}
+                  <Button icon={<XCircle />} variant="ghost" onClick={openIgnore} title={t("fd.ignoreTitle")}>{t("fd.ignore")}</Button>
                 </div>
-                {isOpen ? <Button variant="ghost" size="sm" icon={<CheckCircle2 />} onClick={() => setStatus("resolved")} title={t("fd.fixedElsewhereTitle")}>{t("fd.fixedElsewhere")}</Button> : null}
+                {/* F3: "I fixed it elsewhere" was a dead button — the backend only
+                    accepts resolution through a confirming rescan. The honest path
+                    for the same intent is the verification rescan itself. */}
+                {isOpen ? <Button variant="ghost" size="sm" icon={<ShieldCheck />} busy={verifyState === "running"} onClick={runVerify}>{t("verify.startRescan")}</Button> : null}
               </div>
               <div className="dashed" style={{ margin: "12px 0 10px" }} />
               <div className="field">
@@ -375,7 +431,10 @@ export function FindingPage({ id }: { id: string }) {
               <dt>{t("fd.kProject")}</dt><dd><button className="btn xs ghost" style={{ padding: 0, height: "auto" }} onClick={() => navigate(`/assets/${f.project_id}`)}>{f.project_name}</button></dd>
               <dt>{t("fd.kComponent")}</dt><dd className="mono" style={{ fontSize: 12 }}>{f.component_name} {f.component_version ?? ""}</dd>
               <dt>{t("fd.kEcosystem")}</dt><dd>{ecosystemLabel(f.ecosystem)}</dd>
-              <dt>{t("fd.kFirstSeen")}</dt><dd title={absTime(f.first_seen)}>{shortDate(f.first_seen)}</dd>
+              {/* Yuki-1: recency facts use relativeTime in text everywhere on this
+                  page (header, last seen, status since, resolved, verified) with the
+                  absolute timestamp in the tooltip — first seen was the odd one out. */}
+              <dt>{t("fd.kFirstSeen")}</dt><dd title={absTime(f.first_seen)}>{relativeTime(f.first_seen)}</dd>
               <dt>{t("fd.kLastSeen")}</dt><dd title={absTime(f.last_seen)}>{relativeTime(f.last_seen)}</dd>
               <dt>{t("fd.kStatusSince")}</dt><dd title={absTime(f.status_changed_at)}>{relativeTime(f.status_changed_at)}</dd>
               {/* P3.25: the ignore decision as its own record row — reason first (or the
@@ -441,6 +500,37 @@ export function FindingPage({ id }: { id: string }) {
           <div className="row gap-8" style={{ marginTop: 10 }}>
             <CopyButton text={packFallback} label={t("fd.copyBriefing")} />
             <span className="muted" style={{ fontSize: 12 }}>{t("fd.packModalHint")}</span>
+          </div>
+        </Modal>
+      ) : null}
+      {/* F2: ignore with governance — reason required, review/expiry optional
+          (ISO date inputs). Submits to POST /projects/{id}/ignore via
+          submitProjectIgnore; afterwards the detail reloads and the ignore row
+          appears through findingIgnoreFrom. */}
+      {ignoreOpen ? (
+        <Modal title={t("fd.ignoreTitle")} icon={<XCircle />} onClose={closeIgnore} width={520}>
+          <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>{t("ignDialog.bodyNote")}</p>
+          <div className="field">
+            <label htmlFor="ign-reason">{t("ignDialog.reasonLabel")}</label>
+            <textarea id="ign-reason" className="textarea" rows={3} value={ignoreReason} onChange={(e) => setIgnoreReason(e.target.value)} placeholder={t("ignDialog.reasonPh")} autoFocus aria-invalid={ignoreErrors.reason ? true : undefined} />
+            {ignoreErrors.reason ? <div className="red" style={{ fontSize: 12.5, marginTop: 4 }}>{t("ignDialog.errReason")}</div> : null}
+          </div>
+          <div className="row gap-8" style={{ marginTop: 8 }}>
+            <div className="field grow">
+              <label htmlFor="ign-review">{t("ignDialog.reviewBy")} <span className="faint">{t("w.optional")}</span></label>
+              <input id="ign-review" type="date" className="input" value={ignoreReviewBy} onChange={(e) => setIgnoreReviewBy(e.target.value)} aria-invalid={ignoreErrors.review_by ? true : undefined} />
+              {ignoreErrors.review_by ? <div className="red" style={{ fontSize: 12.5, marginTop: 4 }}>{t("ignDialog.errDate")}</div> : null}
+            </div>
+            <div className="field grow">
+              <label htmlFor="ign-expires">{t("ignDialog.expiresAt")} <span className="faint">{t("w.optional")}</span></label>
+              <input id="ign-expires" type="date" className="input" value={ignoreExpiresAt} onChange={(e) => setIgnoreExpiresAt(e.target.value)} aria-invalid={ignoreErrors.expires_at ? true : undefined} />
+              {ignoreErrors.expires_at === "future" ? <div className="red" style={{ fontSize: 12.5, marginTop: 4 }}>{t("ignDialog.errExpiresFuture")}</div> : ignoreErrors.expires_at ? <div className="red" style={{ fontSize: 12.5, marginTop: 4 }}>{t("ignDialog.errDate")}</div> : null}
+            </div>
+          </div>
+          <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>{t("ignDialog.dateHint")}</div>
+          <div className="row gap-8" style={{ marginTop: 12 }}>
+            <Button variant="primary" busy={ignoreBusy} onClick={submitIgnore}>{t("ignDialog.submit")}</Button>
+            <Button variant="ghost" onClick={closeIgnore}>{t("w.cancel")}</Button>
           </div>
         </Modal>
       ) : null}
@@ -511,25 +601,32 @@ function AskAi({ id }: { id: string }) {
 
 function EvidenceCard({ ev, f }: { ev: VerificationEvidence; f: Finding }) {
   const { t } = useI18n();
+  // F6: the first scan reference belongs to the scan that created the evidence row
+  // (before and after then describe the same moment). Without a later reference —
+  // or a finding the pipeline already closed — the after card must not echo the
+  // before values as if a post-fix scan had run.
+  const afterMeasured = afterScanMeasured(ev, f.status);
   return (
     <div className="paper panel-pad">
       <div className="row gap-8 wrap" style={{ marginBottom: 10 }}>
-        <Chip tone="green"><Check size={12} />{ev.scans.length ? t("fd.recordedIn", { n: ev.scans.length }) : t("fd.recordedByRescan")}</Chip>
+        <Chip tone={afterMeasured ? "green" : "amber"}><Check size={12} />{afterMeasured ? (ev.scans.length ? t("fd.recordedIn", { n: ev.scans.length }) : t("fd.recordedByRescan")) : t("verify.evidencePendingChip")}</Chip>
         {f.verified_at ? <span className="muted" style={{ fontSize: 12.5 }}>{t("fd.verifiedAgo", { t: relativeTime(f.verified_at) })}</span> : null}
       </div>
       <div className="row gap-12 wrap" style={{ alignItems: "center", marginBottom: 12 }}>
         <div className="box quiet" style={{ padding: "8px 12px", background: "var(--surface)" }}><div className="muted" style={{ fontSize: 11 }}>{t("fd.beforeFix")}</div><div className="mono" style={{ fontSize: 13 }}>{ev.before_version ?? "?"} <span className="faint" style={{ fontFamily: "var(--font-sans)" }}>· {t("fd.matchingRecords", { n: ev.before_ids.length })}</span></div></div>
         <ArrowRight size={18} className="faint" />
-        <div className="box ok" style={{ padding: "8px 12px" }}><div className="muted" style={{ fontSize: 11 }}>{t("fd.afterFix")}</div><div className="mono" style={{ fontSize: 13 }}>{ev.after_version ?? "?"} <span className="faint" style={{ fontFamily: "var(--font-sans)" }}>· {t("fd.matchingRecords", { n: ev.after_ids.length })}</span></div></div>
+        <div className={afterMeasured ? "box ok" : "box quiet"} style={{ padding: "8px 12px" }}><div className="muted" style={{ fontSize: 11 }}>{t("fd.afterFix")}</div>{afterMeasured ? <div className="mono" style={{ fontSize: 13 }}>{ev.after_version ?? "?"} <span className="faint" style={{ fontFamily: "var(--font-sans)" }}>· {t("fd.matchingRecords", { n: ev.after_ids.length })}</span></div> : <div className="muted" style={{ fontSize: 12.5, marginTop: 2 }}>{t("verify.afterPending")}</div>}</div>
       </div>
-      {(ev.gone_ids.length > 0 || ev.new_ids.length > 0) ? (
+      {afterMeasured && (ev.gone_ids.length > 0 || ev.new_ids.length > 0) ? (
         <div className="row gap-16 wrap" style={{ marginBottom: 10 }}>
           {ev.gone_ids.length ? <div><div className="muted" style={{ fontSize: 11.5, fontWeight: 550, marginBottom: 3 }}>{t("fd.goneTitle")}</div><div className="chips">{ev.gone_ids.slice(0, 6).map((x) => <Chip key={x} mono tone="green">{x}</Chip>)}</div></div> : null}
           {ev.new_ids.length ? <div><div className="muted" style={{ fontSize: 11.5, fontWeight: 550, marginBottom: 3 }}>{t("fd.newTitle")}</div><div className="chips">{ev.new_ids.slice(0, 6).map((x) => <Chip key={x} mono tone="amber">{x}</Chip>)}</div></div> : null}
         </div>
       ) : null}
       {ev.scans.length ? (
-        <div className="muted" style={{ fontSize: 12 }}>{t("fd.scansLabel")} {ev.scans.map((s, i) => <span key={s} className="mono" style={{ marginRight: 6 }}>{s.slice(0, 8)}{i < ev.scans.length - 1 ? "," : ""}</span>)}</div>
+        // F6: readable scan references ("Scan 1, Scan 2") instead of raw hex id
+        // prefixes — the full id stays available in the tooltip.
+        <div className="muted" style={{ fontSize: 12 }}>{t("fd.scansLabel")} {ev.scans.map((s, i) => <span key={s} className="mono" style={{ marginRight: 6 }} title={s}>{t("verify.scanOrdinal", { n: i + 1 })}{i < ev.scans.length - 1 ? "," : ""}</span>)}</div>
       ) : null}
       <div className="muted" style={{ fontSize: 12, marginTop: 8, lineHeight: 1.45 }}>{t("fd.evidenceExplains")} {isVerdict(ev, f, t)}{ev.after_fix_ok && ev.before_fix_ok ? ` ${t("fd.verdictStillMatches")}` : ""}</div>
     </div>
