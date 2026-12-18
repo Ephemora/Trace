@@ -1196,6 +1196,12 @@ const en = {
   "gv.hint": "Drag to pan, use the buttons to zoom, click to focus a node, double-click to open it.",
   "gv.mostExposed": "Most exposed:",
 
+  /* ---- Graph keyboard access (P3.25) — own `graph.*` group ---- */
+  "graph.kbdHint": "The graph is keyboard-accessible: Tab enters the node layer. Arrow keys move between nodes — up and down follow the dependency hierarchy towards or away from the project root. Enter or Space opens a node's detail like a click, Esc closes it again. Home and End jump to the first or last node.",
+  "graph.nodeWithFindings": "{name}, {n} open finding(s)",
+  "graph.nodeClean": "{name}, no open findings",
+  "graph.projectNode": "Project root {name}",
+
   /* ---- CveDossier (shared CVE/advisory blocks) ---- */
   "cd.yourAssets": "Your assets",
   "cd.assetsAffected": "{title} affected ({n})",
@@ -2516,6 +2522,12 @@ const de: Dict = {
   "gv.lodHint": "Zoom näher heran für mehr Labels und CVE-IDs.",
   "gv.hint": "Ziehen verschiebt, Zoomen über die Buttons, Klicken fokussiert einen Knoten, Doppelklick öffnet ihn.",
   "gv.mostExposed": "Am stärksten betroffen:",
+
+  /* ---- Graph-Tastaturzugang (P3.25) — eigene `graph.*`-Gruppe ---- */
+  "graph.kbdHint": "Der Graph ist per Tastatur bedienbar: Tab wechselt in die Knotenebene. Die Pfeiltasten bewegen zwischen Knoten — hoch und runter folgen der Abhängigkeitshierarchie zum Projekt-Root bzw. von ihm weg. Eingabe oder Leertaste öffnet das Node-Detail wie ein Klick, Esc schließt es wieder. Home und End springen zum ersten bzw. letzten Knoten.",
+  "graph.nodeWithFindings": "{name}, {n} offene Funds",
+  "graph.nodeClean": "{name}, keine offenen Funds",
+  "graph.projectNode": "Projekt-Root {name}",
 
   /* ---- CveDossier (geteilte CVE-/Advisory-Blöcke) ---- */
   "cd.yourAssets": "Deine Assets",
@@ -3855,6 +3867,12 @@ const ja: Dict = {
   "gv.lodHint": "ズームするとラベルとCVE IDが増えます。",
   "gv.hint": "ドラッグで移動、ボタンでズーム、クリックでノードにフォーカス、ダブルクリックで開きます。",
   "gv.mostExposed": "露出が最大:",
+
+  /* ---- グラフのキーボード操作 (P3.25) — 専用 `graph.*` グループ ---- */
+  "graph.kbdHint": "グラフはキーボードで操作できます:Tabでノード層に入ります。矢印キーでノード間を移動し、上下はプロジェクトルートへ向かう、またはルートから離れる依存関係の階層に従います。Enterまたはスペースでクリックと同じようにノードの詳細を開き、Escで閉じます。HomeとEndで最初と最後のノードに移動します。",
+  "graph.nodeWithFindings": "{name}、オープンな検出結果 {n} 件",
+  "graph.nodeClean": "{name}、オープンな検出結果なし",
+  "graph.projectNode": "プロジェクトルート {name}",
 
   /* ---- CveDossier (shared CVE/advisory blocks) ---- */
   "cd.yourAssets": "自分のアセット",

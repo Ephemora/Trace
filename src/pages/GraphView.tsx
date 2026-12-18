@@ -27,6 +27,7 @@ import { badgeText, cveSubLine, lodBand, placeLabels, shouldLabel, shouldShowCve
 import { denseBounds, deterministicLayout } from "../lib/graph/layout";
 import { DEFAULT_FILTERS, egoSet, filtersToQuery, hasActiveFilters, parseFilters, visibleComponents, type GraphFilterState } from "../lib/graph/filters";
 import { fillFor, resolveGraphColors, severityColor, withAlpha, type GraphColors } from "../lib/graph/colors";
+import { buildKeyboardNavIndex, navStep, type KeyboardNavIndex, type NavDirection } from "../lib/graph/keyboardNav";
 
 /** Numbers shared with the rest of the project page (same source of truth). */
 export interface GraphStats {
@@ -35,6 +36,14 @@ export interface GraphStats {
   affected: number;
   outdated: number;
   openFindings: number;
+}
+
+/** Arrow-key semantics for the graph's keyboard layer (roving tabindex). */
+const NAV_KEYS: Record<string, NavDirection> = { ArrowRight: "next", ArrowLeft: "prev", ArrowDown: "down", ArrowUp: "up", Home: "first", End: "last" };
+
+/** DOM id of the sr-only focus button for a graph node (see keyboardNav.ts). */
+function nodeButtonId(id: string): string {
+  return `gv-node-${id}`;
 }
 
 function useThemeTick(): number {
@@ -107,6 +116,18 @@ export function GraphView({ graph, projectId, stats }: { graph: ApiGraph | null;
     });
   }, [model, filters, selected, hop]);
 
+  // Keyboard layer (P3.25): deterministic focus order + hierarchy over the
+  // *visible* nodes only — hidden nodes are never focusable (parity with mouse).
+  const nav = useMemo<KeyboardNavIndex | null>(() => {
+    if (!model) return null;
+    return buildKeyboardNavIndex({
+      projectId: model.project?.id ?? null,
+      nodes: model.components.map((c) => ({ id: c.id, name: c.name })),
+      edges: model.edges,
+      visible,
+    });
+  }, [model, visible]);
+
   const sevCounts = useMemo(() => {
     const m: Record<string, number> = { critical: 0, high: 0, medium: 0, low: 0 };
     for (const c of model?.components ?? []) if (c.vulnCount > 0 && c.severity) m[c.severity] = (m[c.severity] ?? 0) + 1;
@@ -150,16 +171,20 @@ export function GraphView({ graph, projectId, stats }: { graph: ApiGraph | null;
   const importanceRef = useRef(importance);
   const hiliteRef = useRef<Set<string> | null>(null);
   const mouseRef = useRef<{ x: number; y: number } | null>(null);
+  const focusRef = useRef<string | null>(null);
   const drawLabelsRef = useRef<(() => void) | null>(null);
   const refitCanvasRef = useRef<(() => void) | null>(null);
   const [zoomPct, setZoomPct] = useState(100);
   const [hoverId, setHoverId] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
+  // Roving-tabindex anchor of the sr-only keyboard layer (sr-only buttons per node).
+  const [focusId, setFocusId] = useState<string | null>(null);
 
   visibleRef.current = visible;
   selectedRef.current = selected;
   modelRef.current = model;
   importanceRef.current = importance;
+  focusRef.current = focusId;
 
   const hiliteFor = useCallback((id: string | null): Set<string> | null => {
     const m = modelRef.current;
@@ -263,6 +288,9 @@ export function GraphView({ graph, projectId, stats }: { graph: ApiGraph | null;
     };
     fitCanvas();
     refitCanvasRef.current = fitCanvas;
+    // The canvases are visual-only for assistive tech; semantics live in the
+    // sr-only button layer below (sigma's WebGL stage has no per-node DOM).
+    for (const cv of Array.from(el.querySelectorAll("canvas"))) cv.setAttribute("aria-hidden", "true");
 
     // Camera: zoom % display + LOD band + label redraw (debounced while moving).
     let movingTimer: number | undefined;
@@ -319,6 +347,7 @@ export function GraphView({ graph, projectId, stats }: { graph: ApiGraph | null;
           band: bandRef.current,
           selected: selectedRef.current,
           hovered: hoveredRef.current,
+          focus: focusRef.current,
           importance: importanceRef.current,
           visible: visibleRef.current,
           model: m,
@@ -340,8 +369,11 @@ export function GraphView({ graph, projectId, stats }: { graph: ApiGraph | null;
       sigma.refresh();
     });
     sigma.on("leaveNode", () => {
-      hoveredRef.current = null;
-      hiliteRef.current = selectedRef.current ? hiliteFor(selectedRef.current) : null;
+      // Keyboard focus (focusRef) keeps the highlight when the pointer leaves —
+      // for mouse-only users focusRef is null, so behavior is unchanged.
+      const keep = focusRef.current ?? selectedRef.current;
+      hoveredRef.current = focusRef.current;
+      hiliteRef.current = keep ? hiliteFor(keep) : null;
       setHoverId(null);
       sigma.refresh();
     });
@@ -432,6 +464,39 @@ export function GraphView({ graph, projectId, stats }: { graph: ApiGraph | null;
     },
     [gGraph],
   );
+
+  // ── Keyboard focus: visuals + camera framing (P3.25) ───────────────────────
+  // Keyboard focus mirrors the hover visual language (forced label, neighbor
+  // highlight) plus a solid focus ring drawn on the label layer — and pans the
+  // camera so the focused node stays in view.
+  const centerOn = useCallback(
+    (id: string | null) => {
+      const sigma = sigmaRef.current;
+      const g = gGraph;
+      if (!sigma || !g || !id || !g.hasNode(id)) return;
+      const { width, height } = sigma.getDimensions();
+      const x = g.getNodeAttribute(id, "x") as number;
+      const y = g.getNodeAttribute(id, "y") as number;
+      const vp = sigma.graphToViewport({ x, y });
+      const m = 80;
+      if (vp.x >= m && vp.x <= width - m && vp.y >= m && vp.y <= height - m) return;
+      const p = graphNormalizer(g)({ x, y });
+      void sigma.getCamera().animate({ x: p.x, y: p.y }, { duration: 160 });
+    },
+    [gGraph],
+  );
+  useEffect(() => {
+    hoveredRef.current = focusId;
+    hiliteRef.current = focusId ? hiliteFor(focusId) : selectedRef.current ? hiliteFor(selectedRef.current) : null;
+    sigmaRef.current?.refresh();
+    drawLabelsRef.current?.();
+    centerOn(focusId);
+  }, [focusId, hiliteFor, centerOn]);
+
+  // Drop the roving anchor when its node leaves the visible set (filters/ego).
+  useEffect(() => {
+    if (focusId && (!nav || !nav.rank.has(focusId))) setFocusId(null);
+  }, [nav, focusId]);
 
   // Refit whenever the visible set changes (progressive disclosure stays framed).
   const fitKey = `${filters.view}|${filters.severities.join(",")}|${filters.kev}|${filters.fix}|${filters.outdated}|${filters.dep}|${filters.ecos.join(",")}|${selected}|${hop}|${ready}`;
@@ -564,8 +629,37 @@ export function GraphView({ graph, projectId, stats }: { graph: ApiGraph | null;
         ) : null}
       </div>
 
-      {/* Graph */}
-      <div className="graph-wrap" ref={wrapRef} style={{ height: 560 }} role="img" aria-label={t("gv.svgAria")}>
+      {/* Graph — for AT the semantics live in the sr-only keyboard layer below
+          (P3.25); the WebGL stage itself is aria-hidden and stays mouse/touch-only. */}
+      <div className="graph-wrap" ref={wrapRef} style={{ height: 560 }} role="group" aria-label={t("gv.svgAria")} aria-describedby="gv-kbd-hint">
+        <p id="gv-kbd-hint" className="sr-only">{t("graph.kbdHint")}</p>
+        {nav && nav.order.length
+          ? nav.order.map((id) => {
+              const proj = model.project;
+              const isProject = !!proj && id === proj.id;
+              const c = isProject ? null : model.byId.get(id);
+              const base = isProject ? proj?.name ?? id : c ? `${c.name}${c.version ? ` ${c.version}` : ""}` : id;
+              const n = c?.openFindings ?? 0;
+              const label = isProject
+                ? t("graph.projectNode", { name: base })
+                : n > 0
+                  ? t("graph.nodeWithFindings", { name: base, n })
+                  : t("graph.nodeClean", { name: base });
+              return (
+                <button
+                  key={id}
+                  id={nodeButtonId(id)}
+                  type="button"
+                  className="sr-only"
+                  tabIndex={(focusId ?? nav.order[0]) === id ? 0 : -1}
+                  aria-label={label}
+                  onFocus={() => setFocusId(id)}
+                  onKeyDown={onNavKeyDown}
+                  onClick={() => patchQuery({ gsel: selectedRef.current === id ? undefined : id, ghop: undefined })}
+                />
+              );
+            })
+          : null}
         {visible.size === 0 ? (
           <div className="gv-empty">
             <Empty title={t("gv.nothingVisible")} actions={<Button size="sm" icon={<RotateCcw />} onClick={resetFilters}>{t("gv.resetFilters")}</Button>}>
@@ -631,6 +725,30 @@ export function GraphView({ graph, projectId, stats }: { graph: ApiGraph | null;
   function sizesW(): number {
     return wrapRef.current?.clientWidth ?? 900;
   }
+
+  /**
+   * Keyboard layer (P3.25): ←/→ prev/next in the deterministic order (wraps),
+   * ↑/↓ along the dependency hierarchy, Home/End, Esc closes the detail —
+   * Enter/Space stay native button activation (= the mouse-click path).
+   */
+  function onNavKeyDown(e: React.KeyboardEvent) {
+    if (!nav || nav.order.length === 0) return;
+    if (e.key === "Escape") {
+      if (selectedRef.current) {
+        e.preventDefault();
+        patchQuery({ gsel: undefined, ghop: undefined });
+      }
+      return;
+    }
+    const dir = NAV_KEYS[e.key];
+    if (!dir) return;
+    e.preventDefault();
+    const target = navStep(nav, focusId, dir);
+    if (target && target !== focusId) {
+      setFocusId(target);
+      document.getElementById(nodeButtonId(target))?.focus();
+    }
+  }
 }
 
 /* ── Label layer: collision-checked, LOD-aware, haloed ─────────────────────── */
@@ -646,6 +764,8 @@ interface LayerState {
   band: LodBand;
   selected: string | null;
   hovered: string | null;
+  /** Roving-tabindex anchor of the keyboard layer (solid focus ring). */
+  focus: string | null;
   importance: Map<string, number>;
   visible: Set<string>;
   model: GraphModel;
@@ -653,7 +773,7 @@ interface LayerState {
 
 function drawLabelLayer(ctx: CanvasRenderingContext2D, sigma: Sigma, layer: LayerState, env: DrawCtx) {
   const { colors, w: envW, h: envH } = env;
-  const { band, selected, hovered, importance, visible, model } = layer;
+  const { band, selected, hovered, focus, importance, visible, model } = layer;
   const family = getComputedStyle(document.body).fontFamily || "Inter, sans-serif";
   const mono = getComputedStyle(document.documentElement).getPropertyValue("--font-mono").trim() || "ui-monospace, monospace";
 
@@ -763,6 +883,7 @@ function drawLabelLayer(ctx: CanvasRenderingContext2D, sigma: Sigma, layer: Laye
 
   // Node-level decorations first (under the labels).
   if (selected) drawRing(ctx, sigma, selected, colors);
+  if (focus) drawFocusRing(ctx, sigma, focus, colors, focus === selected);
   for (const key of visible) {
     const c = model.byId.get(key);
     if (c?.kevCount) drawKevDot(ctx, sigma, key, importance.get(key) ?? 0, colors);
@@ -784,6 +905,50 @@ function drawRing(ctx: CanvasRenderingContext2D, sigma: Sigma, key: string, colo
   ctx.arc(vp.x, vp.y, r, 0, Math.PI * 2);
   ctx.stroke();
   ctx.setLineDash([]);
+}
+
+/**
+ * Solid focus ring for the keyboard layer — deliberately NOT the browser
+ * default and NOT `--focus` (red = severity coding in this graph). It uses the
+ * edge/direct-dependency ink from the panel/edge scheme, with a surface-colored
+ * halo for contrast on every theme surface.
+ */
+function drawFocusRing(ctx: CanvasRenderingContext2D, sigma: Sigma, key: string, colors: GraphColors, alsoSelected: boolean) {
+  const g = sigma.getGraph();
+  if (!g.hasNode(key)) return;
+  const vp = sigma.graphToViewport({ x: g.getNodeAttribute(key, "x"), y: g.getNodeAttribute(key, "y") });
+  const r = sigma.scaleSize(g.getNodeAttribute(key, "size") as number) + (alsoSelected ? 8 : 5.5);
+  ctx.beginPath();
+  ctx.strokeStyle = colors.surface;
+  ctx.lineWidth = 5;
+  ctx.arc(vp.x, vp.y, r, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.strokeStyle = colors.ink;
+  ctx.lineWidth = 1.8;
+  ctx.arc(vp.x, vp.y, r, 0, Math.PI * 2);
+  ctx.stroke();
+}
+
+/**
+ * Replicates sigma's extent → [0,1]² normalization so a single node can be
+ * targeted in camera space (same math as in `fit`, kept local to avoid
+ * touching the verified mouse path).
+ */
+function graphNormalizer(g: Graph): (p: { x: number; y: number }) => { x: number; y: number } {
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  g.forEachNode((_key, attrs) => {
+    const x = attrs.x as number;
+    const y = attrs.y as number;
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  });
+  const ratio = Math.max(maxX - minX, maxY - minY) || 1;
+  const dX = (maxX + minX) / 2;
+  const dY = (maxY + minY) / 2;
+  return (p) => ({ x: 0.5 + (p.x - dX) / ratio, y: 0.5 + (p.y - dY) / ratio });
 }
 
 function drawKevDot(ctx: CanvasRenderingContext2D, sigma: Sigma, key: string, score: number, colors: GraphColors) {
