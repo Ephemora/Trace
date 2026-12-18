@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, ArrowUpRight, Box, CalendarClock, Check, Container, Download, FileCode2, FolderKanban, FolderOpen, GitBranch, Layers, Loader2, Monitor, Pencil as Edit, Play, Plus, RefreshCw, ShieldAlert, Trash2, Upload } from "lucide-react";
 import { api, downloadUrl, pickPath } from "../lib/api";
+import { totalOpenFindings, unknownOpenCount } from "../lib/findings";
 import { cls, dayStamp, duration, ecosystemLabel, relativeTime, sev, trunc } from "../lib/format";
 import { useI18n, type MessageKey } from "../lib/i18n";
 import { navigate, useQueryState } from "../lib/router";
@@ -46,7 +47,12 @@ export function AssetsPage() {
 
 function ProjectCard({ p }: { p: Project }) {
   const { t } = useI18n();
-  const total = p.critical_findings + p.high_findings + p.medium_findings + p.low_findings;
+  // B3-UI: open_findings includes "unknown"-severity findings (e.g. RUSTSEC without
+  // scores) that the four named buckets miss — derive them so the card total matches
+  // the open-findings count and a project with ONLY unknown findings does not show
+  // "no open findings".
+  const unknownFindings = unknownOpenCount(p.open_findings, p.critical_findings, p.high_findings, p.medium_findings, p.low_findings);
+  const total = totalOpenFindings(p.open_findings, p.critical_findings, p.high_findings, p.medium_findings, p.low_findings);
   return (
     <button className="proj-card" onClick={() => navigate(`/assets/${p.id}`)}>
       <div className="row top">
@@ -67,6 +73,7 @@ function ProjectCard({ p }: { p: Project }) {
             {p.high_findings > 0 ? <span>{t("exp.barHigh", { n: p.high_findings })}</span> : null}
             {p.medium_findings > 0 ? <span>{t("exp.barMedium", { n: p.medium_findings })}</span> : null}
             {p.low_findings > 0 ? <span>{t("exp.barLow", { n: p.low_findings })}</span> : null}
+            {unknownFindings > 0 ? <span className="faint">{t("exp.barUnknown", { n: unknownFindings })}</span> : null}
           </>
         ) : <span>{p.last_scan_at ? t("assets.noOpenFindings") : t("assets.notScannedYet")}</span>}
         {p.resolved_findings > 0 ? <span className="muted">{t("assets.nResolved", { n: p.resolved_findings, s: "" })}</span> : null}
@@ -293,6 +300,7 @@ export function ProjectPage({ id }: { id: string }) {
         <div className="s"><div className="v">{severityCounts.high}</div><div className="k">{t("assets.kHighOpen")}</div></div>
         <div className="s"><div className="v">{severityCounts.medium}</div><div className="k">{t("assets.kMediumOpen")}</div></div>
         <div className="s"><div className="v">{severityCounts.low}</div><div className="k">{t("assets.kLowOpen")}</div></div>
+        <div className="s"><div className="v" style={{ color: severityCounts.unknown ? "var(--ink-2)" : undefined }}>{severityCounts.unknown}</div><div className="k">{t("assets.kUnknownOpen")}</div></div>
         <div className="s"><div className="v" style={{ color: resolvedPending.length ? "var(--amber)" : undefined }}>{resolvedPending.length}</div><div className="k">{t("assets.kAwaiting")}</div></div>
         <div className="s"><div className="v">{verified.length}</div><div className="k">{t("assets.kVerifiedFixed")}</div></div>
         <div className="s"><div className="v">{p.outdated_components}</div><div className="k">{t("assets.kOutdated")}</div></div>

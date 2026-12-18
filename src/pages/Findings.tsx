@@ -11,7 +11,7 @@ import { Button, Chip, EcoChip, Empty, ErrorState, KevTag, Modal, PageHead, Scor
 export function FindingsPage() {
   const { t } = useI18n();
   const [q, setQ] = useQueryState();
-  const { status: engineStatus } = useStore();
+  const { status: engineStatus, exposure } = useStore();
   const { data: projects } = useAsync(() => api.projects(), []);
   const status = q.status ?? "open,in_progress";
   const severity = q.severity ?? "";
@@ -42,6 +42,15 @@ export function FindingsPage() {
     return c;
   }, [data]);
 
+  // B13: "Awaiting verification" must show its count on the default view too. The default
+  // loads ?status=open,in_progress, so `counts` above never sees resolved rows. Instead of a
+  // second fetch we reuse the /exposure payload the store already loads and refreshes globally
+  // (store.tsx) — its `resolved_unverified` is exactly COUNT(status='resolved') (exposure.rs).
+  // The button clears project/severity filters on click, so the global number matches what the
+  // click delivers. `counts.resolved` stays as the fallback until exposure has loaded (and when
+  // the resolved tab is already open, where the rows carry the same number).
+  const awaitingCount = exposure ? exposure.resolved_unverified : (counts.resolved ?? 0);
+
   const toggle = (id: string) => setSel((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; });
   const allSelected = filtered.length > 0 && filtered.every((f) => sel.has(f.id));
 
@@ -57,7 +66,7 @@ export function FindingsPage() {
   return (
     <div className="page">
       <PageHead title={t("nav.findings")} sub={t("find.sub")} actions={<>
-        <Button icon={<ShieldCheck />} variant={counts.resolved ? "primary" : undefined} onClick={() => setQ({ status: "resolved", severity: undefined, project: undefined, kev: undefined })}>{t("find.awaiting")}{counts.resolved ? ` (${counts.resolved})` : ""}</Button>
+        <Button icon={<ShieldCheck />} variant={awaitingCount > 0 ? "primary" : undefined} onClick={() => setQ({ status: "resolved", severity: undefined, project: undefined, kev: undefined })}>{t("find.awaiting")}{awaitingCount > 0 ? ` (${awaitingCount})` : ""}</Button>
       </>} />
 
       <div className="row gap-8 wrap" style={{ marginBottom: 10 }}>
@@ -66,7 +75,7 @@ export function FindingsPage() {
         ]} />
         <div className="grow" />
         <div className="searchbox" style={{ width: 230 }}><input style={{ height: 28, paddingLeft: 28 }} value={search} onChange={(e) => setSearch(e.target.value)} placeholder={t("find.searchPh")} aria-label={t("find.searchAria")} /><Search className="sb-ic" style={{ top: 7 }} aria-hidden /></div>
-        <select className="select sm" value={severity} onChange={(e) => setQ({ severity: e.target.value || undefined })} aria-label={t("feed.ariaSeverity")}><option value="">{t("feed.anySeverity")}</option><option value="critical">{t("sev.critical")}</option><option value="high">{t("sev.high")}</option><option value="medium">{t("sev.medium")}</option><option value="low">{t("sev.low")}</option></select>
+        <select className="select sm" value={severity} onChange={(e) => setQ({ severity: e.target.value || undefined })} aria-label={t("feed.ariaSeverity")}><option value="">{t("feed.anySeverity")}</option><option value="critical">{t("sev.critical")}</option><option value="high">{t("sev.high")}</option><option value="medium">{t("sev.medium")}</option><option value="low">{t("sev.low")}</option><option value="unknown">{t("sev.unknown")}</option></select>
         <select className="select sm" value={project} onChange={(e) => setQ({ project: e.target.value || undefined })} aria-label={t("find.ariaProject")}><option value="">{t("find.allProjects")}</option>{(projects ?? []).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</select>
         <select className="select sm" value={prio} onChange={(e) => setQ({ priority: e.target.value || undefined })} aria-label={t("find.ariaPriority")}><option value="">{t("find.anyPriority")}</option>{Object.keys(PRIORITY_LABEL).map((k) => <option key={k} value={k}>{priorityLabel(k)}</option>)}</select>
         <button className={cls("btn sm", kev && "primary")} onClick={() => setQ({ kev: kev ? undefined : "1" })} title={t("find.kevTitle")}><Flame size={13} />{t("find.kevOnly")}</button>
