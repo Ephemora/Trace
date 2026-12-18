@@ -95,7 +95,7 @@ enum FeedCmd {
         #[arg(long)] severity: Option<String>,
         #[arg(long)] source: Option<String>,
         #[arg(long)] product: Option<String>,
-        /// 24h, 7d, 30d or ISO date
+        /// 24h, 7d, 30d, 90d or ISO date (RFC 3339 or YYYY-MM-DD); invalid values are a usage error
         #[arg(long, default_value = "7d")] since: String,
         #[arg(long)] unread: bool,
         #[arg(long)] affected: bool,
@@ -334,22 +334,38 @@ fn resolve_finding(db: &Db, id: &str) -> Result<Finding> {
     .ok_or_else(|| anyhow!("finding not found: {id}"))
 }
 
-fn parse_since(s: &str) -> Option<String> {
+/// Parse the `--since` value of `feed list`. Accepted forms (help contract):
+/// `24h`, `7d`, `30d`, `90d` (relative windows) and ISO timestamps — RFC 3339
+/// (`2026-01-31T12:00:00Z`) or a plain date (`2026-01-31`, UTC midnight).
+/// Everything is normalized to UTC RFC 3339 with millisecond precision and a
+/// `Z` suffix, exactly the format `db::now()` stores, so the string
+/// comparison in `feed::list_feed` orders correctly across formats.
+/// An invalid value is an error, never a silently dropped filter: that
+/// turned `feed list --since bananas` into "show everything" (false
+/// negative). `90d` was already accepted here but missing from the help
+/// contract — supported and documented now instead of removed: a longer
+/// intelligence window is useful and silently dropping a working feature
+/// would only shrink the CLI.
+fn parse_since(s: &str) -> Result<Option<String>, String> {
+    const RFC: chrono::SecondsFormat = chrono::SecondsFormat::Millis;
     let n = s.trim();
-    let mapped = match n {
+    let hours = match n {
         "24h" => Some(24),
         "7d" => Some(24 * 7),
         "30d" => Some(24 * 30),
         "90d" => Some(24 * 90),
         _ => None,
     };
-    if let Some(h) = mapped {
-        return Some((chrono::Utc::now() - chrono::Duration::hours(h)).to_rfc3339());
+    if let Some(h) = hours {
+        return Ok(Some((chrono::Utc::now() - chrono::Duration::hours(h)).to_rfc3339_opts(RFC, true)));
     }
-    if chrono::DateTime::parse_from_rfc3339(n).is_ok() || chrono::NaiveDate::parse_from_str(n, "%Y-%m-%d").is_ok() {
-        return Some(n.to_string());
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(n) {
+        return Ok(Some(dt.with_timezone(&chrono::Utc).to_rfc3339_opts(RFC, true)));
     }
-    None
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(n, "%Y-%m-%d") {
+        return Ok(Some(d.and_hms_opt(0, 0, 0).expect("00:00:00 is a valid time").and_utc().to_rfc3339_opts(RFC, true)));
+    }
+    Err(format!("invalid --since value '{s}' (allowed: 24h, 7d, 30d, 90d, or an ISO date like 2026-01-31 / RFC 3339 timestamp)"))
 }
 
 fn trunc(s: &str, n: usize) -> String {
@@ -494,7 +510,8 @@ async fn run(cli: Cli) -> Result<()> {
     match cmd {
         Cmd::Feed(c) => match c {
             FeedCmd::List { kind, severity, source, product, since, unread, affected, q, limit, json } => {
-                let (mut items, total) = list_feed(&db, &FeedQuery { event_type: kind, severity, source, product, since: parse_since(&since), unread: Some(unread), affected_only: Some(affected), q, per_page: Some(limit), ..Default::default() })?;
+                let since_q = match parse_since(&since) { Ok(v) => v, Err(e) => usage_error(e) };
+                let (mut items, total) = list_feed(&db, &FeedQuery { event_type: kind, severity, source, product, since: since_q, unread: Some(unread), affected_only: Some(affected), q, per_page: Some(limit), ..Default::default() })?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&serde_json::json!({"items": items, "total": total}))?);
                 } else {
@@ -510,9 +527,18 @@ async fn run(cli: Cli) -> Result<()> {
             }
             FeedCmd::Sync { source } => {
                 let engine = Engine::new(Arc::new(db))?;
+                let known: Vec<String> = engine::list_sources(&engine.db)?.into_iter().map(|s| s.id).collect();
                 let ids: Vec<String> = match source {
-                    Some(s) => vec![s],
-                    None => engine::list_sources(&engine.db)?.into_iter().map(|s| s.id).collect(),
+                    Some(s) => {
+                        // A mistyped source must fail the command (exit 1) instead
+                        // of printing ✗ and exiting 0 — scripts rely on the exit
+                        // code contract in docs/CLI.md.
+                        if !known.iter().any(|k| k == &s) {
+                            return Err(anyhow!("unknown source '{s}' (available: {})", known.join(", ")));
+                        }
+                        vec![s]
+                    }
+                    None => known,
                 };
                 for id in ids {
                     eprintln!("syncing {id} …");
@@ -1064,6 +1090,35 @@ mod cli_validation_tests {
         let Cmd::Finding(FindingCmd::List { severity, status, .. }) = cli.cmd else { panic!("expected finding list") };
         assert_eq!(severity.as_deref(), Some("critical,high"));
         assert_eq!(status.as_deref(), Some("open,in_progress"));
+    }
+
+    #[test]
+    fn parse_since_accepts_documented_windows_and_iso_dates() {
+        // all documented windows map to a UTC RFC 3339 bound
+        for w in ["24h", "7d", "30d", "90d"] {
+            let v = parse_since(w).unwrap().expect("window maps to a timestamp");
+            assert!(v.ends_with('Z'), "{w} must normalize to the db::now format (…Z), got {v}");
+            assert!(chrono::DateTime::parse_from_rfc3339(&v).is_ok());
+        }
+        // 90d window reaches further back than 7d
+        let v7 = parse_since("7d").unwrap().unwrap();
+        let v90 = parse_since("90d").unwrap().unwrap();
+        assert!(v90 < v7, "90d bound must be older than 7d bound");
+        // plain date -> UTC midnight, millisecond precision with Z suffix
+        assert_eq!(parse_since("2026-01-31").unwrap().as_deref(), Some("2026-01-31T00:00:00.000Z"));
+        // RFC 3339 with offset normalizes to UTC Z
+        assert_eq!(parse_since("2026-01-31T15:30:00+02:00").unwrap().as_deref(), Some("2026-01-31T13:30:00.000Z"));
+        // already-UTC Z input is preserved (normalized form)
+        assert_eq!(parse_since("2026-01-31T13:30:00Z").unwrap().as_deref(), Some("2026-01-31T13:30:00.000Z"));
+    }
+
+    #[test]
+    fn parse_since_rejects_garbage_with_allowed_list() {
+        let e = parse_since("bananas").unwrap_err();
+        assert!(e.contains("bananas") && e.contains("24h") && e.contains("90d"), "error names value and allowed forms: {e}");
+        assert!(parse_since("yesterday").is_err());
+        assert!(parse_since("7").is_err());
+        assert!(parse_since("").is_err());
     }
 }
 

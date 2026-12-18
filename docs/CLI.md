@@ -26,11 +26,16 @@ Every command accepts `--db <PATH>` (shown as a global option on each subcommand
 
 ```bash
 trace feed sources                       # sources, last run, next run, errors, stored items
-trace feed sync [SOURCE]                 # sync one source now (or all): nvd, cisa_kev, epss, osv, github_advisories, nvd_keyword, exploit_intel, patch_updates
-trace feed list [--kind K] [--severity S] [--source S] [--product P] [--since 24h|7d|30d|ISO] [--unread] [--affected] [--q TEXT] [--limit N] [--json]
+trace feed sync [SOURCE]                 # sync one source now (or all): nvd, cisa_kev, epss, osv, github_advisories, nvd_keyword, exploit_intel, patch_updates — an unknown source fails with exit 1
+trace feed list [--kind K] [--severity S] [--source S] [--product P] [--since 24h|7d|30d|90d|ISO] [--unread] [--affected] [--q TEXT] [--limit N] [--json]
 trace feed show <ID> [--post] [--json]   # one entry with X-post text
 trace feed read [CVE] | --all            # mark entries read
 ```
+
+`--since` accepts `24h`, `7d`, `30d`, `90d` or an ISO date (RFC 3339 like
+`2026-01-31T12:00:00Z`, or `2026-01-31` for UTC midnight). Invalid values
+fail with a usage error (exit 2) listing the allowed forms instead of
+silently ignoring the filter.
 
 ## Vulnerabilities
 
@@ -155,6 +160,4 @@ trace finding evidence "$FID"
 trace report --scope full --format pdf -o ephemora-nightly.pdf
 ```
 
-Exit codes: `0` success, `1` error (message on stderr), `2` `doctor` found errors or bad usage.
-
-Known defect (CLI fix in progress, not intended behaviour): `trace feed sync <unknown-source>` prints `✗ <source>: unknown source <source>` on stderr but still exits `0` instead of `1` — scripts cannot detect a mistyped source name via the exit code until the fix lands.
+Exit codes: `0` success, `1` error (message on stderr), `2` `doctor` found errors or bad usage (invalid filter values, unknown arguments).
