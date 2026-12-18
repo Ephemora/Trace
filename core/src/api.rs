@@ -14,6 +14,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use rusqlite::OptionalExtension;
 use std::sync::Arc;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
@@ -173,6 +174,15 @@ fn ok(v: impl serde::Serialize) -> ApiResult {
     Ok(Json(serde_json::to_value(v).unwrap_or(Value::Null)))
 }
 
+/// B15: axum's default response for unmatched routes is a 404 with an EMPTY
+/// body, but docs/API.md promises `{"error": "message"}` for every non-2xx.
+/// The fallback keeps unknown /api paths on the same contract as the resource
+/// 404s ("project not found" & co). The `gate` layer below wraps the fallback
+/// too, so the token/origin checks still run before it.
+async fn unknown_path() -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, "unknown API path".into())
+}
+
 pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/status", get(status))
@@ -243,7 +253,10 @@ pub fn router(state: AppState) -> Router {
         .route("/engine/tick", post(engine_tick))
         .route("/engine/check", post(engine_check))
         // reports
-        .route("/reports/{scope}/{format}", get(report_export));
+        .route("/reports/{scope}/{format}", get(report_export))
+        // B15: unknown paths answer 404 with the documented {"error": …} body
+        // (axum's default would be an empty body).
+        .fallback(unknown_path);
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(|origin, _| origin.to_str().map(origin_allowed).unwrap_or(false)))
         .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::PUT, Method::DELETE, Method::OPTIONS])
@@ -1222,7 +1235,33 @@ async fn project_delete(State(st): State<AppState>, Path(id): Path<String>) -> A
     ok(json!({"ok": true}))
 }
 
-async fn project_scan(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+/// B11: the documented `trigger` query parameter of POST /projects/{id}/scan
+/// was dropped — scan_runs.trigger stayed "manual" for every API-started scan.
+/// Accepted: optional string, trimmed, 1–64 characters of [A-Za-z0-9._-];
+/// absent or empty → "manual" (the previous behaviour, so the web UI's
+/// body-less POST keeps working). Anything else is a 400 on the error
+/// contract. First-party triggers: manual, initial, schedule, cli, verify.
+/// A format rule instead of a value allowlist keeps parity with the CLI
+/// (`trace scan --trigger`, free string).
+fn valid_trigger(raw: Option<&str>) -> Result<String, ApiError> {
+    const MAX_TRIGGER_LEN: usize = 64;
+    let Some(t) = raw.map(str::trim).filter(|t| !t.is_empty()) else { return Ok("manual".into()) };
+    if t.len() > MAX_TRIGGER_LEN {
+        return Err(ApiError(StatusCode::BAD_REQUEST, format!("trigger is too long (max {MAX_TRIGGER_LEN} characters)")));
+    }
+    if !t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, format!("invalid trigger \"{t}\": use letters, digits, '.', '_' or '-' (e.g. manual, schedule, cli)")));
+    }
+    Ok(t.to_string())
+}
+
+#[derive(Deserialize, Default)]
+struct ScanQ { trigger: Option<String> }
+
+async fn project_scan(State(st): State<AppState>, Path(id): Path<String>, Query(q): Query<ScanQ>) -> ApiResult {
+    // Validate the trigger before anything else: a malformed value is a 400
+    // even when the engine is unavailable or the project does not exist.
+    let trigger = valid_trigger(q.trigger.as_deref())?;
     let eng = need_engine(&st)?;
     if crate::projects::get_project(&st.db, &id)?.is_none() { return Err(ApiError(StatusCode::NOT_FOUND, "project not found".into())); }
     let key = format!("scan:{id}");
@@ -1231,7 +1270,7 @@ async fn project_scan(State(st): State<AppState>, Path(id): Path<String>) -> Api
     eng.emit("status");
     let eng2 = eng.clone();
     tokio::spawn(async move {
-        let res = crate::scan::run_scan(&eng2.db, &id, &crate::scan::ScanRequest { trigger: "manual".into(), use_network: true }).await;
+        let res = crate::scan::run_scan(&eng2.db, &id, &crate::scan::ScanRequest { trigger, use_network: true }).await;
         eng2.end(&key).await;
         eng2.refresh_status();
         eng2.emit("projects");
@@ -1278,12 +1317,31 @@ async fn project_graph(State(st): State<AppState>, Path(id): Path<String>) -> Ap
 }
 
 async fn project_sbom(State(st): State<AppState>, Path(id): Path<String>, Query(q): Query<FormatQ>) -> Response {
-    let Some(p) = crate::projects::get_project(&st.db, &id).ok().flatten() else { return (StatusCode::NOT_FOUND, "project not found").into_response() };
+    // All responses of this route use the documented JSON error contract
+    // (B14/B15 consistency): the previous plain-text 404/400/500 bodies did not.
+    let Some(p) = crate::projects::get_project(&st.db, &id).ok().flatten() else { return ApiError(StatusCode::NOT_FOUND, "project not found".into()).into_response() };
+    // B14: the docs promise the recorded SBOM "of the last scan". A project
+    // with no recorded SBOM — never scanned, or its scans never got as far as
+    // storing the inventory — has no last-scan state to serve: answer 404
+    // {"error": "no scan recorded yet"} instead of 200 with an empty BOM.
+    // The gate checks the `sboms` row (written by every inventory-storing
+    // scan via store_inventory), not scan_runs: a failed first scan must not
+    // resurrect the empty-200 behaviour.
+    let has_sbom = {
+        let c = st.db.lock();
+        c.query_row("SELECT 1 FROM sboms WHERE project_id = ?1", rusqlite::params![id], |_| Ok(()))
+            .optional()
+    };
+    match has_sbom {
+        Ok(Some(_)) => {}
+        Ok(None) => return ApiError(StatusCode::NOT_FOUND, "no scan recorded yet".into()).into_response(),
+        Err(e) => return ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
     let comps: Vec<crate::models::Component> = {
         let c = st.db.lock();
         let sql = format!("{} WHERE c.project_id = ?1", crate::projects::COMPONENT_SELECT);
         let res = c.prepare(&sql).and_then(|mut s| s.query_map(rusqlite::params![id], crate::projects::component_from_row).map(|r| r.filter_map(|x| x.ok()).collect::<Vec<_>>()));
-        match res { Ok(v) => v, Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response() }
+        match res { Ok(v) => v, Err(e) => return ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response() }
     };
     let edges: Vec<(String, String)> = {
         let c = st.db.lock();
@@ -1296,7 +1354,7 @@ async fn project_sbom(State(st): State<AppState>, Path(id): Path<String>, Query(
         "spdx" => (format!("{}-sbom.spdx.json", slug(&p.name)), serde_json::to_string_pretty(&crate::scanners::sbom::export_spdx(&p, &comps)).unwrap().into_bytes(), "application/json"),
         "vex" => (format!("{}-vex.json", slug(&p.name)), serde_json::to_string_pretty(&crate::scanners::sbom::export_vex(&p, &findings)).unwrap().into_bytes(), "application/json"),
         "raw" => { let raw = crate::projects::get_sbom(&st.db, &id).ok().flatten().map(|s| s.0).unwrap_or_else(|| "{}".into()); (format!("{}-sbom.raw.cdx.json", slug(&p.name)), raw.into_bytes(), "application/json") }
-        other => return (StatusCode::BAD_REQUEST, format!("unsupported format {other}: cyclonedx, spdx, vex or raw")).into_response(),
+        other => return ApiError(StatusCode::BAD_REQUEST, format!("unsupported format {other}: cyclonedx, spdx, vex or raw")).into_response(),
     };
     download(&name, bytes, ct)
 }
@@ -2127,5 +2185,215 @@ mod ai_test_route_tests {
         let auth = captured.lock().unwrap().clone().unwrap_or_default();
         assert_eq!(auth.to_ascii_lowercase(), "authorization: bearer typed-key");
         assert!(!auth.contains("stored-secret"));
+    }
+}
+
+/// API-contract regression tests (B15 / B14 / B11), written against the
+/// documented contract in docs/API.md. The bug-shaped assertions failed
+/// before the fix and pin the fixed behaviour afterwards; the guard tests
+/// (resource 404 shape, scanned-project SBOM, trigger-less scan) existed
+/// correctly before and must stay green.
+#[cfg(test)]
+mod contract_route_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    async fn body_json(res: axum::response::Response) -> Value {
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    }
+
+    fn get(uri: &str) -> HttpRequest<Body> {
+        HttpRequest::builder().uri(uri).body(Body::empty()).unwrap()
+    }
+
+    fn post(uri: &str) -> HttpRequest<Body> {
+        HttpRequest::builder().method("POST").uri(uri).body(Body::empty()).unwrap()
+    }
+
+    fn new_project(db: &Arc<Db>, name: &str) -> Project {
+        crate::projects::create_project(db, &crate::projects::NewProject {
+            name: name.into(),
+            source_type: "local".into(),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    fn test_state(token: Option<&str>) -> AppState {
+        let dir = std::env::temp_dir().join(format!("ephemora-api-contract-base-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Db::open(&dir.join("trace.db")).unwrap());
+        AppState { db, engine: None, token: token.map(|t| t.to_string()) }
+    }
+
+    // ---------------- B15: unknown API paths speak the error contract ----------------
+
+    /// B15: GET /api/doesnotexist answered 404 with an EMPTY body (axum's
+    /// default). docs/API.md promises non-2xx with {"error": "message"} —
+    /// path 404s must match the resource 404s.
+    #[tokio::test]
+    async fn unknown_api_path_returns_json_404() {
+        let app = router(test_state(None));
+        let res = app.oneshot(get("/api/doesnotexist")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        let body = body_json(res).await;
+        assert_eq!(body["error"], json!("unknown API path"), "path 404 must carry the documented error body, got {body}");
+    }
+
+    /// B15: a deep unknown path below a routed prefix behaves the same.
+    #[tokio::test]
+    async fn unknown_api_path_below_prefix_returns_json_404() {
+        let app = router(test_state(None));
+        let res = app.oneshot(get("/api/feed/xyz/read/more")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        let body = body_json(res).await;
+        assert!(body["error"].is_string(), "error body expected, got {body}");
+    }
+
+    /// Guard: resource 404s already used ApiError — the shared shape stays.
+    #[tokio::test]
+    async fn resource_404_unknown_project_keeps_json_shape() {
+        let app = router(test_state(None));
+        let res = app.oneshot(get("/api/projects/does-not-exist")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        let body = body_json(res).await;
+        assert_eq!(body["error"], json!("project not found"), "{body}");
+    }
+
+    // ---------------- B14: SBOM of a never-scanned project ----------------
+
+    /// B14: GET /api/projects/{id}/sbom answered 200 with an empty BOM for a
+    /// project that has never been scanned. The docs promise "the last scan" —
+    /// without a recorded scan the route must answer 404 {"error": …}.
+    #[tokio::test]
+    async fn sbom_of_never_scanned_project_is_404() {
+        let st = test_state(None);
+        let p = new_project(&st.db, "Never scanned");
+        let app = router(st);
+        let res = app.oneshot(get(&format!("/api/projects/{}/sbom", p.id))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "no recorded scan yet");
+        let body = body_json(res).await;
+        assert_eq!(body["error"], json!("no scan recorded yet"), "{body}");
+    }
+
+    /// Guard: once a scan recorded an SBOM, every format keeps answering 200.
+    #[tokio::test]
+    async fn sbom_after_recorded_scan_is_200() {
+        let st = test_state(None);
+        let p = new_project(&st.db, "Scanned once");
+        let comps = vec![Component {
+            id: crate::db::new_id(),
+            project_id: p.id.clone(),
+            name: "left-pad".into(),
+            version: Some("1.3.0".into()),
+            ecosystem: "npm".into(),
+            ..Default::default()
+        }];
+        crate::projects::store_inventory(&st.db, &p.id, Some("{\"bomFormat\":\"CycloneDX\",\"components\":[]}"), &comps, &[], Some("test")).unwrap();
+        for fmt in ["", "?format=cyclonedx", "?format=spdx", "?format=raw"] {
+            let app = router(st.clone());
+            let res = app.oneshot(get(&format!("/api/projects/{}/sbom{fmt}", p.id))).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "format {fmt:?} must still serve after a recorded scan");
+        }
+    }
+
+    // ---------------- B11: POST /projects/{id}/scan?trigger= ----------------
+
+    fn state_with_engine() -> AppState {
+        let dir = std::env::temp_dir().join(format!("ephemora-api-contract-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Db::open(&dir.join("trace.db")).unwrap());
+        let eng = Arc::new(crate::engine::Engine::new(db.clone()).unwrap());
+        AppState { db, engine: Some(eng.as_ref().clone()), token: None }
+    }
+
+    fn last_trigger(db: &Arc<Db>, project_id: &str) -> Option<String> {
+        let c = db.lock();
+        c.query_row(
+            "SELECT trigger FROM scan_runs WHERE project_id = ?1 ORDER BY started_at DESC LIMIT 1",
+            rusqlite::params![project_id],
+            |r| r.get(0),
+        )
+        .ok()
+    }
+
+    async fn wait_for_run_trigger(db: &Arc<Db>, project_id: &str) -> String {
+        for _ in 0..60 {
+            if let Some(t) = last_trigger(db, project_id) { return t; }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("no scan_runs row recorded within 6 s");
+    }
+
+    /// B11: the documented `trigger` query parameter was ignored —
+    /// scan_runs.trigger stayed "manual" for every API-started scan.
+    #[tokio::test]
+    async fn trigger_query_is_recorded_in_scan_run() {
+        let st = state_with_engine();
+        let p = new_project(&st.db, "Trigger project");
+        let app = router(st.clone());
+        let res = app.oneshot(post(&format!("/api/projects/{}/scan?trigger=api-test", p.id))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "scan must start");
+        let t = wait_for_run_trigger(&st.db, &p.id).await;
+        assert_eq!(t, "api-test", "query trigger must reach scan_runs.trigger, got {t:?}");
+    }
+
+    /// Guard (UI compatibility): a trigger-less POST keeps the old default.
+    #[tokio::test]
+    async fn absent_trigger_defaults_to_manual() {
+        let st = state_with_engine();
+        let p = new_project(&st.db, "Default trigger project");
+        let app = router(st.clone());
+        let res = app.oneshot(post(&format!("/api/projects/{}/scan", p.id))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let t = wait_for_run_trigger(&st.db, &p.id).await;
+        assert_eq!(t, "manual", "absent trigger must keep the manual default, got {t:?}");
+    }
+
+    /// Validation: over the length cap → 400 with the error contract.
+    #[tokio::test]
+    async fn oversized_trigger_is_400() {
+        let st = state_with_engine();
+        let p = new_project(&st.db, "Long trigger project");
+        let app = router(st);
+        let long = "a".repeat(65);
+        let res = app.oneshot(post(&format!("/api/projects/{}/scan?trigger={long}", p.id))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(res).await;
+        assert!(body["error"].as_str().unwrap_or_default().contains("too long"), "{body}");
+    }
+
+    /// Validation: characters outside the allowed set → 400.
+    #[tokio::test]
+    async fn invalid_trigger_charset_is_400() {
+        let st = state_with_engine();
+        let p = new_project(&st.db, "Bad trigger project");
+        let app = router(st);
+        let res = app.oneshot(post(&format!("/api/projects/{}/scan?trigger=no%20spaces", p.id))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(res).await;
+        assert!(body["error"].as_str().unwrap_or_default().contains("trigger"), "{body}");
+    }
+
+    /// Validation rules of the trigger query value (B11). `map_err(|e| e.1)`
+    /// because ApiError intentionally carries no Debug.
+    #[test]
+    fn valid_trigger_rules() {
+        let t = |raw: Option<&str>| valid_trigger(raw).map_err(|e| e.1);
+        assert_eq!(t(None).unwrap(), "manual");
+        assert_eq!(t(Some("")).unwrap(), "manual");
+        assert_eq!(t(Some("   ")).unwrap(), "manual");
+        assert_eq!(t(Some("  api-test ")).unwrap(), "api-test");
+        assert_eq!(t(Some("schedule")).unwrap(), "schedule");
+        assert_eq!(t(Some("a.b_c-9")).unwrap(), "a.b_c-9");
+        assert!(t(Some(&*"a".repeat(64))).is_ok(), "64 chars is the cap");
+        assert!(t(Some(&*"a".repeat(65))).is_err(), "65 chars are rejected");
+        assert!(t(Some("with space")).is_err());
+        assert!(t(Some("slash/attack")).is_err());
+        assert!(t(Some("unicode-ä")).is_err());
     }
 }
