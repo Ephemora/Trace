@@ -1480,11 +1480,15 @@ const en = {
   /* ---- S5: VEX justification values (K4, justif.*) — CycloneDX 1.5 enum ---- */
   "justif.label": "VEX justification",
   "justif.none": "— none —",
-  "justif.component_not_present": "Component not present",
-  "justif.vulnerable_code_not_present": "Vulnerable code not present",
-  "justif.vulnerable_code_not_in_execute_path": "Vulnerable code not in execute path",
-  "justif.vulnerable_code_cannot_be_controlled_by_adversary": "Vulnerable code cannot be controlled by an adversary",
-  "justif.inline_mitigations_already_exist": "Inline mitigations already exist",
+  "justif.code_not_present": "Code not present",
+  "justif.code_not_reachable": "Code not reachable",
+  "justif.requires_configuration": "Requires specific configuration",
+  "justif.requires_dependency": "Requires a specific dependency",
+  "justif.requires_environment": "Requires a specific environment",
+  "justif.protected_by_compiler": "Protected by compiler",
+  "justif.protected_at_runtime": "Protected at runtime",
+  "justif.protected_at_perimeter": "Protected at perimeter",
+  "justif.protected_by_mitigating_control": "Protected by a mitigating control",
 } as const;
 
 /** Every key of the English dictionary is a valid message key. */
@@ -2926,11 +2930,15 @@ const de: Dict = {
   /* ---- S5: VEX-Begründungen (K4, justif.*) — CycloneDX-1.5-Enum ---- */
   "justif.label": "VEX-Begründung",
   "justif.none": "— keine —",
-  "justif.component_not_present": "Komponente nicht vorhanden",
-  "justif.vulnerable_code_not_present": "Verwundbarer Code nicht vorhanden",
-  "justif.vulnerable_code_not_in_execute_path": "Verwundbarer Code nicht im Ausführpfad",
-  "justif.vulnerable_code_cannot_be_controlled_by_adversary": "Verwundbarer Code nicht durch Angreifer steuerbar",
-  "justif.inline_mitigations_already_exist": "Inline-Mitigationen existieren bereits",
+  "justif.code_not_present": "Code nicht vorhanden",
+  "justif.code_not_reachable": "Code nicht erreichbar",
+  "justif.requires_configuration": "Erfordert bestimmte Konfiguration",
+  "justif.requires_dependency": "Erfordert bestimmte Abhängigkeit",
+  "justif.requires_environment": "Erfordert bestimmte Umgebung",
+  "justif.protected_by_compiler": "Durch Compiler geschützt",
+  "justif.protected_at_runtime": "Zur Laufzeit geschützt",
+  "justif.protected_at_perimeter": "Am Perimeter geschützt",
+  "justif.protected_by_mitigating_control": "Durch mitigierende Kontrolle geschützt",
 };
 
 /**
@@ -4389,11 +4397,15 @@ const ja: Dict = {
   /* ---- S5: VEX の根拠 (K4, justif.*) — CycloneDX 1.5 enum ---- */
   "justif.label": "VEX の根拠",
   "justif.none": "— なし —",
-  "justif.component_not_present": "コンポーネントが存在しない",
-  "justif.vulnerable_code_not_present": "脆弱なコードが存在しない",
-  "justif.vulnerable_code_not_in_execute_path": "脆弱なコードが実行パスに含まれない",
-  "justif.vulnerable_code_cannot_be_controlled_by_adversary": "脆弱なコードは攻撃者によって制御できない",
-  "justif.inline_mitigations_already_exist": "インラインミティゲーションが既に存在する",
+  "justif.code_not_present": "コードが存在しない",
+  "justif.code_not_reachable": "コードが到達不可能",
+  "justif.requires_configuration": "特定の設定が必要",
+  "justif.requires_dependency": "特定の依存関係が必要",
+  "justif.requires_environment": "特定の環境が必要",
+  "justif.protected_by_compiler": "コンパイラにより保護",
+  "justif.protected_at_runtime": "実行時に保護",
+  "justif.protected_at_perimeter": "境界で保護",
+  "justif.protected_by_mitigating_control": "緩和策により保護",
 };
 
 const DICTS: Record<Lang, Dict> = { en, de, ja };

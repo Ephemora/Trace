@@ -79,11 +79,15 @@ export function ignoreGovernanceText(t: (k: MessageKey, vars?: Record<string, st
 
 /** CycloneDX 1.5 justification enum values, in dialog order. */
 export const VEX_JUSTIFICATIONS = [
-  "component_not_present",
-  "vulnerable_code_not_present",
-  "vulnerable_code_not_in_execute_path",
-  "vulnerable_code_cannot_be_controlled_by_adversary",
-  "inline_mitigations_already_exist",
+  "code_not_present",
+  "code_not_reachable",
+  "requires_configuration",
+  "requires_dependency",
+  "requires_environment",
+  "protected_by_compiler",
+  "protected_at_runtime",
+  "protected_at_perimeter",
+  "protected_by_mitigating_control",
 ] as const;
 export type VexJustification = (typeof VEX_JUSTIFICATIONS)[number];
 

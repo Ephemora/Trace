@@ -108,18 +108,24 @@ describe("toIgnoreBody (F2 — form to endpoint body)", () => {
 describe("VEX justification mapping (K4 / Diana#7)", () => {
   it("offers exactly the CycloneDX 1.5 justification enum values", () => {
     expect(VEX_JUSTIFICATIONS).toEqual([
-      "component_not_present",
-      "vulnerable_code_not_present",
-      "vulnerable_code_not_in_execute_path",
-      "vulnerable_code_cannot_be_controlled_by_adversary",
-      "inline_mitigations_already_exist",
+      "code_not_present",
+      "code_not_reachable",
+      "requires_configuration",
+      "requires_dependency",
+      "requires_environment",
+      "protected_by_compiler",
+      "protected_at_runtime",
+      "protected_at_perimeter",
+      "protected_by_mitigating_control",
     ]);
   });
 
   it("maps known values to their justif.* label keys, unknown to null", () => {
-    expect(justificationKey("vulnerable_code_not_in_execute_path")).toBe("justif.vulnerable_code_not_in_execute_path");
-    expect(justificationKey("component_not_present")).toBe("justif.component_not_present");
-    expect(justificationKey("code_not_present")).toBeNull(); // not a CycloneDX value
+    expect(justificationKey("code_not_reachable")).toBe("justif.code_not_reachable");
+    expect(justificationKey("code_not_present")).toBe("justif.code_not_present");
+    // often-quoted VEX vocabulary that is NOT part of CycloneDX (S1/S5 alignment)
+    expect(justificationKey("vulnerable_code_not_in_execute_path")).toBeNull();
+    expect(justificationKey("component_not_present")).toBeNull();
     expect(justificationKey("")).toBeNull();
   });
 
@@ -136,16 +142,17 @@ describe("VEX justification mapping (K4 / Diana#7)", () => {
   });
 
   it("normalizeJustification sends only known values — empty/unknown never reach the wire", () => {
-    expect(normalizeJustification("vulnerable_code_not_in_execute_path")).toBe("vulnerable_code_not_in_execute_path");
-    expect(normalizeJustification("  component_not_present  ")).toBe("component_not_present");
+    expect(normalizeJustification("code_not_reachable")).toBe("code_not_reachable");
+    expect(normalizeJustification("  code_not_present  ")).toBe("code_not_present");
     expect(normalizeJustification("")).toBeNull();
     expect(normalizeJustification("some free text")).toBeNull();
-    expect(normalizeJustification("code_not_present")).toBeNull();
+    // non-CycloneDX VEX vocabulary is rejected (S1/S5 alignment)
+    expect(normalizeJustification("vulnerable_code_not_in_execute_path")).toBeNull();
   });
 
   it("toIgnoreBody includes the justification only when it is a known value", () => {
-    expect(toIgnoreBody({ reason: "r", review_by: "", expires_at: "", justification: "inline_mitigations_already_exist" }))
-      .toEqual({ reason: "r", review_by: null, expires_at: null, justification: "inline_mitigations_already_exist" });
+    expect(toIgnoreBody({ reason: "r", review_by: "", expires_at: "", justification: "protected_at_runtime" }))
+      .toEqual({ reason: "r", review_by: null, expires_at: null, justification: "protected_at_runtime" });
     expect(toIgnoreBody({ reason: "r", review_by: "", expires_at: "", justification: "" }).justification).toBeNull();
     expect(toIgnoreBody({ reason: "r", review_by: "", expires_at: "", justification: "free text" }).justification).toBeNull();
     expect(toIgnoreBody({ reason: "r", review_by: "", expires_at: "" }).justification).toBeNull(); // absent
