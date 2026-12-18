@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, ArrowUpCircle, Bell, Bot, Check, Clock, Compass, Cpu, Database, Download, Eye, FolderOpen, HardDrive, KeyRound, Languages, Monitor, Moon, Palette, PlugZap, Power, RefreshCw, Server, Sparkles, Sun, SunMoon, Terminal } from "lucide-react";
 import { api, isShell, shell, shellOrNull, type AiTestResult } from "../lib/api";
+import { aiEndpointNeedsWarning } from "../lib/ai";
 import { useI18n, type Lang, type MessageKey } from "../lib/i18n";
 import { cls } from "../lib/format";
 import { useQueryState } from "../lib/router";
@@ -242,6 +243,10 @@ function AiTab({ s, set }: { s: Record<string, unknown>; set: (patch: Record<str
   // "Test first, then switch on": with nothing configured, enabling is refused with a hint at the test button.
   const onEnable = (v: boolean) => {
     if (v && !baseUrl.trim() && !model.trim()) { setEnableHint(true); return; }
+    // P3.23: prompts, finding details and the API key go to the base URL.
+    // A plain-http address that is not this machine sends them unencrypted
+    // across the network — enabling needs one explicit confirmation.
+    if (v && aiEndpointNeedsWarning(baseUrl) && !window.confirm(t("set.ai.insecureConfirm"))) return;
     setEnableHint(false);
     set({ ai_enabled: v });
   };
