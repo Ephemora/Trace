@@ -9,10 +9,14 @@ import type { Finding, RemediationTask } from "../lib/types";
 import { Button, Chip, ConfirmDialog, Empty, ErrorState, PageHead, PageLoading, Score, SectionHead, Segmented, SeverityBadge, Skeleton, StatusPill, Tabs } from "../components/ui";
 import { CreateTaskModal } from "./Findings";
 
-const TASK_STATUSES = ["open", "in_progress", "blocked", "done"];
+// Ana#1: "blocked" is a dead end — the API/CLI reject it with 400, so the status
+// switch must not offer it. Tasks that already carry a legacy "blocked" status
+// still render (TaskPage adds the current status as an extra option) and can be
+// moved to a valid one. `stt.blocked` stays in the dictionary for that display.
+const TASK_STATUSES = ["open", "in_progress", "done"];
 
 function taskTone(s: string) {
-  return s === "done" ? "green" : s === "in_progress" ? "amber" : s === "blocked" ? "red" : "outline" as any;
+  return s === "done" ? "green" : s === "in_progress" ? "amber" : "outline" as any;
 }
 
 export function RemediationPage() {
@@ -106,7 +110,10 @@ export function TaskPage({ id }: { id: string }) {
     <div className="page narrow">
       <div className="crumbs"><button onClick={() => navigate("/remediation")}>{t("nav.remediation")}</button><span>/</span><span>{t("rem.crumbsTask")}</span></div>
       <div className="row gap-8 wrap" style={{ marginBottom: 8 }}>
-        <Segmented value={task.status} onChange={setStatus} options={TASK_STATUSES.map((s) => ({ value: s, label: taskStatusLabel(s) }))} />
+        {/* Ana#1: a legacy task whose status is no longer offered (e.g. "blocked")
+          keeps its chip and gets the current status as an extra, selected segment
+          so the control stays operable and the task can be moved to a valid status. */}
+      <Segmented value={task.status} onChange={setStatus} options={(TASK_STATUSES.includes(task.status) ? TASK_STATUSES : [...TASK_STATUSES, task.status]).map((s) => ({ value: s, label: taskStatusLabel(s) }))} />
         <div className="grow" />
         <Button size="sm" variant="ghost" icon={<Trash2 />} onClick={() => setConfirmDelete(true)}>{t("rem.delete")}</Button>
       </div>

@@ -99,10 +99,14 @@ export function bytes(mb?: number | null): string {
 export function duration(ms?: number | null): string {
   if (ms == null) return "—";
   if (ms < 1000) return `${ms} ms`;
-  const s = ms / 1000;
-  if (s < 60) return `${s.toFixed(s < 10 ? 1 : 0)} s`;
+  const raw = ms / 1000;
+  // Round FIRST, then split: rounding the remainder alone produced "1m 60s"
+  // (119.7 s → m=1, round(59.7)=60). Rounding the total keeps seconds < 60 and
+  // also turns "60 s" into "1m 0s" at the minute boundary (Yuki#5).
+  const s = Math.round(raw);
+  if (s < 60) return `${raw.toFixed(raw < 10 ? 1 : 0)} s`;
   const m = Math.floor(s / 60);
-  return `${m}m ${Math.round(s - m * 60)}s`;
+  return `${m}m ${s - m * 60}s`;
 }
 
 export function uptime(sec?: number | null): string {

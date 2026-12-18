@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { translate, type MessageKey } from "./i18n";
-import { degradedEngines, engineStatusLabel, isDegradedRunStatus, runChipTooltip, runStatusLabel, runStatusTone } from "./scanStatus";
+import { degradedEngines, engineStatusLabel, isDegradedRunStatus, runChipTooltip, runStatusLabel, runStatusTone, triggerLabel } from "./scanStatus";
 import type { ScanRun } from "./types";
 
 // Live translator (en is the default language in the test env). A missing key would come
@@ -97,5 +97,23 @@ describe("isDegradedRunStatus", () => {
     expect(isDegradedRunStatus("running")).toBe(false);
     expect(isDegradedRunStatus(null)).toBe(false);
     expect(isDegradedRunStatus(undefined)).toBe(false);
+  });
+});
+
+describe("triggerLabel (Sandra#5)", () => {
+  it("labels every known trigger, including the previously raw \"api\"", () => {
+    // The live translator returns the key itself for missing keys — these assertions
+    // also prove assets.trigApi exists in the English dictionary.
+    expect(triggerLabel(t, "manual")).toBe("Manual scan");
+    expect(triggerLabel(t, "verify")).toBe("Verification rescan");
+    expect(triggerLabel(t, "schedule")).toBe("Scheduled scan");
+    expect(triggerLabel(t, "initial")).toBe("Initial scan");
+    expect(triggerLabel(t, "cli")).toBe("CLI scan");
+    expect(triggerLabel(t, "api")).toBe("API scan");
+  });
+
+  it("passes unknown future triggers through untranslated", () => {
+    expect(triggerLabel(t, "webhook")).toBe("webhook");
+    expect(triggerLabel(t, "")).toBe("");
   });
 });

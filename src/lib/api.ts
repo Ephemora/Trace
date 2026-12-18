@@ -23,6 +23,11 @@ let tokenListener: (() => void) | null = null;
 /** Set when the server answered 401 without a token: the UI then shows a hint instead of empty pages. */
 let authRequired = false;
 export function authRequiredHint(): boolean { return authRequired; }
+/** Lena#3/Diana#11: set when the engine's origin gate answered 403 (body kept for the
+ *  UI's own "origin not allowed" message — the server names the allowed origins there).
+ *  Cleared by any successful response. */
+let originRejectedMsg: string | null = null;
+export function originRejectedMessage(): string | null { return originRejectedMsg; }
 /** A fresh token arrived (?token=… URL or desktop shell): clear the 401 latch so polling and the SSE stream resume. */
 export function resetAuthRequired() { authRequired = false; }
 
@@ -139,9 +144,11 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
   if (!res.ok) {
     if (res.status === 401) authRequired = true;
+    if (res.status === 403) originRejectedMsg = data && typeof data === "object" && "error" in data ? String(data.error) : (typeof data === "string" && data ? data : null);
     const msg = data && typeof data === "object" && "error" in data ? String(data.error) : (typeof data === "string" && data ? data : res.statusText);
     throw new ApiError(res.status, msg || `Request failed (${res.status})`);
   }
+  originRejectedMsg = null;
   return data as T;
 }
 

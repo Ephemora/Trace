@@ -7,7 +7,7 @@ import { useI18n, type MessageKey } from "../lib/i18n";
 import { navigate, useQueryState } from "../lib/router";
 // P3.24: scan-run status vocabulary + the status-chip tooltip live in ./scanStatus
 // (moved out of this file so vitest can test them without the page's component tree).
-import { engineStatusLabel, isDegradedRunStatus, runChipTooltip, runStatusLabel, runStatusTone } from "../lib/scanStatus";
+import { engineStatusLabel, isDegradedRunStatus, runChipTooltip, runStatusLabel, runStatusTone, triggerLabel } from "../lib/scanStatus";
 import { useAsync, useStore } from "../lib/store";
 import type { Component, Finding, Project, ScanRun } from "../lib/types";
 import { Button, Chip, CodeLine, ConfirmDialog, EcoChip, Empty, ErrorState, Modal, PageHead, PageLoading, Score, SectionHead, Segmented, SeverityBadge, Skeleton, StatusPill, Switch, Tabs } from "../components/ui";
@@ -570,9 +570,11 @@ function ScanHistory({ runs }: { runs: ScanRun[] }) {
       {runs.map((r, i) => (
         <div key={r.id} style={{ borderBottom: i === runs.length - 1 ? 0 : "1px solid var(--rule)", padding: "12px 16px" }}>
           <div className="row gap-8 wrap">
-            {/* S13: translated run status (was the raw "ok"/"partial"/… value). */}
+            {/* S13 + Sandra#5: translated run status and trigger (the "api" trigger
+                previously showed its raw value; the helper passes unknown triggers
+                through untranslated). */}
             <Chip tone={runStatusTone(r.status)}>{runStatusLabel(t, r.status)}</Chip>
-            <span style={{ fontWeight: 600, fontSize: 13.5 }}>{r.trigger === "manual" ? t("assets.trigManual") : r.trigger === "verify" ? t("assets.trigVerify") : r.trigger === "schedule" ? t("assets.trigSchedule") : r.trigger === "initial" ? t("assets.trigInitial") : r.trigger === "cli" ? t("assets.trigCli") : r.trigger}</span>
+            <span style={{ fontWeight: 600, fontSize: 13.5 }} title={r.trigger === "api" ? t("assets.trigApiTip") : undefined}>{triggerLabel(t, r.trigger)}</span>
             <span className="muted" style={{ fontSize: 12.5 }} title={new Date(r.started_at).toLocaleString()}>{dayStamp(r.started_at)} · {duration(r.duration_ms)}</span>
             <div className="grow" />
             <span className="mono" style={{ fontSize: 11.5, color: "var(--ink-3)" }}>{t("assets.nComponents", { n: r.components ?? 0, s: (r.components ?? 0) === 1 ? "" : "s" })}</span>

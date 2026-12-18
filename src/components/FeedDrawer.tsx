@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, ExternalLink, EyeOff, X } from "lucide-react";
 import { api, openExternal } from "../lib/api";
 import { cls, dayStamp, EVENT_LABEL, pct, relativeTime, shortDate } from "../lib/format";
@@ -37,6 +37,19 @@ export function FeedDrawer({ id, onClose }: { id: string; onClose: () => void })
   const [post, setPost] = useState(false);
   const [markingRead, setMarkingRead] = useState(false);
   const item = data?.item;
+  const drawerRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  // Ravi#1: modal focus management (same pattern as the Modal primitive in ui.tsx):
+  // - on open, remember the trigger (document.activeElement) and move focus INTO the
+  //   dialog (tabIndex={-1} container) instead of dropping it on <body>;
+  // - on unmount, hand focus back to the trigger when it is still on the page.
+  useEffect(() => {
+    const prev = document.activeElement as HTMLElement | null;
+    drawerRef.current?.focus();
+    return () => { if (prev?.isConnected) prev.focus(); };
+  }, []);
 
   useEffect(() => {
     setExplain(null); setPost(false);
@@ -47,11 +60,26 @@ export function FeedDrawer({ id, onClose }: { id: string; onClose: () => void })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, data?.item?.read_at]);
 
+  // Ravi#1: Esc keeps closing the drawer; Tab/Shift+Tab cycle inside the dialog so
+  // the 50 tab stops of the covered background are unreachable (Onboarding ~:540 pattern).
   useEffect(() => {
-    const on = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    window.addEventListener("keydown", on);
-    return () => window.removeEventListener("keydown", on);
-  }, [onClose]);
+    const on = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { e.stopPropagation(); onCloseRef.current(); return; }
+      if (e.key !== "Tab") return;
+      const dlg = drawerRef.current;
+      if (!dlg) return;
+      const els = Array.from(dlg.querySelectorAll<HTMLElement>("a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])"));
+      if (!els.length) return;
+      const first = els[0];
+      const last = els[els.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+      const inside = !!active && dlg.contains(active);
+      if (e.shiftKey && (active === first || !inside)) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && (active === last || !inside)) { e.preventDefault(); first.focus(); }
+    };
+    window.addEventListener("keydown", on, true);
+    return () => window.removeEventListener("keydown", on, true);
+  }, []);
 
   const cveId = item?.cve_id ?? (item?.other_id && (item.other_id.startsWith("CVE-") || item.other_id.startsWith("GHSA-") || item.other_id.startsWith("PYSEC-") || item.other_id.startsWith("RUSTSEC-") || item.other_id.startsWith("GO-")) ? item.other_id : null);
   const { data: cve } = useAsync(async () => {
@@ -81,7 +109,7 @@ export function FeedDrawer({ id, onClose }: { id: string; onClose: () => void })
 
   const headId = item?.cve_id ?? item?.other_id ?? "";
   return (
-    <div className="drawer" role="dialog" aria-modal="true" aria-label={t("fdr.ariaDialog")}>
+    <div ref={drawerRef} tabIndex={-1} className="drawer" role="dialog" aria-modal="true" aria-label={t("fdr.ariaDialog")} style={{ outline: "none" }}>
       <div className="drawer-head">
         <Chip mono outline>{EVENT_LABEL[item?.event_type ?? ""] ?? item?.event_type ?? t("fdr.event")}</Chip>
         {headId ? <span className="mono" style={{ fontSize: 12.5, fontWeight: 500 }}>{headId}</span> : null}

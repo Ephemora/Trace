@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { findingsCountBases, hasFixAvailable, sortFindings, totalOpenFindings, unknownOpenCount } from "./findings";
+import { findingsCountBases, hasFixAvailable, sortFindings, suggestedPriority, totalOpenFindings, unknownOpenCount } from "./findings";
 
 describe("unknownOpenCount", () => {
   it("returns the RUSTSEC-style unknown findings hidden between open total and named buckets", () => {
@@ -124,5 +124,44 @@ describe("sortFindings", () => {
   it("is stable for equal keys and never flips rows", () => {
     const rows = [f("a", { epss: 0.5, severity: "low" }), f("b", { epss: 0.5, severity: "low" })];
     expect(sortFindings(rows, "epss").map((r) => r.id)).toEqual(["a", "b"]);
+  });
+});
+
+describe("suggestedPriority (display-only, Petra#1/Marcus#2)", () => {
+  it("KEV + EPSS >= 50 % suggests urgent", () => {
+    expect(suggestedPriority({ kev: true, epss: 0.5 })).toBe("urgent");
+    expect(suggestedPriority({ kev: true, epss: 0.93, score: 7.5 })).toBe("urgent");
+  });
+
+  it("KEV + score >= 9 suggests urgent even without EPSS", () => {
+    expect(suggestedPriority({ kev: true, score: 9 })).toBe("urgent");
+    expect(suggestedPriority({ kev: true, score: 9.8, epss: 0.1 })).toBe("urgent");
+  });
+
+  it("KEV alone (no strong signal) suggests high, not urgent", () => {
+    expect(suggestedPriority({ kev: true })).toBe("high");
+    expect(suggestedPriority({ kev: true, score: 8.9, epss: 0.49 })).toBe("high");
+  });
+
+  it("score >= 7 without KEV suggests high", () => {
+    expect(suggestedPriority({ kev: false, score: 7 })).toBe("high");
+    expect(suggestedPriority({ kev: false, score: 8.2, epss: 0.9 })).toBe("high");
+  });
+
+  it("no suggestion below both thresholds and without KEV", () => {
+    expect(suggestedPriority({ kev: false, score: 6.9, epss: 0.99 })).toBeNull();
+    expect(suggestedPriority({ kev: false })).toBeNull();
+    expect(suggestedPriority({ kev: false, score: null, epss: null })).toBeNull();
+  });
+
+  it("treats missing and non-finite scores/EPSS as absent", () => {
+    expect(suggestedPriority({ kev: true, score: NaN, epss: Infinity })).toBe("high");
+    expect(suggestedPriority({ kev: false, score: NaN })).toBeNull();
+  });
+
+  it("is a pure function — the input is not mutated", () => {
+    const f = { kev: true, score: 9.1, epss: 0.7 };
+    suggestedPriority(f);
+    expect(f).toEqual({ kev: true, score: 9.1, epss: 0.7 });
   });
 });
