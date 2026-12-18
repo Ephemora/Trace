@@ -345,6 +345,27 @@ fn resolve_finding(db: &Db, id: &str) -> Result<Finding> {
     .ok_or_else(|| anyhow!("finding not found: {id}"))
 }
 
+/// P2.11: one project-id resolution rule for every project-taking command
+/// (`project scan/schedule/sbom/graph/remove/history`): exact id first, then
+/// the unique id prefix. An ambiguous prefix fails naming the matches instead
+/// of silently picking the first — that matters for destructive commands like
+/// `project remove`, where a wrong silent pick deletes another project.
+fn resolve_project(db: &Db, id_or_prefix: &str) -> Result<String> {
+    if projects::get_project(db, id_or_prefix)?.is_some() {
+        return Ok(id_or_prefix.to_string());
+    }
+    let ps = projects::list_projects(db)?;
+    let hits: Vec<&ephemora_core::models::Project> = ps.iter().filter(|p| p.id.starts_with(id_or_prefix)).collect();
+    match hits.len() {
+        1 => Ok(hits[0].id.clone()),
+        0 => Err(anyhow!("project not found: {id_or_prefix}")),
+        _ => {
+            let listed = hits.iter().take(5).map(|p| format!("{} ({})", &p.id[..p.id.len().min(8)], p.name)).collect::<Vec<_>>().join(", ");
+            Err(anyhow!("ambiguous project id '{id_or_prefix}' — matches {} projects: {listed}{}", hits.len(), if hits.len() > 5 { ", …" } else { "" }))
+        }
+    }
+}
+
 /// Parse the `--since` value of `feed list`. Accepted forms (help contract):
 /// `24h`, `7d`, `30d`, `90d` (relative windows) and ISO timestamps — RFC 3339
 /// (`2026-01-31T12:00:00Z`) or a plain date (`2026-01-31`, UTC midnight).
@@ -748,6 +769,7 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             ProjectCmd::Scan { id, trigger, json } => {
+                let id = resolve_project(&db, &id)?;
                 let engine = Engine::new(Arc::new(db))?;
                 let run = engine.run_scan_now(&id, &trigger, None).await?;
                 warn_degraded_scan(&run);
@@ -779,12 +801,14 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             ProjectCmd::Schedule { id, enable, disable, every } => {
+                let id = resolve_project(&db, &id)?;
                 let p = projects::get_project(&db, &id)?.ok_or_else(|| anyhow!("project not found"))?;
                 let cur = p.schedule.clone().unwrap_or_default();
                 projects::set_schedule(&db, &id, enable && !disable, every.unwrap_or(if cur.interval_minutes == 0 { 60 } else { cur.interval_minutes }))?;
                 println!("Schedule updated for {}", p.name);
             }
             ProjectCmd::Sbom { project, format, import, output } => {
+                let project = resolve_project(&db, &project)?;
                 let p = projects::get_project(&db, &project)?.ok_or_else(|| anyhow!("project not found"))?;
                 if let Some(file) = import {
                     let content = std::fs::read_to_string(&file)?;
@@ -812,23 +836,15 @@ async fn run(cli: Cli) -> Result<()> {
                 };
                 match output { Some(o) => { std::fs::write(&o, &text)?; eprintln!("Wrote {}", o.display()); }, None => println!("{text}") }
             }
-            ProjectCmd::Graph { id } => { println!("{}", serde_json::to_string_pretty(&projects::dependency_graph(&db, &id)?)?); }
+            ProjectCmd::Graph { id } => { let id = resolve_project(&db, &id)?; println!("{}", serde_json::to_string_pretty(&projects::dependency_graph(&db, &id)?)?); }
             ProjectCmd::History { id, project, json } => {
-                // Resolve the wanted project the same way the finding commands
-                // resolve ids: exact id first, then the first project whose id
-                // starts with the given prefix (unique-prefix rule). Unknown
-                // ids fail instead of silently listing nothing.
+                // Resolve the wanted project with the shared P2.11 rule: exact
+                // id first, then the unique prefix; ambiguous prefixes fail
+                // naming the matches instead of silently listing one project.
                 let wanted = id.or(project);
                 let project_id = match wanted.as_deref() {
                     None => None,
-                    Some(w) if projects::get_project(&db, w)?.is_some() => Some(w.to_string()),
-                    Some(w) => {
-                        let ps = projects::list_projects(&db)?;
-                        match ps.iter().find(|p| p.id.starts_with(w)) {
-                            Some(p) => Some(p.id.clone()),
-                            None => return Err(anyhow!("project not found: {w}")),
-                        }
-                    }
+                    Some(w) => Some(resolve_project(&db, w)?),
                 };
                 let c = db.lock();
                 let rows: Vec<ScanRun> = c.prepare("SELECT r.id, r.project_id, p.name, r.status, r.trigger, r.engines, r.components, r.findings_total, r.findings_new, r.resolved_now, r.verified_now, r.reopened, r.error, r.started_at, r.finished_at, r.duration_ms FROM scan_runs r JOIN projects p ON p.id = r.project_id WHERE (?1 IS NULL OR r.project_id = ?1) ORDER BY r.started_at DESC LIMIT 100")?
@@ -842,6 +858,7 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             ProjectCmd::Remove { id } => {
+                let id = resolve_project(&db, &id)?;
                 if !projects::delete_project(&db, &id)? { anyhow::bail!("project not found: {id}"); }
                 println!("Removed {id}");
             }
@@ -1296,6 +1313,33 @@ mod cli_validation_tests {
         assert_eq!(project.as_deref(), Some("abc"));
         // both together is a usage error, not an ambiguous query
         assert!(Cli::try_parse_from(["ephemora", "project", "history", "abc", "--project", "def"]).is_err(), "positional id and --project conflict");
+    }
+
+    #[test]
+    fn resolve_project_exact_prefix_ambiguous_and_unknown() {
+        // P2.11: one shared rule — exact id, unique prefix, ambiguous prefix
+        // fails naming matches, unknown fails.
+        use ephemora_core::projects::NewProject;
+        let db = Db::open_in_memory().unwrap();
+        let mk = |name: &str| NewProject { name: name.into(), source_type: "local".into(), source_uri: None, local_path: None, description: None, tags: vec![], exclude_patterns: vec![] };
+        let a = ephemora_core::projects::create_project(&db, &mk("alpha-service")).unwrap();
+        let b = ephemora_core::projects::create_project(&db, &mk("beta-service")).unwrap();
+        // exact full id wins even though it is also a prefix of itself
+        assert_eq!(resolve_project(&db, &a.id).unwrap(), a.id);
+        // unique 8-char prefix resolves to the one matching project
+        let pa = &a.id[..8];
+        assert_eq!(resolve_project(&db, pa).unwrap(), a.id);
+        // a real collision: the longest shared prefix of the two random ids
+        // matches both projects (with exactly 2 projects, the empty prefix
+        // matches everything — same conclusion) → ambiguous, not a silent pick
+        let lcp = a.id.chars().zip(b.id.chars()).take_while(|(x, y)| x == y).count();
+        let shared = a.id[..lcp].to_string();
+        let e = resolve_project(&db, &shared).unwrap_err().to_string();
+        assert!(e.contains("ambiguous"), "shared prefix '{shared}' (lcp {lcp}) must fail loudly: {e}");
+        assert!(e.contains("matches 2 projects"), "error names the match count: {e}");
+        // unknown id fails with the value named
+        let e = resolve_project(&db, "ffffffff").unwrap_err().to_string();
+        assert!(e.contains("project not found") && e.contains("ffffffff"), "{e}");
     }
 }
 
