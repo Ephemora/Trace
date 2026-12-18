@@ -4,7 +4,7 @@ The engine exposes a small JSON API on loopback. The desktop shell starts it on 
 
 - Base path: `/api`
 - Content type: `application/json` (Report downloads: `text/html`, `text/csv`, `application/pdf`)
-- Errors: non-2xx with `{"error": "message"}` (`404` for unknown ids, `400` for invalid input, `503` when an endpoint needs the engine and it is not running)
+- Errors: non-2xx with `{"error": "message"}` (`404` for unknown ids **and unknown paths**, `400` for invalid input, `503` when an endpoint needs the engine and it is not running)
 - Authentication: every request needs the session token — header `X-Ephemora-Token: <token>`, or `?token=…` for SSE and downloads. The desktop app injects its per-launch token automatically; `trace serve` prints its token at startup (override with `EPHEMORA_API_TOKEN`). Without a valid token the API answers `401`, from a non-allowlisted origin `403`.
 - The listener is bound to loopback only and is intended for the local UI and scripts on the same machine.
 
@@ -76,10 +76,10 @@ curl -s -H "X-Ephemora-Token: $TOKEN" http://127.0.0.1:47820/api/status | jq
 | GET | `/projects/{id}` | `{project, findings, runs, components, scan_progress}` — `scan_progress` is non-null while a scan runs (`step`, `detail`, `updated_at`) |
 | PATCH | `/projects/{id}` | `{name?, description?, tags?, local_path?, source_uri?, schedule?}` |
 | DELETE | `/projects/{id}` | Remove project, inventory, findings, scans |
-| POST | `/projects/{id}/scan` | Start a scan (`trigger` optional) → `ScanRun` |
+| POST | `/projects/{id}/scan` | Start a scan. Optional `?trigger=<wert>`: string, trimmed, 1–64 characters of `A–Z a–z 0–9 . _ -`; absent/empty → `manual`; anything else → `400` `{"error": …}`. The trigger is recorded in `scan_runs.trigger` (first-party values: `manual`, `initial`, `schedule`, `cli`, `verify`) → `{"started": true}`; the run appears under `/scans` |
 | PUT | `/projects/{id}/schedule` | `{enabled, interval_minutes}` |
 | GET | `/projects/{id}/graph` | `{nodes[], edges[], note}` — nodes: `project:*`, `comp:*`, `cve:*`; edge kinds: `direct`, `dependency`, `vulnerability` |
-| GET | `/projects/{id}/sbom?format=cyclonedx\|spdx\|vex\|raw` | Recorded SBOM of the last scan |
+| GET | `/projects/{id}/sbom?format=cyclonedx\|spdx\|vex\|raw` | Recorded SBOM of the last scan; `404` `{"error": "no scan recorded yet"}` until a scan has recorded an SBOM for the project |
 | GET | `/projects/{id}/components?q=&outdated_only=true&vulnerable_only=true` | Components of the project |
 | GET | `/components?project_id=&q=&outdated_only=true&vulnerable_only=true&page=&per_page=` | Inventory across projects → `{items[], total}` |
 | GET | `/components/{id}` | `{component, findings, depends_on, required_by}` |
