@@ -322,27 +322,89 @@ pub fn export_spdx(project: &Project, components: &[Component]) -> Value {
     })
 }
 
-pub fn export_vex(project: &Project, findings: &[Finding]) -> Value {
-    let statements: Vec<Value> = findings.iter().map(|f| {
-        serde_json::json!({
-            "vulnerability": {"name": f.cve_id.clone().unwrap_or_else(|| f.vuln_id.clone())},
-            "products": [{"@id": f.component_id, "subcomponents": [{"@id": f.component_name, "version": f.component_version}]}],
-            "status": match f.status.as_str() { "resolved" if f.verified_at.is_some() => "not_affected", "ignored" => "not_affected", _ => "affected" },
-            "justification": if f.status == "resolved" { "vulnerable_code_not_present" } else { "" },
-            "impact_statement": f.notes.clone().unwrap_or_default(),
-            "action_statement": f.workaround.clone().unwrap_or_default(),
-            "timestamp": f.status_changed_at,
-            "ephemora": {"status": f.status, "verified": f.verified_at.is_some(), "engine": f.engine, "fix": f.fix_versions}
-        })
+/// P2.16: export findings as a CONFORMANT CycloneDX 1.5 VEX document.
+///
+/// The previous format was an OpenVEX-flavoured JSON-LD that no external tool
+/// could consume: `products[].@id` carried internal database ids, a bare
+/// empty-string `justification` violated the OpenVEX enum, and nothing
+/// validated against either spec. CycloneDX 1.5 was chosen over a repaired
+/// OpenVEX because the existing data model maps onto its vulnerability
+/// vocabulary one to one (ratings ← severity/score, analysis.state ← status +
+/// verified_at, analysis.detail ← ignore reason/notes, recommendation ← fix
+/// versions, workaround ← workaround, source ← engine), because the same
+/// status→state mapping already exists in `export_cyclonedx`, and because a
+/// CycloneDX document can carry the affected components (with purls) so that
+/// `affects[].ref` resolves to real identities instead of internal ids.
+///
+/// Conformance notes: `analysis.state`/`ratings.severity` stay inside the
+/// CycloneDX enums, an empty `justification` is never emitted (the ignore
+/// reason goes to `analysis.detail`, the only honest place — a CycloneDX
+/// justification enum cannot be derived from free-text reasons), and absent
+/// fields are omitted rather than emitted empty. The remediation state EPHEMORA
+/// TRACE tracks beyond the spec (raw status, engine, verification) stays
+/// available as `ephemora:*` properties.
+pub fn export_vex(project: &Project, components: &[Component], findings: &[Finding], ignore_reasons: &std::collections::HashMap<String, String>) -> Value {
+    // Only components with findings go into the document — this is a VEX, not
+    // an inventory — so every affects[].ref resolves within the same file.
+    let affected: std::collections::HashSet<&str> = findings.iter().map(|f| f.component_id.as_str()).collect();
+    let comps: Vec<Value> = components.iter().filter(|c| affected.contains(c.id.as_str())).map(|c| {
+        let mut o = serde_json::json!({
+            "type": if c.is_container { "container" } else { "library" },
+            "bom-ref": c.id,
+            "name": c.name,
+        });
+        if let Some(v) = &c.version { o["version"] = Value::String(v.clone()); }
+        if let Some(p) = &c.purl { o["purl"] = Value::String(p.clone()); }
+        o
+    }).collect();
+    let vulns: Vec<Value> = findings.iter().map(|f| {
+        // Same status→state mapping as export_cyclonedx: an unverified
+        // "resolved" must not claim `resolved` to external consumers.
+        let state = match f.status.as_str() {
+            "resolved" if f.verified_at.is_some() => "resolved",
+            "resolved" => "in_triage",
+            "ignored" => "not_affected",
+            "in_progress" => "in_triage",
+            _ => "exploitable",
+        };
+        // The ignore reason (ignored_vulns, keyed by whatever id the user
+        // ignored with) is the evidence for not_affected and wins over the
+        // user's free-text notes.
+        let reason = f.cve_id.as_deref().and_then(|c| ignore_reasons.get(c))
+            .or_else(|| ignore_reasons.get(&f.vuln_id))
+            .map(|s| s.trim()).filter(|s| !s.is_empty());
+        let detail = reason.or_else(|| f.notes.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+        let mut analysis = serde_json::json!({ "state": state });
+        if let Some(d) = detail { analysis["detail"] = Value::String(d.to_string()); }
+        let mut v = serde_json::json!({
+            "id": f.canonical_id(),
+            "source": {"name": f.engine},
+            "ratings": f.score.map(|s| serde_json::json!([{"severity": f.severity, "score": s}])).unwrap_or_else(|| serde_json::json!([{"severity": f.severity}])),
+            "analysis": analysis,
+            "affects": [{"ref": f.component_id}],
+            "properties": [
+                {"name": "ephemora:status", "value": f.status},
+                {"name": "ephemora:engine", "value": f.engine},
+                {"name": "ephemora:verified", "value": f.verified_at.is_some().to_string()},
+            ],
+        });
+        if let Some(t) = f.cve_title.as_deref().map(str::trim).filter(|t| !t.is_empty()) { v["description"] = Value::String(t.to_string()); }
+        if !f.fix_versions.is_empty() { v["recommendation"] = Value::String(format!("Upgrade to {}", f.fix_versions.join(", "))); }
+        if let Some(w) = f.workaround.as_deref().map(str::trim).filter(|w| !w.is_empty()) { v["workaround"] = Value::String(w.to_string()); }
+        v
     }).collect();
     serde_json::json!({
-        "@context": "https://openvex.dev/ns/v0.2.0",
-        "@id": format!("https://ephemora.local/vex/{}", uuid::Uuid::new_v4()),
-        "author": "EPHEMORA TRACE",
-        "timestamp": crate::db::now(),
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "serialNumber": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "version": 1,
-        "statements": statements,
-        "@ephemora": {"project": project.name, "note": "OpenVEX generated locally. Status reflects your remediation tracking."}
+        "metadata": {
+            "timestamp": crate::db::now(),
+            "tools": {"components": [{"type": "application", "name": "EPHEMORA TRACE", "version": env!("CARGO_PKG_VERSION")}]},
+            "component": {"type": "application", "bom-ref": project.id, "name": project.name}
+        },
+        "components": comps,
+        "vulnerabilities": vulns
     })
 }
 
@@ -495,5 +557,125 @@ mod tests {
         let without = export_spdx(&project, &[mk(None)]);
         assert_eq!(without["packages"][0]["licenseConcluded"], "NOASSERTION");
         assert_eq!(without["packages"][0]["licenseDeclared"], "NOASSERTION");
+    }
+
+    // ---------------- P2.16: CycloneDX VEX export ----------------
+
+    fn vex_project() -> Project { Project { id: "proj-1".into(), name: "Storefront".into(), ..Default::default() } }
+
+    fn vex_comp(id: &str, name: &str, version: &str, purl: Option<&str>) -> Component {
+        Component { id: id.into(), project_id: "proj-1".into(), name: name.into(), version: Some(version.into()), ecosystem: "npm".into(), purl: purl.map(|p| p.into()), ..Default::default() }
+    }
+
+    fn vex_finding(id: &str, comp_id: &str, vuln: &str, cve: Option<&str>, status: &str) -> Finding {
+        Finding { id: id.into(), project_id: "proj-1".into(), component_id: comp_id.into(), component_name: "vite".into(), vuln_id: vuln.into(), cve_id: cve.map(|c| c.into()), engine: "osv-scanner".into(), severity: "high".into(), status: status.into(), status_changed_at: "2026-12-17T10:00:00.000Z".into(), ..Default::default() }
+    }
+
+    fn reasons(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// The exported document is a valid CycloneDX 1.5 envelope with the
+    /// required keys, stays inside the CycloneDX enums, and resolves every
+    /// affects[].ref inside the same document.
+    #[test]
+    fn vex_export_is_cyclonedx_1_5_document() {
+        let comps = vec![vex_comp("c1", "vite", "5.4.21", Some("pkg:npm/vite@5.4.21")), vex_comp("c2", "clean", "1.0.0", None)];
+        let findings = vec![
+            vex_finding("f1", "c1", "GHSA-x", Some("CVE-2026-1"), "open"),
+            vex_finding("f2", "c1", "GHSA-y", None, "in_progress"),
+        ];
+        let doc = export_vex(&vex_project(), &comps, &findings, &Default::default());
+        assert_eq!(doc["bomFormat"], "CycloneDX");
+        assert_eq!(doc["specVersion"], "1.5");
+        assert_eq!(doc["version"], 1);
+        assert!(doc["serialNumber"].as_str().unwrap_or("").starts_with("urn:uuid:"), "serialNumber must be a urn:uuid");
+        assert_eq!(doc["metadata"]["component"]["bom-ref"], "proj-1");
+        // roundtrip through serde: the document must be re-parsable
+        let doc: Value = serde_json::from_str(&serde_json::to_string(&doc).unwrap()).unwrap();
+        // only the affected component is carried, with its purl as identity
+        let comps = doc["components"].as_array().unwrap();
+        assert_eq!(comps.len(), 1, "unaffected components stay out of the VEX");
+        assert_eq!(comps[0]["bom-ref"], "c1");
+        assert_eq!(comps[0]["purl"], "pkg:npm/vite@5.4.21");
+        let vulns = doc["vulnerabilities"].as_array().unwrap();
+        assert_eq!(vulns.len(), 2);
+        let v1 = vulns.iter().find(|v| v["id"] == "CVE-2026-1").unwrap();
+        assert_eq!(v1["source"]["name"], "osv-scanner");
+        assert_eq!(v1["ratings"][0]["severity"], "high");
+        assert_eq!(v1["analysis"]["state"], "exploitable", "open finding is exploitable");
+        assert_eq!(v1["affects"][0]["ref"], "c1", "affects refs point at the components array");
+        let ids: Vec<&str> = vulns.iter().filter_map(|v| v["affects"][0]["ref"].as_str()).collect();
+        assert!(ids.iter().all(|r| comps.iter().any(|c| c["bom-ref"] == *r)), "every affects ref must resolve");
+        // the advisory without a CVE falls back to its native id
+        assert!(vulns.iter().any(|v| v["id"] == "GHSA-y"));
+        assert_eq!(vulns.iter().find(|v| v["id"] == "GHSA-y").unwrap()["analysis"]["state"], "in_triage");
+    }
+
+    /// Status → analysis.state mapping mirrors export_cyclonedx, and the
+    /// CycloneDX enums are never left (an unverified "resolved" is in_triage,
+    /// not a false "resolved" claim to external consumers).
+    #[test]
+    fn vex_export_maps_status_to_cyclonedx_states() {
+        let comps = vec![vex_comp("c1", "vite", "5.4.21", None)];
+        let mkf = |status: &str, verified: bool| Finding { verified_at: if verified { Some("2026-12-17T11:00:00.000Z".into()) } else { None }, ..vex_finding("f", "c1", "GHSA-s", None, status) };
+        let findings = vec![mkf("open", false), mkf("in_progress", false), mkf("resolved", true), mkf("resolved", false), mkf("ignored", false)];
+        let doc = export_vex(&vex_project(), &comps, &findings, &Default::default());
+        let states: Vec<&str> = doc["vulnerabilities"].as_array().unwrap().iter().map(|v| v["analysis"]["state"].as_str().unwrap()).collect();
+        assert_eq!(states, vec!["exploitable", "in_triage", "resolved", "in_triage", "not_affected"]);
+    }
+
+    /// The ignore reason lands in analysis.detail (never an empty-string
+    /// justification), keyed by vuln_id or CVE; findings without a reason keep
+    /// a bare analysis object, and user notes are the fallback detail.
+    #[test]
+    fn vex_export_carries_ignore_reason_as_detail() {
+        let comps = vec![vex_comp("c1", "vite", "5.4.21", None)];
+        let findings = vec![
+            vex_finding("f1", "c1", "GHSA-ig", Some("CVE-2026-9"), "ignored"),
+            vex_finding("f2", "c1", "GHSA-note", None, "open"),
+            vex_finding("f3", "c1", "GHSA-bare", None, "open"),
+        ];
+        // f2 carries user notes (fallback detail), f3 has neither
+        let findings = vec![
+            findings[0].clone(),
+            Finding { notes: Some("mitigated at the WAF".into()), ..findings[1].clone() },
+            findings[2].clone(),
+        ];
+        let doc = export_vex(&vex_project(), &comps, &findings, &reasons(&[("CVE-2026-9", "not reachable in this deployment")]));
+        let by_id = |id: &str| doc["vulnerabilities"].as_array().unwrap().iter().find(|v| v["id"] == id).unwrap().clone();
+        let ig = by_id("CVE-2026-9");
+        assert_eq!(ig["analysis"]["state"], "not_affected");
+        assert_eq!(ig["analysis"]["detail"], "not reachable in this deployment");
+        assert!(ig["analysis"].get("justification").is_none(), "no invented justification enum");
+        assert_eq!(by_id("GHSA-note")["analysis"]["detail"], "mitigated at the WAF", "notes are the detail fallback");
+        assert!(by_id("GHSA-bare")["analysis"].get("detail").is_none(), "nothing invented when no reason/notes exist");
+        assert_eq!(by_id("GHSA-note")["properties"][0]["name"], "ephemora:status");
+    }
+
+    /// Optional vulnerability enrichment: fix versions become the
+    /// recommendation, a workaround and a title are carried, and a finding
+    /// without a score keeps a rating with severity only.
+    #[test]
+    fn vex_export_recommendation_workaround_and_rating() {
+        let comps = vec![vex_comp("c1", "vite", "5.4.21", None)];
+        let mut f = vex_finding("f1", "c1", "GHSA-fix", Some("CVE-2026-3"), "open");
+        f.fix_versions = vec!["6.4.6".into(), "7.0.0".into()];
+        f.workaround = Some("disable dev server".into());
+        f.cve_title = Some("Vite RCE".into());
+        f.score = Some(7.5);
+        let doc = export_vex(&vex_project(), &comps, &[f], &Default::default());
+        let v = &doc["vulnerabilities"][0];
+        assert_eq!(v["recommendation"], "Upgrade to 6.4.6, 7.0.0");
+        assert_eq!(v["workaround"], "disable dev server");
+        assert_eq!(v["description"], "Vite RCE");
+        assert_eq!(v["ratings"][0]["score"], json!(7.5));
+        // score-less finding: severity-only rating, no empty score field
+        let mut f2 = vex_finding("f2", "c1", "GHSA-noscore", None, "open");
+        f2.score = None;
+        let doc2 = export_vex(&vex_project(), &comps, &[f2], &Default::default());
+        let v2 = &doc2["vulnerabilities"][0];
+        assert_eq!(v2["ratings"][0]["severity"], "high");
+        assert!(v2["ratings"][0].get("score").is_none(), "no score must not become an empty/zero score");
     }
 }
