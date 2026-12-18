@@ -1089,7 +1089,13 @@ pub fn reconcile_findings(db: &Db, project_id: &str, run_id: &str, correlated: &
                     technical_details: existing_cve.as_ref().and_then(|c| c.technical_details.clone()).or_else(|| raw.description.clone()),
                     severity: if sev != "unknown" { sev.clone() } else { "unknown".into() },
                     cvss31_score: score, epss_score: epss, has_exploit: kev,
-                    fix_versions: raw.fixed_versions.clone(),
+                    // Welle 3: for osv-scanner findings the complete OSV record
+                    // was already stored by ingest_osv_output (upsert_osv_cve
+                    // applies the refresh/staleness policy). Unioning the
+                    // package-narrowed scanner view here would only re-add
+                    // branches the source dropped when the scanner's local DB
+                    // lags behind the feed sync. Other engines keep the union.
+                    fix_versions: if raw.engine == ENGINE_OSV { Vec::new() } else { raw.fixed_versions.clone() },
                     local_match: true, osv_synced: is_osv, created_at: ts.clone(), updated_at: ts.clone(),
                     ..Default::default()
                 };
@@ -1577,6 +1583,62 @@ mod tests {
             let target = target.parent().unwrap().join(target.file_name().unwrap());
             assert!(target.starts_with(cache_dir(&db).join("git")), "target {target:?} must stay in the git cache");
         }
+    }
+
+    // --- advisory branch-list consolidation (Welle 3) ----------------------
+
+    /// The OSV record behind an osv-scanner finding is already stored by
+    /// `ingest_osv_output` (via `upsert_osv_cve`, with the refresh/freshness
+    /// policy). The reconcile merge must not union the scanner's package-
+    /// narrowed view back in: with a fresh scanner it is a subset (no-op), but
+    /// with a STALE scanner DB it would re-add branches the source dropped
+    /// (evidence: CVE-2026-39365 kept the dead 6.4.2 branch). Other engines
+    /// keep the union — their fix lists are cross-source enrichment.
+    #[test]
+    fn reconcile_ignores_osv_engine_fix_list_but_other_engines_still_union() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let ts = now();
+        let (pid, cid) = {
+            let c = db.lock();
+            let pid = new_id();
+            c.execute("INSERT INTO projects (id, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)", params![pid, "BranchList", ts, ts]).unwrap();
+            let cid = new_id();
+            c.execute("INSERT INTO components (id, project_id, name, version, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![cid, pid, "vite", "5.4.21", ts, ts]).unwrap();
+            (pid, cid)
+        };
+        // CVE row as the consolidated feed sync left it: source dropped 6.4.2.
+        crate::cve::write_cve(&db.lock(), &Cve {
+            id: "CVE-2026-39365".into(),
+            severity: "medium".into(),
+            fix_versions: vec!["6.4.4".into(), "6.4.6".into()],
+            merged_ids: vec!["GHSA-4w7w-66w2-5vf9".into()],
+            osv_synced: true,
+            modified: Some("2026-12-17T10:00:00Z".into()),
+            created_at: ts.clone(), updated_at: ts.clone(),
+            ..Default::default()
+        }).unwrap();
+        drop(db.lock());
+        let mk = |engine: &str, fixed: Vec<String>| Correlated {
+            component_id: cid.clone(),
+            raw: RawFinding {
+                engine: engine.into(),
+                vuln_id: "GHSA-4w7w-66w2-5vf9".into(),
+                cve_id: Some("CVE-2026-39365".into()),
+                severity: "medium".into(),
+                fixed_versions: fixed,
+                ..Default::default()
+            },
+        };
+        // Stale osv-scanner view: only knows the dropped 6.4.2 branch.
+        reconcile_findings(&db, &pid, &new_id(), &[mk(ENGINE_OSV, vec!["6.4.2".into()])]).unwrap();
+        let fixes = crate::cve::get_cve(&db, "CVE-2026-39365").unwrap().unwrap().fix_versions;
+        assert_eq!(fixes, vec!["6.4.4", "6.4.6"], "osv-scanner reconcile must not re-add the dropped branch");
+
+        // A different engine stays a different source: its list still unions.
+        reconcile_findings(&db, &pid, &new_id(), &[mk(ENGINE_TRIVY, vec!["9.9.9".into()])]).unwrap();
+        let fixes = crate::cve::get_cve(&db, "CVE-2026-39365").unwrap().unwrap().fix_versions;
+        assert_eq!(fixes, vec!["6.4.4", "6.4.6", "9.9.9"], "non-OSV engines keep the cross-source union");
     }
 
     // --- notification honesty (asset_hit vs asset_critical) ----------------
