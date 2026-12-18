@@ -59,7 +59,19 @@ pub fn list_findings(db: &Db, q: &FindingQuery) -> Result<Vec<Finding>> {
             args.extend(parts.iter().map(|p| crate::db::SqlVal::S(p.to_string())));
         }
     }
-    if let Some(s) = q.severity.as_ref().filter(|s| *s != "all" && !s.is_empty()) { w.push("f.severity = ?".into()); args.push(crate::db::SqlVal::S(s.clone())); }
+    // Severity filter: single value or comma-separated OR list
+    // (`critical,high` → `severity IN (?,?)`), same pattern as the status
+    // filter above. Backwards compatible: one value still uses `= ?`.
+    if let Some(s) = q.severity.as_ref().filter(|s| *s != "all" && !s.is_empty()) {
+        let parts: Vec<&str> = s.split(',').filter(|x| !x.is_empty()).collect();
+        if parts.len() == 1 {
+            w.push("f.severity = ?".into());
+            args.push(crate::db::SqlVal::S(parts[0].to_string()));
+        } else if !parts.is_empty() {
+            w.push(format!("f.severity IN ({})", parts.iter().map(|_| "?").collect::<Vec<_>>().join(",")));
+            args.extend(parts.iter().map(|p| crate::db::SqlVal::S(p.to_string())));
+        }
+    }
     if let Some(s) = q.engine.as_ref().filter(|s| *s != "all" && !s.is_empty()) { w.push("f.engine = ?".into()); args.push(crate::db::SqlVal::S(s.clone())); }
     if let Some(s) = q.q.as_ref().filter(|s| !s.trim().is_empty()) {
         let like = format!("%{}%", s.trim());
@@ -426,11 +438,34 @@ mod tests {
         assert_eq!(cands[1], (vec!["6.4.6".to_string()], Vec::<String>::new()), "missing CVE row: no extra candidates");
         // and the component target over both findings is the covering max
         assert_eq!(crate::version::component_fix_target("5.4.21", &cands).as_deref(), Some("6.4.6"));
+    /// Severity filter accepts a comma-separated OR list (CLI
+    /// `finding list --severity critical,high`) without changing
+    /// single-value behaviour. The CLI validates values before the query
+    /// (usage error on unknown ones), so the lib only ever sees stored
+    /// values here; `all` disables the filter entirely.
+    #[test]
+    fn severity_filter_supports_comma_separated_or() {
+        let db = Db::open_in_memory().unwrap();
+        seed(&db);
+        let ts = crate::db::now();
+        {
+            let c = db.lock();
+            c.execute("UPDATE findings SET severity = 'critical' WHERE id = 'f1'", []).unwrap();
+            c.execute("INSERT INTO findings (id, project_id, component_id, vuln_id, engine, severity, status, first_seen, last_seen, status_changed_at) VALUES ('f2','p1','c1','CVE-2024-0002','test','high','open',?1,?1,?1)", params![ts]).unwrap();
+        }
+        let single = list_findings(&db, &FindingQuery { severity: Some("critical".into()), ..Default::default() }).unwrap();
+        assert_eq!(single.len(), 1, "single value keeps exact-match behaviour");
+        assert_eq!(single[0].id, "f1");
+        let multi = list_findings(&db, &FindingQuery { severity: Some("critical,high".into()), ..Default::default() }).unwrap();
+        assert_eq!(multi.len(), 2, "comma-separated severities must OR-combine");
+        let none = list_findings(&db, &FindingQuery { severity: Some("medium".into()), ..Default::default() }).unwrap();
+        assert!(none.is_empty(), "a stored value that matches nothing returns no rows");
+        let all = list_findings(&db, &FindingQuery { severity: Some("all".into()), ..Default::default() }).unwrap();
+        assert_eq!(all.len(), 2, "'all' disables the severity filter");
     }
 
     #[test]
-    fn update_finding_rejects_bad_input_cleanly() {
-        let db = Db::open_in_memory().unwrap();
+    fn update_finding_rejects_bad_input_cleanly() {        let db = Db::open_in_memory().unwrap();
         seed(&db);
         assert!(update_finding(&db, "missing", &FindingPatch { priority: Some("low".into()), ..Default::default() }).is_err());
         assert!(update_finding(&db, "f1", &FindingPatch { priority: Some("urgent!".into()), ..Default::default() }).is_err());

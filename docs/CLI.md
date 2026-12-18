@@ -26,11 +26,16 @@ Every command accepts `--db <PATH>` (shown as a global option on each subcommand
 
 ```bash
 trace feed sources                       # sources, last run, next run, errors, stored items
-trace feed sync [SOURCE]                 # sync one source now (or all): nvd, cisa_kev, epss, osv, github_advisories, nvd_keyword, exploit_intel, patch_updates
-trace feed list [--kind K] [--severity S] [--source S] [--product P] [--since 24h|7d|30d|ISO] [--unread] [--affected] [--q TEXT] [--limit N] [--json]
+trace feed sync [SOURCE]                 # sync one source now (or all): nvd, cisa_kev, epss, osv, github_advisories, nvd_keyword, exploit_intel, patch_updates — an unknown source fails with exit 1
+trace feed list [--kind K] [--severity S] [--source S] [--product P] [--since 24h|7d|30d|90d|ISO] [--unread] [--affected] [--q TEXT] [--limit N] [--json]
 trace feed show <ID> [--post] [--json]   # one entry with X-post text
 trace feed read [CVE] | --all            # mark entries read
 ```
+
+`--since` accepts `24h`, `7d`, `30d`, `90d` or an ISO date (RFC 3339 like
+`2026-01-31T12:00:00Z`, or `2026-01-31` for UTC midnight). Invalid values
+fail with a usage error (exit 2) listing the allowed forms instead of
+silently ignoring the filter.
 
 ## Vulnerabilities
 
@@ -47,13 +52,18 @@ trace project list [--json]
 trace project add <NAME> [--type local|git|image|sbom] [--path DIR] [--git URL] [--image REF] [--sbom FILE] [--machine] [--description TEXT] [--scan]
 trace project scan <ID> [--trigger cli] [--json]
 trace project schedule <ID> --enable|--disable [--every MINUTES]
+trace project exclude <ID> [--set PAT…] [--clear]
 trace project graph <ID>                 # JSON nodes/edges (project, comp:*, cve:*)
 trace project sbom <PROJECT> [--format cyclonedx|spdx|vex|raw] [--import FILE] [-o, --output FILE]
-trace project history [--project ID] [--json]
+trace project history [<ID>] [--project ID] [--json]
 trace project remove <ID>
 ```
 
 `project scan` resolves the project source (local folder, git clone/update, image pull, SBOM file), runs enabled scanners and the built-in engine, updates the component inventory, correlates findings, resolves findings that are no longer reported, verifies fixes against recorded evidence and prints a summary.
+
+`project exclude` shows, replaces or clears the project's scan exclude patterns (WP4). `--set` takes the new patterns — space-separated in one flag (`--set examples 'examples/**'`) or by repeating the flag — and **replaces** the whole list; `--clear` removes all patterns; without either flag the current patterns are printed. A pattern is a directory/file name or glob taken out of every scan of this project — e.g. `examples`, `examples/**`, `*.spec.js` (also accepted by `project add --exclude`). Changes take effect on the next scan of the project.
+
+`project history` lists the last 100 scan runs — all projects when no ID is given, otherwise one project by positional `<ID>` or `--project ID` (passing both is a usage error). Project IDs may be abbreviated to a unique prefix, same rule as the finding commands; an unknown ID fails with exit 1.
 
 `trace project add --machine` (no name, path or URL needed) creates the special **This computer** project — an installed-software inventory of this machine — and is idempotent: a repeated call finds and returns the existing project instead of creating a second one. Add `--scan` to scan it right away.
 
@@ -69,8 +79,8 @@ trace component fix <ID> [--version V] [--apply]
 ## Findings & remediation
 
 ```bash
-trace finding list [--project ID] [--status open|in_progress|resolved|verified|ignored|active] [--severity S] [--kev] [--q TEXT] [--limit N] [--json]
-trace finding show <ID> [--json]                 # detail, events, evidence, explanation
+trace finding list [--project ID] [--status open|in_progress|resolved|verified|ignored|active] [--severity S[,S…]] [--kev] [--q TEXT] [--limit N] [--json]
+trace finding show <ID> [--json]                 # detail, title/summary, KEV, EPSS, explanation, events, evidence
 trace finding status <ID> <open|in_progress|ignored>
 trace finding priority <ID> <none|low|medium|high|urgent>
 trace finding note <ID> <TEXT>
@@ -80,6 +90,14 @@ trace finding aipack <ID>                        # canonical Markdown AI brief �
 trace finding advise <ID> [--prompt impact|plan|ticket|TEXT] [--text CONTEXT]   # ask the configured AI (manual)
 trace finding activity [--limit N]               # recent remediation actions
 ```
+
+`--status` and `--severity` accept a single value or a comma-separated list
+(`--severity critical,high` = OR filter). Allowed values are the stored DB
+values — status: `open`, `in_progress`, `resolved`, `verified`, `ignored`
+(plus `active` = open/in_progress/resolved and `all`); severity: `critical`,
+`high`, `medium`, `low`, `unknown` (plus `all`). Unknown values fail with a
+usage error (exit 2) that lists the allowed values instead of silently
+returning no findings.
 
 A finding becomes `resolved` when a rescan no longer reports it. It becomes `verified` when the recorded before-evidence shows the component was affected before the change and the after-scan shows the fix is satisfied (version at or above the fixed version and the identifier no longer matched). A previously resolved finding reported again is reopened.
 
@@ -133,9 +151,8 @@ ID=$(trace project list --json | jq -r '.[0].id')
 # what am I exposed to?
 trace exposure
 trace finding list --severity critical --kev
-# multi-value support in progress: passing several severities in one flag
-# (`--severity critical,high`) does not filter yet and quietly returns nothing —
-# until it ships, run one severity per call as above.
+# several severities in one call (OR filter); unknown values exit 2
+trace finding list --severity critical,high
 
 # fix one component and prove it
 CID=$(trace component list --project "$ID" --vulnerable --json | jq -r '.items[0].id')
@@ -148,6 +165,4 @@ trace finding evidence "$FID"
 trace report --scope full --format pdf -o ephemora-nightly.pdf
 ```
 
-Exit codes: `0` success, `1` error (message on stderr), `2` `doctor` found errors or bad usage.
-
-Known defect (CLI fix in progress, not intended behaviour): `trace feed sync <unknown-source>` prints `✗ <source>: unknown source <source>` on stderr but still exits `0` instead of `1` — scripts cannot detect a mistyped source name via the exit code until the fix lands.
+Exit codes: `0` success, `1` error (message on stderr), `2` `doctor` found errors or bad usage (invalid filter values, unknown arguments).

@@ -95,7 +95,7 @@ enum FeedCmd {
         #[arg(long)] severity: Option<String>,
         #[arg(long)] source: Option<String>,
         #[arg(long)] product: Option<String>,
-        /// 24h, 7d, 30d or ISO date
+        /// 24h, 7d, 30d, 90d or ISO date (RFC 3339 or YYYY-MM-DD); invalid values are a usage error
         #[arg(long, default_value = "7d")] since: String,
         #[arg(long)] unread: bool,
         #[arg(long)] affected: bool,
@@ -154,8 +154,10 @@ enum ProjectCmd {
     /// patterns are printed. Patterns take effect on the next scan.
     Exclude {
         id: String,
-        /// Replace the pattern list with these (repeatable)
-        #[arg(long = "set")] set: Vec<String>,
+        /// Replace the pattern list with these — space- or flag-separated
+        /// (`--set a b`, `--set a --set b`)
+        #[arg(long = "set", num_args = 1..)]
+        set: Vec<String>,
         /// Remove all patterns
         #[arg(long)] clear: bool,
     },
@@ -172,8 +174,15 @@ enum ProjectCmd {
     },
     /// Dependency graph as JSON (nodes/edges from the recorded SBOM)
     Graph { id: String },
-    /// Scan history
-    History { #[arg(long)] project: Option<String>, #[arg(long)] json: bool },
+    /// Scan history (all projects, or one project by positional ID / --project)
+    History {
+        /// Project ID or unique id prefix — positional alternative to --project
+        id: Option<String>,
+        /// Project ID or unique id prefix (same as the positional ID; pass only one)
+        #[arg(long, conflicts_with = "id")]
+        project: Option<String>,
+        #[arg(long)] json: bool,
+    },
     /// Remove a project
     Remove { id: String },
 }
@@ -282,6 +291,48 @@ fn is_secret_setting(key: &str) -> bool {
     matches!(key, "ai_api_key" | "nvd_api_key" | "github_token")
 }
 
+/// Exit code 2 with a clap-formatted usage error. Used for invalid enum
+/// filter values: a mistyped `--severity banana` must never degrade into a
+/// silent `0 findings` false negative (docs/CLI.md: exit 2 = bad usage).
+fn usage_error(msg: impl std::fmt::Display) -> ! {
+    use clap::CommandFactory;
+    Cli::command().error(clap::error::ErrorKind::InvalidValue, msg.to_string()).exit()
+}
+
+/// DB status values of the findings table plus the documented pseudo
+/// filters: `active` (open/in_progress/resolved, the list default) and
+/// `all` (no status filter). Both pseudo values are supported by
+/// `findings::list_findings` and `active` is documented in docs/CLI.md.
+const FINDING_STATUS_VALUES: &[&str] =
+    &["open", "in_progress", "resolved", "verified", "ignored", "active", "all"];
+
+/// DB severity values of the findings table (`findings.severity`; `unknown`
+/// is the stored value for advisories without a CVSS score) plus `all`
+/// (no severity filter). See docs/CLI.md `finding list`.
+const FINDING_SEVERITY_VALUES: &[&str] =
+    &["critical", "high", "medium", "low", "unknown", "all"];
+
+/// Validate a comma-separated enum filter (`--status`, `--severity`):
+/// every non-empty part must be one of `allowed`. Pure function so the
+/// rules are unit-testable; the CLI wrapper turns a violation into a
+/// usage error (exit 2) that lists the allowed values.
+fn check_enum_filter(value: &str, allowed: &[&str]) -> Result<(), String> {
+    let bad: Vec<&str> = value.split(',').filter(|p| !p.is_empty() && !allowed.contains(p)).collect();
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("invalid value '{}' (allowed: {})", bad.join(", "), allowed.join(", ")))
+    }
+}
+
+/// `check_enum_filter` + usage error naming the offending flag.
+fn validate_enum_filter(value: &str, allowed: &[&str], flag: &str) -> String {
+    if let Err(e) = check_enum_filter(value, allowed) {
+        usage_error(format!("{flag}: {e}"));
+    }
+    value.to_string()
+}
+
 /// Resolve a finding by full id or unique id prefix (same rule as `finding show`).
 fn resolve_finding(db: &Db, id: &str) -> Result<Finding> {
     findings::get_finding(db, id)?.or_else(|| {
@@ -292,22 +343,38 @@ fn resolve_finding(db: &Db, id: &str) -> Result<Finding> {
     .ok_or_else(|| anyhow!("finding not found: {id}"))
 }
 
-fn parse_since(s: &str) -> Option<String> {
+/// Parse the `--since` value of `feed list`. Accepted forms (help contract):
+/// `24h`, `7d`, `30d`, `90d` (relative windows) and ISO timestamps — RFC 3339
+/// (`2026-01-31T12:00:00Z`) or a plain date (`2026-01-31`, UTC midnight).
+/// Everything is normalized to UTC RFC 3339 with millisecond precision and a
+/// `Z` suffix, exactly the format `db::now()` stores, so the string
+/// comparison in `feed::list_feed` orders correctly across formats.
+/// An invalid value is an error, never a silently dropped filter: that
+/// turned `feed list --since bananas` into "show everything" (false
+/// negative). `90d` was already accepted here but missing from the help
+/// contract — supported and documented now instead of removed: a longer
+/// intelligence window is useful and silently dropping a working feature
+/// would only shrink the CLI.
+fn parse_since(s: &str) -> Result<Option<String>, String> {
+    const RFC: chrono::SecondsFormat = chrono::SecondsFormat::Millis;
     let n = s.trim();
-    let mapped = match n {
+    let hours = match n {
         "24h" => Some(24),
         "7d" => Some(24 * 7),
         "30d" => Some(24 * 30),
         "90d" => Some(24 * 90),
         _ => None,
     };
-    if let Some(h) = mapped {
-        return Some((chrono::Utc::now() - chrono::Duration::hours(h)).to_rfc3339());
+    if let Some(h) = hours {
+        return Ok(Some((chrono::Utc::now() - chrono::Duration::hours(h)).to_rfc3339_opts(RFC, true)));
     }
-    if chrono::DateTime::parse_from_rfc3339(n).is_ok() || chrono::NaiveDate::parse_from_str(n, "%Y-%m-%d").is_ok() {
-        return Some(n.to_string());
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(n) {
+        return Ok(Some(dt.with_timezone(&chrono::Utc).to_rfc3339_opts(RFC, true)));
     }
-    None
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(n, "%Y-%m-%d") {
+        return Ok(Some(d.and_hms_opt(0, 0, 0).expect("00:00:00 is a valid time").and_utc().to_rfc3339_opts(RFC, true)));
+    }
+    Err(format!("invalid --since value '{s}' (allowed: 24h, 7d, 30d, 90d, or an ISO date like 2026-01-31 / RFC 3339 timestamp)"))
 }
 
 fn trunc(s: &str, n: usize) -> String {
@@ -452,7 +519,8 @@ async fn run(cli: Cli) -> Result<()> {
     match cmd {
         Cmd::Feed(c) => match c {
             FeedCmd::List { kind, severity, source, product, since, unread, affected, q, limit, json } => {
-                let (mut items, total) = list_feed(&db, &FeedQuery { event_type: kind, severity, source, product, since: parse_since(&since), unread: Some(unread), affected_only: Some(affected), q, per_page: Some(limit), ..Default::default() })?;
+                let since_q = match parse_since(&since) { Ok(v) => v, Err(e) => usage_error(e) };
+                let (mut items, total) = list_feed(&db, &FeedQuery { event_type: kind, severity, source, product, since: since_q, unread: Some(unread), affected_only: Some(affected), q, per_page: Some(limit), ..Default::default() })?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&serde_json::json!({"items": items, "total": total}))?);
                 } else {
@@ -468,9 +536,18 @@ async fn run(cli: Cli) -> Result<()> {
             }
             FeedCmd::Sync { source } => {
                 let engine = Engine::new(Arc::new(db))?;
+                let known: Vec<String> = engine::list_sources(&engine.db)?.into_iter().map(|s| s.id).collect();
                 let ids: Vec<String> = match source {
-                    Some(s) => vec![s],
-                    None => engine::list_sources(&engine.db)?.into_iter().map(|s| s.id).collect(),
+                    Some(s) => {
+                        // A mistyped source must fail the command (exit 1) instead
+                        // of printing ✗ and exiting 0 — scripts rely on the exit
+                        // code contract in docs/CLI.md.
+                        if !known.iter().any(|k| k == &s) {
+                            return Err(anyhow!("unknown source '{s}' (available: {})", known.join(", ")));
+                        }
+                        vec![s]
+                    }
+                    None => known,
                 };
                 for id in ids {
                     eprintln!("syncing {id} …");
@@ -654,10 +731,26 @@ async fn run(cli: Cli) -> Result<()> {
                 match output { Some(o) => { std::fs::write(&o, &text)?; eprintln!("Wrote {}", o.display()); }, None => println!("{text}") }
             }
             ProjectCmd::Graph { id } => { println!("{}", serde_json::to_string_pretty(&projects::dependency_graph(&db, &id)?)?); }
-            ProjectCmd::History { project, json } => {
+            ProjectCmd::History { id, project, json } => {
+                // Resolve the wanted project the same way the finding commands
+                // resolve ids: exact id first, then the first project whose id
+                // starts with the given prefix (unique-prefix rule). Unknown
+                // ids fail instead of silently listing nothing.
+                let wanted = id.or(project);
+                let project_id = match wanted.as_deref() {
+                    None => None,
+                    Some(w) if projects::get_project(&db, w)?.is_some() => Some(w.to_string()),
+                    Some(w) => {
+                        let ps = projects::list_projects(&db)?;
+                        match ps.iter().find(|p| p.id.starts_with(w)) {
+                            Some(p) => Some(p.id.clone()),
+                            None => return Err(anyhow!("project not found: {w}")),
+                        }
+                    }
+                };
                 let c = db.lock();
                 let rows: Vec<ScanRun> = c.prepare("SELECT r.id, r.project_id, p.name, r.status, r.trigger, r.engines, r.components, r.findings_total, r.findings_new, r.resolved_now, r.verified_now, r.reopened, r.error, r.started_at, r.finished_at, r.duration_ms FROM scan_runs r JOIN projects p ON p.id = r.project_id WHERE (?1 IS NULL OR r.project_id = ?1) ORDER BY r.started_at DESC LIMIT 100")?
-                    .query_map(rusqlite::params![project], |r| { let e: String = r.get(5)?; Ok(ScanRun { id: r.get(0)?, project_id: r.get(1)?, project_name: r.get(2)?, status: r.get(3)?, trigger: r.get(4)?, engines: serde_json::from_str(&e).unwrap_or_default(), components: r.get(6)?, findings_total: r.get(7)?, findings_new: r.get(8)?, resolved_now: r.get(9)?, verified_now: r.get(10)?, reopened: r.get(11)?, error: r.get(12)?, started_at: r.get(13)?, finished_at: r.get(14)?, duration_ms: r.get(15)? }) })?.collect::<rusqlite::Result<Vec<_>>>()?;
+                    .query_map(rusqlite::params![project_id], |r| { let e: String = r.get(5)?; Ok(ScanRun { id: r.get(0)?, project_id: r.get(1)?, project_name: r.get(2)?, status: r.get(3)?, trigger: r.get(4)?, engines: serde_json::from_str(&e).unwrap_or_default(), components: r.get(6)?, findings_total: r.get(7)?, findings_new: r.get(8)?, resolved_now: r.get(9)?, verified_now: r.get(10)?, reopened: r.get(11)?, error: r.get(12)?, started_at: r.get(13)?, finished_at: r.get(14)?, duration_ms: r.get(15)? }) })?.collect::<rusqlite::Result<Vec<_>>>()?;
                 if json { println!("{}", serde_json::to_string_pretty(&rows)?); } else {
                     for r in rows { println!("{}  {:<9} {:<9} {:<22} comps {:>4}  new {:>3}  resolved {:>3}  verified {:>3}  {}ms", &r.started_at[..r.started_at.len().min(16)], r.status, r.trigger, trunc(&r.project_name, 22), r.components, r.findings_new, r.resolved_now, r.verified_now, r.duration_ms.unwrap_or(0)); }
                 }
@@ -776,6 +869,10 @@ async fn run(cli: Cli) -> Result<()> {
         },
         Cmd::Finding(c) => match c {
             FindingCmd::List { project, status, severity, kev, q, limit, json } => {
+                // Enum validation before the query: unknown values must fail
+                // loudly (exit 2) instead of silently matching nothing.
+                let status = status.map(|s| validate_enum_filter(&s, FINDING_STATUS_VALUES, "--status"));
+                let severity = severity.map(|s| validate_enum_filter(&s, FINDING_SEVERITY_VALUES, "--severity"));
                 let mut fs = findings::list_findings(&db, &findings::FindingQuery { project_id: project, status: Some(status.unwrap_or_else(|| "active".into())), severity, q, kev: if kev { Some(true) } else { None }, ..Default::default() })?;
                 fs.truncate(limit as usize);
                 if json { println!("{}", serde_json::to_string_pretty(&fs)?); } else {
@@ -790,19 +887,47 @@ async fn run(cli: Cli) -> Result<()> {
                 let f = findings::get_finding(&db, &id)?.or_else(|| findings::list_findings(&db, &findings::FindingQuery { status: Some("all".into()), ..Default::default() }).ok().and_then(|v| v.into_iter().find(|f| f.id.starts_with(&id)))).ok_or_else(|| anyhow!("finding not found"))?;
                 let ev = evidence::load(&db, &f.id);
                 let events = findings::finding_events(&db, &f.id)?;
-                if json { println!("{}", serde_json::to_string_pretty(&serde_json::json!({"finding": f, "evidence": ev, "events": events}))?); } else {
+                // docs/CLI.md promises title/summary, KEV, EPSS and the
+                // explanation on `finding show` (the API detail endpoint
+                // returns the same pieces). The finding row already joins
+                // cves.title/summary; KEV dates and the plain-language
+                // explanation come from the cves row / the explanation engine.
+                let vuln_id = f.cve_id.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| f.vuln_id.clone());
+                let ex = exposure::explain(&db, &vuln_id)?;
+                let sfix = findings::suggested_fix(&f);
+                let kev_dates = if f.kev { cve::get_cve(&db, &vuln_id).ok().flatten() } else { None };
+                if json { println!("{}", serde_json::to_string_pretty(&serde_json::json!({"finding": f, "evidence": ev, "events": events, "explanation": ex, "suggested_fix": sfix}))?); } else {
                     println!("{} {}  {}", sev_label(&f.severity, color), f.status.to_uppercase(), f.canonical_id());
+                    if let Some(t) = f.cve_title.as_deref().map(str::trim).filter(|t| !t.is_empty()) { println!("  title        {t}"); }
                     println!("  project      {} ({})", f.project_name, f.project_id);
                     println!("  component    {} {}", f.component_name, f.component_version.clone().unwrap_or_default());
                     println!("  severity     {} (stored: {})", severity_display(&f.severity), f.severity);
                     println!("  engine       {}  ({})", f.engine, f.matched_rule.clone().unwrap_or_default());
                     if !f.aliases.is_empty() { println!("  aliases      {}", f.aliases.join(", ")); }
+                    if f.kev {
+                        // KEV badge with the catalog dates when the advisory row is stored.
+                        let dates = kev_dates.as_ref().map(|c| {
+                            let added = c.kev_date_added.as_deref().map(|d| format!("added {}", &d[..d.len().min(10)]));
+                            let due = c.kev_due_date.as_deref().map(|d| format!("due {}", &d[..d.len().min(10)]));
+                            [added, due].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+                        }).filter(|d| !d.is_empty()).map(|d| format!(" ({d})")).unwrap_or_default();
+                        println!("  kev          CISA KEV — listed in the Known Exploited Vulnerabilities catalog{dates}");
+                    }
+                    if let Some(e) = f.epss { println!("  epss         {:.1}%  (chance of exploitation in the next 30 days)", e * 100.0); }
                     println!("  fix          {} [{}]", f.fix_versions.join(", "), f.fix_state.clone().unwrap_or_default());
                     println!("  priority     {}", f.priority);
                     if let Some(n) = &f.notes { println!("  notes        {n}"); }
                     if let Some(w) = &f.workaround { println!("  workaround   {w}"); }
                     println!("  first seen   {}", f.first_seen);
                     if let Some(t) = &f.task_id { println!("  task         {t}"); }
+                    if let Some(s) = f.cve_summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        println!("\nSummary:");
+                        println!("  {}", trunc(s, 600));
+                    }
+                    println!("\nPlain-language assessment:");
+                    println!("  {}", ex.headline);
+                    for s in &ex.sentences { println!("  • {s}"); }
+                    println!("  → {}", ex.recommendation);
                     if let Some(e) = &ev {
                         // S10: evidence exists from the first touch / a rescan even
                         // when the finding was never verified — say so instead of
@@ -1001,8 +1126,93 @@ fn is_transient_source_error(err: &str) -> bool {
 }
 
 #[cfg(test)]
-mod doctor_tests {
-    use super::is_transient_source_error;
+mod cli_validation_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn enum_filter_accepts_stored_and_pseudo_values() {
+        for s in ["open", "in_progress", "resolved", "verified", "ignored", "active", "all"] {
+            assert!(check_enum_filter(s, FINDING_STATUS_VALUES).is_ok(), "{s} must be a valid --status value");
+        }
+        for s in ["critical", "high", "medium", "low", "unknown", "all"] {
+            assert!(check_enum_filter(s, FINDING_SEVERITY_VALUES).is_ok(), "{s} must be a valid --severity value");
+        }
+        // multi-value lists (comma-separated OR)
+        assert!(check_enum_filter("critical,high", FINDING_SEVERITY_VALUES).is_ok());
+        assert!(check_enum_filter("open,in_progress", FINDING_STATUS_VALUES).is_ok());
+        // empty parts are ignored: trailing comma and empty string are fine
+        assert!(check_enum_filter("critical,", FINDING_SEVERITY_VALUES).is_ok());
+        assert!(check_enum_filter("", FINDING_SEVERITY_VALUES).is_ok());
+    }
+
+    #[test]
+    fn enum_filter_rejects_bogus_values_with_allowed_list() {
+        let e = check_enum_filter("banana", FINDING_SEVERITY_VALUES).unwrap_err();
+        assert!(e.contains("banana"), "error names the bad value: {e}");
+        assert!(e.contains("allowed:") && e.contains("critical") && e.contains("unknown"), "error lists allowed values: {e}");
+        // one bad part invalidates the whole list
+        assert!(check_enum_filter("critical,banana", FINDING_SEVERITY_VALUES).is_err());
+        assert!(check_enum_filter("bogus", FINDING_STATUS_VALUES).is_err());
+        assert!(check_enum_filter("CRITICAL", FINDING_SEVERITY_VALUES).is_err(), "stored values are lowercase; matching is strict");
+    }
+
+    #[test]
+    fn finding_list_parses_multi_value_severity_and_status() {
+        let cli = Cli::try_parse_from(["ephemora", "finding", "list", "--severity", "critical,high", "--status", "open,in_progress"]).unwrap();
+        let Cmd::Finding(FindingCmd::List { severity, status, .. }) = cli.cmd else { panic!("expected finding list") };
+        assert_eq!(severity.as_deref(), Some("critical,high"));
+        assert_eq!(status.as_deref(), Some("open,in_progress"));
+    }
+
+    #[test]
+    fn parse_since_accepts_documented_windows_and_iso_dates() {
+        // all documented windows map to a UTC RFC 3339 bound
+        for w in ["24h", "7d", "30d", "90d"] {
+            let v = parse_since(w).unwrap().expect("window maps to a timestamp");
+            assert!(v.ends_with('Z'), "{w} must normalize to the db::now format (…Z), got {v}");
+            assert!(chrono::DateTime::parse_from_rfc3339(&v).is_ok());
+        }
+        // 90d window reaches further back than 7d
+        let v7 = parse_since("7d").unwrap().unwrap();
+        let v90 = parse_since("90d").unwrap().unwrap();
+        assert!(v90 < v7, "90d bound must be older than 7d bound");
+        // plain date -> UTC midnight, millisecond precision with Z suffix
+        assert_eq!(parse_since("2026-01-31").unwrap().as_deref(), Some("2026-01-31T00:00:00.000Z"));
+        // RFC 3339 with offset normalizes to UTC Z
+        assert_eq!(parse_since("2026-01-31T15:30:00+02:00").unwrap().as_deref(), Some("2026-01-31T13:30:00.000Z"));
+        // already-UTC Z input is preserved (normalized form)
+        assert_eq!(parse_since("2026-01-31T13:30:00Z").unwrap().as_deref(), Some("2026-01-31T13:30:00.000Z"));
+    }
+
+    #[test]
+    fn parse_since_rejects_garbage_with_allowed_list() {
+        let e = parse_since("bananas").unwrap_err();
+        assert!(e.contains("bananas") && e.contains("24h") && e.contains("90d"), "error names value and allowed forms: {e}");
+        assert!(parse_since("yesterday").is_err());
+        assert!(parse_since("7").is_err());
+        assert!(parse_since("").is_err());
+    }
+
+    #[test]
+    fn project_history_takes_positional_id_and_rejects_both() {
+        // positional id (8-char prefix form) parses
+        let cli = Cli::try_parse_from(["ephemora", "project", "history", "94b14a9f"]).unwrap();
+        let Cmd::Project(ProjectCmd::History { id, project, .. }) = cli.cmd else { panic!("expected project history") };
+        assert_eq!(id.as_deref(), Some("94b14a9f"));
+        assert!(project.is_none());
+        // the --project flag keeps working
+        let cli = Cli::try_parse_from(["ephemora", "project", "history", "--project", "abc"]).unwrap();
+        let Cmd::Project(ProjectCmd::History { id, project, .. }) = cli.cmd else { panic!("expected project history") };
+        assert!(id.is_none());
+        assert_eq!(project.as_deref(), Some("abc"));
+        // both together is a usage error, not an ambiguous query
+        assert!(Cli::try_parse_from(["ephemora", "project", "history", "abc", "--project", "def"]).is_err(), "positional id and --project conflict");
+    }
+}
+
+#[cfg(test)]
+mod doctor_tests {    use super::is_transient_source_error;
     use crate::{Cli, Cmd};
     use clap::Parser;
 
