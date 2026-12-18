@@ -107,8 +107,11 @@ impl NotifyKind {
 pub struct IngestSummary {
     pub inserted: i64,
     pub skipped: i64,
+    /// Number of feed items with at least one qualifying asset hit.
     pub asset_hits: i64,
     pub critical_hits: i64,
+    /// Actual affected local assets across newly inserted feed items.
+    pub affected_assets: i64,
 }
 
 /// Insert a feed event. Returns true when it was new.
@@ -216,6 +219,7 @@ pub fn ingest_batch(db: &Db, items: &[NewFeedItem], min_severity: &str) -> Resul
             summary.inserted += 1;
             let cve = it.cve_id.clone().or_else(|| it.other_id.clone());
             let assets = if let Some(v) = &cve { items_for_vuln(tx, v, it.other_id.as_deref()) } else { Vec::new() };
+            summary.affected_assets += assets.len() as i64;
             let critical_hit = assets.iter().any(|a| severity_rank(a.severity.as_deref().unwrap_or("unknown")) >= min_rank);
             // A *real* critical hit: the feed item itself is critical, or any
             // affected local asset is. Anything below that is an ordinary asset
@@ -280,9 +284,26 @@ pub fn ingest_batch(db: &Db, items: &[NewFeedItem], min_severity: &str) -> Resul
                 if recent == 0 {
                     let item_id: Option<String> = tx.query_row("SELECT id FROM feed_items WHERE event_type = ?1 AND source = ?2 AND source_id = ?3", params![it.event_type, it.source, it.source_id], |r| r.get(0)).ok();
                 let link = item_id.map(|id| format!("/feed?item={id}")).or(link);
+                    let first_asset = assets.first();
+                    let fields = NotificationFields {
+                        project_id: first_asset.and_then(|a| a.project_id.clone()),
+                        project_name: first_asset.map(|a| a.project_name.clone()),
+                        engine: Some(it.source.clone()),
+                        vuln_id: it.other_id.clone().or_else(|| it.cve_id.clone()),
+                        counts: Some(serde_json::json!({
+                            "feed_items": summary.inserted,
+                            "skipped": summary.skipped,
+                            "affected_assets": assets.len() as i64,
+                            "asset_hits": summary.asset_hits,
+                            "critical_hits": summary.critical_hits,
+                        })),
+                        ok: Some(true),
+                    };
+                    let counts = fields.counts.as_ref().map(|v| v.to_string());
+                    let ok = fields.ok.map(|v| v as i64);
                     tx.execute(
-                        "INSERT INTO notifications (kind, title, body, link, severity, cve_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                        params![kind, it.title, body, link, sev, cve, now()],
+                        "INSERT INTO notifications (kind, title, body, link, severity, cve_id, created_at, project_id, project_name, engine, vuln_id, counts, ok) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                        params![kind, it.title, body, link, sev, cve, now(), fields.project_id, fields.project_name, fields.engine, fields.vuln_id, counts, ok],
                     )?;
                 }
             }
@@ -538,17 +559,20 @@ pub fn feed_stats(db: &Db) -> Result<FeedStats> {
 
 pub fn list_notifications(db: &Db, unread_only: bool, limit: i64) -> Result<Vec<Notification>> {
     let c = db.lock();
+    const COLS: &str = "id, kind, title, body, link, severity, cve_id, created_at, read_at, project_id, project_name, engine, vuln_id, counts, ok";
     let sql = if unread_only {
-        "SELECT id, kind, title, body, link, severity, cve_id, created_at, read_at FROM notifications WHERE read_at IS NULL ORDER BY id DESC LIMIT ?1"
+        format!("SELECT {COLS} FROM notifications WHERE read_at IS NULL ORDER BY id DESC LIMIT ?1")
     } else {
-        "SELECT id, kind, title, body, link, severity, cve_id, created_at, read_at FROM notifications ORDER BY id DESC LIMIT ?1"
+        format!("SELECT {COLS} FROM notifications ORDER BY id DESC LIMIT ?1")
     };
     let rows = c
-        .prepare(sql)?
+        .prepare(&sql)?
         .query_map(params![limit], |r| {
             Ok(Notification {
                 id: r.get(0)?, kind: r.get(1)?, title: r.get(2)?, body: r.get(3)?, link: r.get(4)?, severity: r.get(5)?,
                 cve_id: r.get(6)?, created_at: r.get(7)?, read_at: r.get(8)?,
+                project_id: r.get(9)?, project_name: r.get(10)?, engine: r.get(11)?, vuln_id: r.get(12)?,
+                counts: json_opt(r.get(13)?), ok: r.get::<_, Option<i64>>(14)?.map(|v| v != 0),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -579,13 +603,43 @@ pub fn delete_notification(db: &Db, id: i64) -> Result<()> {
     Ok(())
 }
 
-pub fn push_notification(db: &Db, kind: NotifyKind, title: &str, body: &str, link: Option<&str>, severity: Option<&str>, cve_id: Option<&str>) -> Result<i64> {
+/// Structured context emitted alongside the legacy notification text. The
+/// existing `push_notification` wrapper remains source-compatible for callers
+/// that do not have this context; new emitters should use this value.
+#[derive(Debug, Clone, Default)]
+pub struct NotificationFields {
+    pub project_id: Option<String>,
+    pub project_name: Option<String>,
+    pub engine: Option<String>,
+    pub vuln_id: Option<String>,
+    pub counts: Option<Value>,
+    pub ok: Option<bool>,
+}
+
+pub fn push_notification_structured(
+    db: &Db,
+    kind: NotifyKind,
+    title: &str,
+    body: &str,
+    link: Option<&str>,
+    severity: Option<&str>,
+    cve_id: Option<&str>,
+    fields: &NotificationFields,
+) -> Result<i64> {
     let c = db.lock();
+    let counts = fields.counts.as_ref().map(|v| v.to_string());
+    let ok = fields.ok.map(|v| v as i64);
     c.execute(
-        "INSERT INTO notifications (kind, title, body, link, severity, cve_id, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![kind.as_str(), title, body, link, severity, cve_id, now()],
+        "INSERT INTO notifications (kind, title, body, link, severity, cve_id, created_at, project_id, project_name, engine, vuln_id, counts, ok) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+        params![kind.as_str(), title, body, link, severity, cve_id, now(), fields.project_id, fields.project_name, fields.engine, fields.vuln_id, counts, ok],
     )?;
     Ok(c.last_insert_rowid())
+}
+
+/// Backwards-compatible legacy emitter. It writes the same composed text as
+/// before and leaves the new structured columns NULL.
+pub fn push_notification(db: &Db, kind: NotifyKind, title: &str, body: &str, link: Option<&str>, severity: Option<&str>, cve_id: Option<&str>) -> Result<i64> {
+    push_notification_structured(db, kind, title, body, link, severity, cve_id, &NotificationFields::default())
 }
 
 pub fn unread_notification_count(db: &Db) -> Result<i64> {
@@ -647,6 +701,44 @@ mod tests {
     }
 
     #[test]
+    fn structured_notification_round_trip_keeps_legacy_text() {
+        let (_dir, db) = test_db();
+        let fields = NotificationFields {
+            project_id: Some("p1".into()),
+            project_name: Some("Demo".into()),
+            engine: Some("osv-scanner".into()),
+            vuln_id: Some("GHSA-1".into()),
+            counts: Some(serde_json::json!({"findings": 2, "new": 1})),
+            ok: Some(false),
+        };
+        let id = push_notification_structured(
+            &db, NotifyKind::Scan, "legacy title", "legacy body", None, Some("high"),
+            Some("CVE-2026-1"), &fields,
+        ).unwrap();
+        let rows = list_notifications(&db, false, 10).unwrap();
+        let n = rows.iter().find(|n| n.id == id).unwrap();
+        assert_eq!(n.title, "legacy title");
+        assert_eq!(n.body, "legacy body");
+        assert_eq!(n.project_name.as_deref(), Some("Demo"));
+        assert_eq!(n.engine.as_deref(), Some("osv-scanner"));
+        assert_eq!(n.vuln_id.as_deref(), Some("GHSA-1"));
+        assert_eq!(n.cve_id.as_deref(), Some("CVE-2026-1"));
+        assert_eq!(n.counts.as_ref().unwrap()["findings"], 2);
+        assert_eq!(n.ok, Some(false));
+    }
+
+    #[test]
+    fn ingest_summary_counts_assets_separately_from_feed_items() {
+        let (_dir, db) = test_db();
+        add_finding(&db, "CVE-2026-3999", "high");
+        add_finding(&db, "CVE-2026-3999", "high");
+        let summary = ingest_batch(&db, &[item("new_cve", "CVE-2026-3999", Some("high"), None)], "high").unwrap();
+        assert_eq!(summary.inserted, 1);
+        assert_eq!(summary.asset_hits, 1, "one feed item with qualifying assets");
+        assert_eq!(summary.affected_assets, 2, "two distinct local assets, not one per feed item");
+    }
+
+    #[test]
     fn new_cve_without_local_assets_creates_no_notification_but_stays_in_feed() {
         let (_dir, db) = test_db();
         let it = item("new_cve", "CVE-2026-1001", Some("critical"), None);
@@ -686,6 +778,14 @@ mod tests {
         let summary = ingest_batch(&db, &[it], "critical").unwrap();
         assert_eq!(summary.inserted, 1);
         assert_eq!(notification_kinds(&db), vec!["new_cve".to_string()]);
+        let rows = list_notifications(&db, false, 10).unwrap();
+        let n = &rows[0];
+        assert_eq!(n.project_name.as_deref(), Some("Demo"));
+        assert_eq!(n.engine.as_deref(), Some("test"));
+        assert_eq!(n.vuln_id.as_deref(), Some("CVE-2026-3001"));
+        assert_eq!(n.counts.as_ref().unwrap()["affected_assets"], 1);
+        assert_eq!(n.ok, Some(true));
+        assert!(!n.title.is_empty() && !n.body.is_empty(), "legacy text remains present");
     }
 
     #[test]

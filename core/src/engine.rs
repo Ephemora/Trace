@@ -22,6 +22,17 @@ fn is_rate_limit_error(msg: &str) -> bool {
     m.contains("429") || m.contains("403") || m.contains("too many requests") || m.contains("rate limit")
 }
 
+fn source_notification_fields(id: &str, outcome: &SyncOutcome) -> crate::feed::NotificationFields {
+    crate::feed::NotificationFields {
+        project_id: None,
+        project_name: None,
+        engine: Some(id.to_string()),
+        vuln_id: None,
+        counts: Some(outcome.counts()),
+        ok: Some(outcome.ok && !outcome.partial),
+    }
+}
+
 #[derive(Clone)]
 pub struct Engine {
     pub db: Arc<Db>,
@@ -125,7 +136,7 @@ impl Engine {
         if outcome.ok {
             if failed.remove(id).is_some() {
                 drop(failed);
-                let _ = crate::feed::push_notification(
+                let _ = crate::feed::push_notification_structured(
                     &self.db,
                     NotifyKind::System,
                     &format!("Source back · {name}"),
@@ -133,6 +144,7 @@ impl Engine {
                     Some("/system"),
                     Some("low"),
                     None,
+                    &source_notification_fields(id, outcome),
                 );
             }
             return;
@@ -148,7 +160,7 @@ impl Engine {
             } else {
                 ""
             };
-            let _ = crate::feed::push_notification(
+            let _ = crate::feed::push_notification_structured(
                 &self.db,
                 NotifyKind::System,
                 &format!("Source failing · {name}"),
@@ -156,6 +168,7 @@ impl Engine {
                 Some("/system"),
                 Some("medium"),
                 None,
+                &source_notification_fields(id, outcome),
             );
         }
     }
@@ -197,10 +210,15 @@ impl Engine {
     /// a rejected sync can answer 409 instead of a lying `{"started": true}`.
     pub async fn run_source_locked(&self, id: &str) -> Option<SyncOutcome> {
         let since = crate::db::now();
-        let started = std::time::Instant::now();
         let outcome = sync_source(&self.db, &self.client, id).await;
         let interval = crate::sources::source_interval_minutes(&self.db, id);
-        self.db.timer_finish_interval(&format!("source:{id}"), interval, Some(&outcome.detail), outcome.error.as_deref(), started.elapsed().as_millis() as i64);
+        let counts = outcome.counts();
+        let finished_at = crate::db::now();
+        let result_text = if outcome.detail.is_empty() { outcome.error.as_deref() } else { Some(outcome.detail.as_str()) };
+        self.db.timer_finish_source(
+            &format!("source:{id}"), interval, result_text, outcome.error.as_deref(), outcome.duration_ms,
+            id, outcome.status(), outcome.ok && !outcome.partial, &counts, &finished_at,
+        );
         // Rate-limit bookkeeping BEFORE the notification (the hint mentions the backoff).
         if !outcome.ok && outcome.error.as_deref().map(is_rate_limit_error).unwrap_or(false) {
             self.note_rate_limit(id).await;
@@ -292,7 +310,27 @@ impl Engine {
                             // honored as fallback so a previously stored preference
                             // keeps working (default off, matching the UI switch).
                             if run.findings_new > 0 && eng.db.setting_bool_fallback("notify_scan_complete", "notify_critical_asset_hits", false) {
-                                let _ = crate::feed::push_notification(&eng.db, NotifyKind::Scan, &format!("Scheduled scan · {pname}"), &format!("{} new finding(s), {} verified", run.findings_new, run.verified_now), Some(&format!("/assets/{pid}")), None, None);
+                                let _ = crate::feed::push_notification_structured(
+                                    &eng.db, NotifyKind::Scan,
+                                    &format!("Scheduled scan · {pname}"),
+                                    &format!("{} new finding(s), {} verified", run.findings_new, run.verified_now),
+                                    Some(&format!("/assets/{pid}")), None, None,
+                                    &crate::feed::NotificationFields {
+                                        project_id: Some(pid.clone()),
+                                        project_name: Some(pname.clone()),
+                                        engine: Some("ephemora-core".into()),
+                                        vuln_id: None,
+                                        counts: Some(serde_json::json!({
+                                            "components": run.components,
+                                            "findings": run.findings_total,
+                                            "new": run.findings_new,
+                                            "resolved": run.resolved_now,
+                                            "verified": run.verified_now,
+                                            "reopened": run.reopened,
+                                        })),
+                                        ok: Some(run.status == "ok"),
+                                    },
+                                );
                             }
                         }
                     });
@@ -371,7 +409,10 @@ impl Engine {
                     res.checked.push(CheckSourceResult {
                         id,
                         name,
-                        ok: out.ok,
+                        ok: out.ok && !out.partial,
+                        status: out.status().to_string(),
+                        partial: out.partial,
+                        counts: out.counts(),
                         new_items: out.inserted,
                         affected_assets: out.affected_assets,
                         error: out.error,
@@ -466,10 +507,18 @@ impl Engine {
         let crit_feed: i64 = c.query_row("SELECT COUNT(*) FROM feed_items f WHERE f.read_at IS NULL AND f.read_at IS NULL AND EXISTS (SELECT 1 FROM findings fd WHERE fd.status IN ('open','in_progress') AND fd.severity = 'critical' AND (fd.cve_id = f.cve_id OR fd.vuln_id = f.cve_id OR fd.vuln_id = f.other_id))", [], |r| r.get(0)).unwrap_or(0);
         st.critical_assets_unread = crit_notif.max(crit_feed);
         st.o_state = if st.critical_assets_unread > 0 { "critical".into() } else if st.unread_feed > 0 || notif_unread > 0 { "new".into() } else { "none".into() };
-        let timers: Vec<(String, i64, Option<String>, Option<String>, Option<String>, Option<i64>, i64)> = c.prepare("SELECT name, interval_minutes, last_run_at, last_result, last_error, last_duration_ms, runs FROM engine_timers ORDER BY name").ok().and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))).ok().map(|rows| rows.filter_map(|x| x.ok()).collect::<Vec<_>>())).unwrap_or_default();
-        for (name, interval, last_run, result, error, dur, runs) in timers {
-            st.timers.push(EngineTimer { name, interval_minutes: interval, last_run_at: last_run, last_result: result, last_error: error, last_duration_ms: dur, runs });
-        }
+        let timers: Vec<EngineTimer> = c.prepare("SELECT name, interval_minutes, last_run_at, last_result, last_error, last_duration_ms, runs, source, status, ok, counts, duration_ms, finished_at FROM engine_timers ORDER BY name").ok().and_then(|mut s| {
+            s.query_map([], |r| {
+                let counts: Option<String> = r.get(10)?;
+                Ok(EngineTimer {
+                    name: r.get(0)?, interval_minutes: r.get(1)?, last_run_at: r.get(2)?, last_result: r.get(3)?,
+                    last_error: r.get(4)?, last_duration_ms: r.get(5)?, runs: r.get(6)?, source: r.get(7)?,
+                    status: r.get(8)?, ok: r.get::<_, Option<i64>>(9)?.map(|v| v != 0),
+                    counts: counts.and_then(|v| serde_json::from_str(&v).ok()), duration_ms: r.get(11)?, finished_at: r.get(12)?,
+                })
+            }).ok().map(|rows| rows.filter_map(|x| x.ok()).collect::<Vec<_>>())
+        }).unwrap_or_default();
+        st.timers = timers;
         drop(c);
         st.sources = list_sources(&self.db).unwrap_or_default();
         let mut next: Option<(String, String)> = None;
@@ -521,6 +570,10 @@ pub struct CheckSourceResult {
     pub id: String,
     pub name: String,
     pub ok: bool,
+    /// Structured result state: `ok`, `partial` or `error`.
+    pub status: String,
+    pub partial: bool,
+    pub counts: serde_json::Value,
     pub new_items: i64,
     pub affected_assets: i64,
     pub error: Option<String>,
@@ -556,12 +609,17 @@ pub fn list_sources(db: &Db) -> Result<Vec<SourceStatus>> {
                 OR (s.id = 'nvd_keyword' AND LOWER(f.source) = 'vendor advisory')
                 OR (s.id = 'patch_updates' AND LOWER(f.source) = 'patch updates')
                 OR (s.id = 'exploit_intel' AND (LOWER(f.source) LIKE 'exploit%' OR LOWER(f.event_type) IN ('kev_added', 'exploit_intel')))
-            ) FROM sources s ORDER BY s.rowid")?
+            ), s.last_result, s.last_result_status, s.last_result_ok, s.last_result_counts, s.last_result_duration_ms, s.last_result_finished_at FROM sources s ORDER BY s.rowid")?
         .query_map([], |r| {
             let st: String = r.get(9)?;
+            let counts: Option<String> = r.get(14)?;
             Ok(SourceStatus {
                 id: r.get(0)?, name: r.get(1)?, description: r.get(2)?, url: r.get(3)?, enabled: bool_col(r, 4)?, interval_minutes: r.get(5)?,
                 last_run_at: r.get(6)?, last_success_at: r.get(7)?, last_error: r.get(8)?, state: serde_json::from_str(&st).unwrap_or(serde_json::Value::Null), items_total: r.get(10)?,
+                last_result: r.get(11)?, last_result_status: r.get(12)?,
+                last_result_ok: r.get::<_, Option<i64>>(13)?.map(|v| v != 0),
+                last_result_counts: counts.and_then(|v| serde_json::from_str(&v).ok()),
+                last_result_duration_ms: r.get(15)?, last_result_finished_at: r.get(16)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

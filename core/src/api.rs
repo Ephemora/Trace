@@ -258,6 +258,8 @@ pub fn router(state: AppState) -> Router {
         .route("/components/{id}/fix", post(component_fix))
         // findings / remediation
         .route("/findings", get(findings))
+        // Durable audit snapshots; unlike finding_events this survives deletes.
+        .route("/audit", get(audit))
         .route("/findings/{id}", get(finding_detail).patch(finding_update))
         .route("/findings/{id}/comment", post(finding_comment))
         .route("/findings/{id}/verify", post(finding_verify))
@@ -771,6 +773,78 @@ mod tests {
         { let c = st.db.lock(); c.execute("DELETE FROM ignored_vulns", []).unwrap(); }
         let body = body_json(get_detail().await).await;
         assert!(body["ignore"].is_null());
+    }
+
+    #[tokio::test]
+    async fn finding_detail_exposes_ignore_justification_on_finding() {
+        let st = test_state(None);
+        let fid = seed_finding(&st.db);
+        let finding = crate::findings::get_finding(&st.db, &fid).unwrap().unwrap();
+        let pid = finding.project_id.clone();
+        let res = router(st.clone()).oneshot(
+            HttpRequest::builder().method("POST").uri(format!("/api/projects/{pid}/ignore"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"vuln_id":"CVE-2026-31337","reason":"not reachable","justification":"code_not_reachable"}"#)).unwrap(),
+        ).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = router(st.clone()).oneshot(
+            HttpRequest::builder().uri(format!("/api/findings/{fid}")).body(Body::empty()).unwrap(),
+        ).await.unwrap();
+        let body = body_json(res).await;
+        assert_eq!(body["finding"]["ignore_justification"], "code_not_reachable");
+        assert_eq!(body["ignore"]["justification"], "code_not_reachable");
+
+        // Un-ignoring leaves the governance row for history, but the detail
+        // field must become null again rather than exposing a stale decision.
+        let res = router(st.clone()).oneshot(
+            HttpRequest::builder().method("PATCH").uri(format!("/api/findings/{fid}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"status":"open"}"#)).unwrap(),
+        ).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = router(st.clone()).oneshot(
+            HttpRequest::builder().uri(format!("/api/findings/{fid}")).body(Body::empty()).unwrap(),
+        ).await.unwrap();
+        let body = body_json(res).await;
+        assert!(body["finding"]["ignore_justification"].is_null());
+    }
+
+    #[tokio::test]
+    async fn audit_endpoint_returns_snapshots_after_finding_delete() {
+        let st = test_state(None);
+        let fid = seed_finding(&st.db);
+        let finding = crate::findings::get_finding(&st.db, &fid).unwrap().unwrap();
+        let project_id = finding.project_id.clone();
+        {
+            let c = st.db.lock();
+            crate::findings::write_audit(
+                &c,
+                &crate::findings::AuditSnapshot::from_finding(&finding),
+                "excluded_scope_drop",
+                "engine",
+                Some("component left the inventory"),
+            ).unwrap();
+            c.execute("DELETE FROM findings WHERE id = ?1", rusqlite::params![fid]).unwrap();
+        }
+        let app = router(st.clone());
+        let res = app.oneshot(
+            HttpRequest::builder()
+                .uri(format!("/api/audit?project={project_id}&limit=1&offset=0"))
+                .body(Body::empty()).unwrap(),
+        ).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(body["total"], 1);
+        let item = &body["items"][0];
+        assert_eq!(item["action"], "excluded_scope_drop");
+        assert_eq!(item["actor"], "engine");
+        assert_eq!(item["cve_id"], "CVE-2026-31337");
+        assert_eq!(item["component"], "left-pad");
+        assert_eq!(item["version"], "1.3.0");
+        assert_eq!(item["severity"], "high");
+        assert_eq!(item["project_id"], project_id.as_str());
+        assert_eq!(item["project_name"], "AI Route Project");
+        assert!(item["detail"].as_str().unwrap().contains("component left"));
     }
 
     /// WP4: PATCH /api/projects/{id} accepts exclude patterns, stores them
@@ -2070,6 +2144,57 @@ async fn component_fix(State(st): State<AppState>, Path(id): Path<String>, Json(
     ok(json!({"version": version, "updated_files": updated_files, "skipped": skipped, "command": command, "manual": updated_files.is_empty(), "dry_run": !apply, "applied": apply, "manifest_pins_old_version": manifest_pins_old_version, "manifest_pins": manifest_pins}))
 }
 
+// ---------------- durable finding audit ----------------
+
+#[derive(Debug, Deserialize, Default)]
+struct AuditQ {
+    /// Project id, unique id prefix or exact (case-insensitive) name.
+    project: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+fn resolve_audit_project(db: &Db, arg: &str) -> Result<String, ApiError> {
+    let arg = arg.trim();
+    if arg.is_empty() { return Err(bad("project must not be empty")); }
+    let internal = |e: anyhow::Error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
+    if crate::projects::get_project(db, arg).map_err(internal)?.is_some() {
+        return Ok(arg.to_string());
+    }
+    let projects = crate::projects::list_projects(db).map_err(internal)?;
+    let prefix: Vec<_> = projects.iter().filter(|p| p.id.starts_with(arg)).collect();
+    match prefix.len() {
+        1 => return Ok(prefix[0].id.clone()),
+        0 => {}
+        _ => {
+            let listed = prefix.iter().take(5).map(|p| format!("{} ({})", &p.id[..p.id.len().min(8)], p.name)).collect::<Vec<_>>().join(", ");
+            return Err(bad(format!("ambiguous project id '{arg}' — matches {} projects: {listed}", prefix.len())));
+        }
+    }
+    let by_name: Vec<_> = projects.iter().filter(|p| p.name.trim().eq_ignore_ascii_case(arg)).collect();
+    match by_name.len() {
+        1 => Ok(by_name[0].id.clone()),
+        0 => Err(ApiError(StatusCode::NOT_FOUND, format!("project not found: {arg}"))),
+        _ => Err(bad(format!("ambiguous project name '{arg}' — matches {} projects", by_name.len()))),
+    }
+}
+
+/// GET /api/audit?project=&limit=&offset= — denormalised snapshots, never a
+/// join against findings, so deleted findings remain visible.
+async fn audit(State(st): State<AppState>, Query(q): Query<AuditQ>) -> ApiResult {
+    let limit = q.limit.unwrap_or(100);
+    let offset = q.offset.unwrap_or(0);
+    if limit < 0 || offset < 0 {
+        return Err(bad("limit and offset must be non-negative"));
+    }
+    let project = match q.project.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(arg) => Some(resolve_audit_project(&st.db, arg)?),
+        None => None,
+    };
+    let (items, total) = crate::findings::list_audit(&st.db, project.as_deref(), limit, offset)?;
+    ok(json!({"items": items, "total": total}))
+}
+
 // ---------------- findings ----------------
 
 /// Valid `status` filter values — the same vocabulary as the CLI's
@@ -2099,7 +2224,7 @@ async fn findings(State(st): State<AppState>, Query(q): Query<FindingQuery>) -> 
 }
 
 async fn finding_detail(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
-    let Some(f) = crate::findings::get_finding(&st.db, &id)? else { return Err(ApiError(StatusCode::NOT_FOUND, "finding not found".into())) };
+    let Some(mut f) = crate::findings::get_finding(&st.db, &id)? else { return Err(ApiError(StatusCode::NOT_FOUND, "finding not found".into())) };
     let events = crate::findings::finding_events(&st.db, &id)?;
     let evidence = crate::evidence::load(&st.db, &id);
     let cve = match &f.cve_id { Some(c) => crate::cve::cve_detail(&st.db, c)?, None => crate::cve::get_cve(&st.db, &f.vuln_id)? };
@@ -2111,6 +2236,14 @@ async fn finding_detail(State(st): State<AppState>, Path(id): Path<String>) -> A
     // P1.7-B: the ignore decision's governance data, straight from the
     // `ignored_vulns` row (`null` when the advisory is not ignored).
     let ignore = crate::findings::ignore_info(&st.db, &f.project_id, &f.vuln_id, f.cve_id.as_deref())?;
+    // Cross-contract: the detail's Finding object carries the justification
+    // directly, not only nested inside the legacy `ignore` object. An
+    // un-ignored finding must not expose a stale governance row.
+    f.ignore_justification = if f.status == "ignored" {
+        ignore.as_ref().and_then(|i| i.justification.clone())
+    } else {
+        None
+    };
     ok(json!({"finding": f, "events": events, "evidence": evidence, "cve": cve, "explanation": explain, "explain_parts": explain_parts, "suggested_fix": crate::findings::suggested_fix(&f), "ignore": ignore}))
 }
 
@@ -2133,19 +2266,29 @@ async fn finding_comment(State(st): State<AppState>, Path(id): Path<String>, Jso
 /// all. `verification_started` marks the click (actor `api`); the outcome
 /// lands as the engine's `verified` event (which now carries the scan
 /// reference, see scan.rs) or as `verification_failed` with the run id.
-/// An event is only written while the finding still exists — a finding
+/// The legacy event is only written while the finding still exists — a finding
 /// removed by the rescan itself (exclude pattern) has its events cascaded.
-fn log_verify_event(db: &Db, finding_id: &str, action: &str, detail: &str) {
-    if crate::findings::get_finding(db, finding_id).ok().flatten().is_none() { return; }
+/// The durable audit snapshot is written in both cases from the pre-rescan
+/// finding, so verification outcomes survive that deletion too.
+fn log_verify_event(db: &Db, finding_id: &str, action: &str, detail: &str, snapshot: &Finding) {
+    let exists = crate::findings::get_finding(db, finding_id).ok().flatten().is_some();
     let c = db.lock();
-    let _ = crate::findings::log_event(&c, finding_id, action, detail, crate::findings::ACTOR_API);
+    if exists {
+        let _ = crate::findings::log_event(&c, finding_id, action, detail, crate::findings::ACTOR_API);
+    }
+    let _ = crate::findings::write_audit(&c, &crate::findings::AuditSnapshot::from_finding(snapshot), action, crate::findings::ACTOR_API, Some(detail));
 }
 
 async fn finding_verify(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let Some(f) = crate::findings::get_finding(&st.db, &id)? else { return Err(ApiError(StatusCode::NOT_FOUND, "finding not found".into())) };
-    if f.verified_at.is_some() { return ok(json!({"verified": true, "evidence": crate::evidence::load(&st.db, &id), "note": "Already verified"})); }
+    if f.verified_at.is_some() {
+        let c = st.db.lock();
+        let _ = crate::findings::write_audit(&c, &crate::findings::AuditSnapshot::from_finding(&f), "verification_already_verified", crate::findings::ACTOR_API, Some("Verification already confirmed; no rescan needed"));
+        drop(c);
+        return ok(json!({"verified": true, "evidence": crate::evidence::load(&st.db, &id), "note": "Already verified"}));
+    }
     let pid = f.project_id.clone();
-    log_verify_event(&st.db, &id, "verification_started", &format!("Verification rescan of project {pid} started (trigger: verify)"));
+    log_verify_event(&st.db, &id, "verification_started", &format!("Verification rescan of project {pid} started (trigger: verify)"), &f);
     // run a synchronous rescan (network on) and report the outcome
     let res = crate::scan::run_scan(&st.db, &pid, &crate::scan::ScanRequest { trigger: "verify".into(), use_network: true }).await;
     match res {
@@ -2159,14 +2302,14 @@ async fn finding_verify(State(st): State<AppState>, Path(id): Path<String>) -> A
                     Some(f) => format!("Verification rescan {} finished (status {}) — the finding is still {}; no fix was confirmed", run.id, run.status, f.status),
                     None => format!("Verification rescan {} finished (status {}) — the finding no longer exists", run.id, run.status),
                 };
-                log_verify_event(&st.db, &id, "verification_failed", &detail);
+                log_verify_event(&st.db, &id, "verification_failed", &detail, after.as_ref().unwrap_or(&f));
             }
             // verified: the scan engine already wrote the `verified` event
             // carrying this run's reference — nothing to duplicate here
             ok(json!({"verified": verified, "finding": after, "evidence": crate::evidence::load(&st.db, &id), "run": run}))
         }
         Err(e) => {
-            log_verify_event(&st.db, &id, "verification_failed", &format!("Verification rescan failed: {e:#}"));
+            log_verify_event(&st.db, &id, "verification_failed", &format!("Verification rescan failed: {e:#}"), &f);
             Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("Rescan for verification failed: {e:#}")))
         }
     }
@@ -2573,6 +2716,7 @@ async fn project_ignore(State(st): State<AppState>, Path(id): Path<String>, Json
         if let Some(ea) = &b.expires_at { detail.push_str(&format!("; expires {ea}")); }
         for fid in &ids {
             crate::findings::log_event(tx, fid, "ignored", &detail, crate::findings::ACTOR_API)?;
+            crate::findings::audit_for_finding(tx, fid, "ignored", crate::findings::ACTOR_API, Some(&detail))?;
         }
         Ok(n)
     })?;

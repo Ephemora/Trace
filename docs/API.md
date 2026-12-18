@@ -18,11 +18,11 @@ curl -s -H "X-Ephemora-Token: $TOKEN" http://127.0.0.1:47820/api/status | jq
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/status` | Engine status: `o_state` (`none`/`new`/`critical`), unread counts, `paused`, `pid`, `version`, `rss_mb`, `cpu_percent`, `uptime_seconds`, `next_source`, `next_scan`, `active`, `sources`, `timers` |
+| GET | `/status` | Engine status: `o_state` (`none`/`new`/`critical`), unread counts, `paused`, `pid`, `version`, `rss_mb`, `cpu_percent`, `uptime_seconds`, `next_source`, `next_scan`, `active`, `sources`, `timers`. Source timers carry both legacy `last_result` text and structured `source`, `status` (`ok`/`partial`/`error`), `ok`, `counts` (JSON object), `duration_ms` and `finished_at` |
 | GET | `/bootstrap` | `{status, version, sources, tools, history}` — everything the UI needs at load |
 | GET | `/events` | Server-sent events stream. Each message is an unnamed event whose `data:` is the kind — `feed`, `projects`, `findings`, `components`, `settings` or `status` — except scan progress, which arrives as a JSON object (`{"kind":"scan","project_id":…,"step":…,"detail":…}`); a `ping` keep-alive in between |
 | GET | `/tools` | Scanner capability report (`engine`, `role`, `available`, `version`, `path`, `enabled`) |
-| GET | `/sources` | Feed sources with state (`enabled`, `interval_minutes`, `last_run_at`, `last_success_at`, `last_error`, `items_total`, `state`) |
+| GET | `/sources` | Feed sources with state (`enabled`, `interval_minutes`, `last_run_at`, `last_success_at`, `last_error`, `items_total`, `state`) plus legacy `last_result` and its structured counterpart `last_result_status`, `last_result_ok`, `last_result_counts` (JSON object), `last_result_duration_ms`, `last_result_finished_at` |
 | PATCH | `/sources/{id}` | `{enabled?, interval_minutes?}` |
 | POST | `/sources/{id}/sync` | Sync one source now |
 | POST | `/sources/sync-all` | Sync all enabled sources now |
@@ -52,7 +52,7 @@ curl -s -H "X-Ephemora-Token: $TOKEN" http://127.0.0.1:47820/api/status | jq
 | GET | `/cves/search?q=&limit=` | Search CVEs and advisories by id or text → `Cve[]` |
 | GET | `/cves/{id}` | Full `Cve` detail: scores, EPSS, KEV fields, references, affected products, fix versions, timeline, asset hits, advisories |
 | GET | `/cves/{id}/explain` | Plain-language `Explanation`: `headline`, `risk_level`, `recommendation`, `sentences[]` |
-| GET | `/notifications?unread=true\|false&limit=N` | `Notification[]` |
+| GET | `/notifications?unread=true\|false&limit=N` | `Notification[]`; legacy `title`/`body` text remains, and emitters additionally provide `project_id`, `project_name`, `engine`, `cve_id`, `vuln_id`, `counts` (JSON object) and `ok`. Fields are `null` on legacy rows that predate structured emission |
 | POST | `/notifications/{id}/read` · `/unread` | Toggle read state |
 | POST | `/notifications/read-all` | Mark all read |
 | DELETE | `/notifications/{id}` | Delete |
@@ -97,8 +97,9 @@ curl -s -H "X-Ephemora-Token: $TOKEN" http://127.0.0.1:47820/api/status | jq
 
 | Method | Path | Description |
 | --- | --- | --- |
+| GET | `/audit?project=&limit=&offset=` | Durable finding audit snapshots, including findings deleted by a later cascade. `project` accepts an id, unique id prefix or exact case-insensitive name. Returns `{"items":[{"ts","action","actor","cve_id","component","version","severity","detail","project_id","project_name"}],"total":N}`; `total` is the full filtered count before paging. `cve_id`, `component`, `version` and `severity` are nullable depending on the event |
 | GET | `/findings` | Query: `project_id`, `status` (comma separated: `open,in_progress,resolved,verified,ignored`; `active` = open/in_progress/resolved, `all` = no filter; default all), `severity` (comma separated: `critical,high,medium,low,unknown`; `all` = no filter), `kev=true`, `q` → `Finding[]`. **Every filter value is validated** (same vocabulary as the CLI): a bogus value — including one bad part of a comma list — is `400` `{"error": "invalid status value '…' (allowed: …)"}`, never a silent `200 []` |
-| GET | `/findings/{id}` | `{finding, events, evidence, cve, explanation, explain_parts, suggested_fix, ignore}` — `explanation` is the composed plain-language text (EN, used by the CLI); `explain_parts` carries the same facts as structured fields so UI clients can compose them in their own language: `{affected_component, installed_version, fix_version, kev_added_at, epss_score, epss_percentile_present, recommendation_kind}` with `recommendation_kind ∈ {update, no_fix_urgent, check_advisory, no_action_verified, no_action_ignored, no_action}` — `ignore` is the finding's ignore decision from `ignored_vulns` (`{reason, review_by, expires_at, ignored_at}`, all nullable except `ignored_at`) or `null` when the advisory is not ignored in the project; the row keyed by the finding's `vuln_id` wins over the one keyed by its `cve_id` |
+| GET | `/findings/{id}` | `{finding, events, evidence, cve, explanation, explain_parts, suggested_fix, ignore}` — `explanation` is the composed plain-language text (EN, used by the CLI); `explain_parts` carries the same facts as structured fields so UI clients can compose them in their own language: `{affected_component, installed_version, fix_version, kev_added_at, epss_score, epss_percentile_present, recommendation_kind}` with `recommendation_kind ∈ {update, no_fix_urgent, check_advisory, no_action_verified, no_action_ignored, no_action}` — `ignore` is the finding's ignore decision from `ignored_vulns` (`{reason, review_by, expires_at, justification, ignored_at}`, all nullable except `ignored_at`) or `null` when the advisory is not ignored in the project; the row keyed by the finding's `vuln_id` wins over the one keyed by its `cve_id`. The `finding` object also carries `ignore_justification: string|null` directly (the structured CycloneDX value from `ignored_vulns.justification`); it is `null` for non-ignored findings and after un-ignore, even if an old governance row remains |
 | PATCH | `/findings/{id}` | `{status?, priority?, notes?, workaround?, task_id?, clear_task?}` — `status` only accepts `open`, `in_progress`, `ignored`; resolution is driven by scans. `clear_task: true` unlinks the finding from its remediation task (same as `task_id: null`) |
 | POST | `/findings/{id}/comment` | `{text}` → adds an activity event |
 | POST | `/findings/{id}/verify` | Runs a synchronous verification rescan of the project (network on) → `{verified, finding, evidence, run}`; if the finding is already verified → `{verified: true, evidence, note}`. **Audit trail**: every attempt writes a `verification_started` event (actor `api`) at the click; the outcome lands as the engine's `verified` event — which now carries the scan reference (`· scan <run id>`) — or as a `verification_failed` event naming the run id / the failure. A finding removed by the rescan itself (exclude pattern) has its events cascaded and gets none |
@@ -221,7 +222,7 @@ prev_hash ∥ id ∥ created_at ∥ finding_id ∥ action ∥ actor ∥ detail
 // GET /api/findings/{id}
 {
   "finding": { "id": "…", "cve_id": "CVE-2026-112942", "severity": "high", "status": "verified",
-               "project_name": "Storefront web app", "component_name": "vite", "fix_versions": ["6.4.4"], "…": "…" },
+               "project_name": "Storefront web app", "component_name": "vite", "fix_versions": ["6.4.4"], "ignore_justification": "code_not_reachable", "…": "…" },
   "events": [ { "action": "detected", "actor": "scan", "created_at": "…" }, { "action": "verified", "…": "…" } ],
   "evidence": { "finding_id": "…", "component_id": "…", "project_id": "…", "cve_id": "CVE-2026-112942",
                 "raw_vid": "GHSA-587h-7wmj-h5pm", "before_version": "5.4.21", "after_version": "6.4.4",

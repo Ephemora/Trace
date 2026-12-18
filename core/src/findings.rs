@@ -22,6 +22,7 @@ pub fn finding_from_row(r: &rusqlite::Row) -> rusqlite::Result<Finding> {
         status_changed_at: r.get(24)?, resolved_at: r.get(25)?, verified_at: r.get(26)?, resolved_in_scan: r.get(27)?, verified_in_scan: r.get(28)?,
         cve_title: r.get(29)?, cve_summary: r.get(30)?, component_latest: r.get(31)?, task_id: None,
         aliases: json_vec(r.get(32)?),
+        ignore_justification: None,
     })
 }
 
@@ -124,6 +125,7 @@ pub struct IgnoreInfo {
     pub reason: Option<String>,
     pub review_by: Option<String>,
     pub expires_at: Option<String>,
+    pub justification: Option<String>,
     pub ignored_at: String,
 }
 
@@ -135,11 +137,11 @@ pub struct IgnoreInfo {
 pub fn ignore_info(db: &Db, project_id: &str, vuln_id: &str, cve_id: Option<&str>) -> Result<Option<IgnoreInfo>> {
     let c = db.lock();
     c.query_row(
-        "SELECT reason, review_by, expires_at, created_at FROM ignored_vulns \
+        "SELECT reason, review_by, expires_at, justification, created_at FROM ignored_vulns \
          WHERE project_id = ?1 AND vuln_id IN (?2, ?3) \
          ORDER BY CASE WHEN vuln_id = ?2 THEN 0 ELSE 1 END LIMIT 1",
         params![project_id, vuln_id, cve_id.unwrap_or(vuln_id)],
-        |r| Ok(IgnoreInfo { reason: r.get(0)?, review_by: r.get(1)?, expires_at: r.get(2)?, ignored_at: r.get(3)? }),
+        |r| Ok(IgnoreInfo { reason: r.get(0)?, review_by: r.get(1)?, expires_at: r.get(2)?, justification: r.get(3)?, ignored_at: r.get(4)? }),
     )
     .optional()
     .map_err(Into::into)
@@ -161,6 +163,118 @@ pub fn recent_events(db: &Db, limit: i64) -> Result<Vec<(FindingEvent, String, S
         .query_map(params![limit], |r| Ok((FindingEvent { id: r.get(0)?, finding_id: r.get(1)?, action: r.get(2)?, detail: r.get(3)?, actor: r.get(4)?, created_at: r.get(5)? }, r.get::<_, String>(6)?, r.get::<_, String>(7)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
+}
+
+/// A denormalised snapshot of the finding fields needed by the durable audit
+/// log. It is captured before a mutation or before a cascading delete, so the
+/// audit row never depends on the finding still existing.
+#[derive(Debug, Clone, Default)]
+pub struct AuditSnapshot {
+    pub finding_id: Option<String>,
+    pub cve_id: Option<String>,
+    pub vuln_id: Option<String>,
+    pub component_name: Option<String>,
+    pub component_version: Option<String>,
+    pub severity: Option<String>,
+    pub project_id: Option<String>,
+    pub project_name: Option<String>,
+}
+
+impl AuditSnapshot {
+    pub fn from_finding(f: &Finding) -> Self {
+        Self {
+            finding_id: Some(f.id.clone()),
+            cve_id: f.cve_id.clone(),
+            vuln_id: Some(f.vuln_id.clone()),
+            component_name: Some(f.component_name.clone()),
+            component_version: f.component_version.clone(),
+            severity: Some(f.severity.clone()),
+            project_id: Some(f.project_id.clone()),
+            project_name: Some(f.project_name.clone()),
+        }
+    }
+}
+
+const AUDIT_SNAPSHOT_SELECT: &str = "SELECT f.id, f.cve_id, f.vuln_id, c.name, c.version, f.severity, f.project_id, p.name FROM findings f JOIN components c ON c.id = f.component_id JOIN projects p ON p.id = f.project_id";
+
+fn audit_snapshot_from_row(r: &rusqlite::Row) -> rusqlite::Result<AuditSnapshot> {
+    Ok(AuditSnapshot {
+        finding_id: Some(r.get(0)?),
+        cve_id: r.get(1)?,
+        vuln_id: Some(r.get(2)?),
+        component_name: Some(r.get(3)?),
+        component_version: r.get(4)?,
+        severity: Some(r.get(5)?),
+        project_id: Some(r.get(6)?),
+        project_name: Some(r.get(7)?),
+    })
+}
+
+pub fn audit_snapshot(c: &Connection, finding_id: &str) -> Result<Option<AuditSnapshot>> {
+    let sql = format!("{AUDIT_SNAPSHOT_SELECT} WHERE f.id = ?1");
+    Ok(c.query_row(&sql, params![finding_id], audit_snapshot_from_row).optional()?)
+}
+
+pub fn audit_snapshots_for_project(c: &Connection, project_id: &str) -> Result<Vec<AuditSnapshot>> {
+    let sql = format!("{AUDIT_SNAPSHOT_SELECT} WHERE f.project_id = ?1 ORDER BY f.id");
+    let rows = c.prepare(&sql)?.query_map(params![project_id], audit_snapshot_from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Append one snapshot to `finding_audit`. There is deliberately no foreign
+/// key here: callers may write after the finding/component cascade has run.
+pub fn write_audit(c: &Connection, snapshot: &AuditSnapshot, action: &str, actor: &str, detail: Option<&str>) -> Result<()> {
+    c.execute(
+        "INSERT INTO finding_audit (finding_id, cve_id, vuln_id, component_name, component_version, severity, project_id, project_name, action, actor, detail, ts) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+        params![
+            snapshot.finding_id.as_deref(), snapshot.cve_id.as_deref(), snapshot.vuln_id.as_deref(),
+            snapshot.component_name.as_deref(), snapshot.component_version.as_deref(), snapshot.severity.as_deref(),
+            snapshot.project_id.as_deref(), snapshot.project_name.as_deref(), action, actor, detail, now(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Write an audit row for a finding that still exists. The snapshot is read
+/// inside the caller's transaction/connection, never through a nested `Db`
+/// lock.
+pub fn audit_for_finding(c: &Connection, finding_id: &str, action: &str, actor: &str, detail: Option<&str>) -> Result<()> {
+    if let Some(snapshot) = audit_snapshot(c, finding_id)? {
+        write_audit(c, &snapshot, action, actor, detail)?;
+    }
+    Ok(())
+}
+
+fn audit_event_from_row(r: &rusqlite::Row) -> rusqlite::Result<AuditEvent> {
+    Ok(AuditEvent {
+        ts: r.get(0)?, action: r.get(1)?, actor: r.get(2)?, cve_id: r.get(3)?,
+        component: r.get(4)?, version: r.get(5)?, severity: r.get(6)?, detail: r.get(7)?,
+        project_id: r.get(8)?, project_name: r.get(9)?,
+    })
+}
+
+/// Page the durable audit log. `total` is computed before LIMIT/OFFSET and the
+/// query never joins findings, so deleted findings remain listable.
+pub fn list_audit(db: &Db, project_id: Option<&str>, limit: i64, offset: i64) -> Result<(Vec<AuditEvent>, i64)> {
+    if limit < 0 { return Err(anyhow!("limit must be non-negative")); }
+    if offset < 0 { return Err(anyhow!("offset must be non-negative")); }
+    let c = db.lock();
+    const COLS: &str = "ts, action, actor, cve_id, component_name, component_version, severity, detail, project_id, project_name";
+    let (total, rows) = if let Some(pid) = project_id {
+        let total = c.query_row("SELECT COUNT(*) FROM finding_audit WHERE project_id = ?1", params![pid], |r| r.get(0))?;
+        let sql = format!("SELECT {COLS} FROM finding_audit WHERE project_id = ?1 ORDER BY ts DESC, id DESC LIMIT ?2 OFFSET ?3");
+        let rows = c.prepare(&sql)?.query_map(params![pid, limit, offset], audit_event_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        (total, rows)
+    } else {
+        let total = c.query_row("SELECT COUNT(*) FROM finding_audit", [], |r| r.get(0))?;
+        let sql = format!("SELECT {COLS} FROM finding_audit ORDER BY ts DESC, id DESC LIMIT ?1 OFFSET ?2");
+        let rows = c.prepare(&sql)?.query_map(params![limit, offset], audit_event_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        (total, rows)
+    };
+    Ok((rows, total))
 }
 
 /// Actor values for `finding_events.actor` (P1.7). The default is `cli`: the
@@ -308,6 +422,14 @@ pub fn update_finding(db: &Db, id: &str, patch: &FindingPatch) -> Result<Finding
     update_finding_actor(db, id, patch, ACTOR_CLI)
 }
 
+/// Write the legacy finding event and its durable snapshot in the same
+/// transaction. The snapshot comes from the pre-mutation `Finding`, so the
+/// audit record remains useful even if a later cascade removes the row.
+fn log_event_with_audit(tx: &Connection, finding: &Finding, action: &str, detail: &str, actor: &str) -> Result<()> {
+    log_event(tx, finding.id.as_str(), action, detail, actor)?;
+    write_audit(tx, &AuditSnapshot::from_finding(finding), action, actor, Some(detail))
+}
+
 /// Update remediation tracking fields with an explicit call context for the
 /// audit trail (`cli` from the CLI, `api` from the serve process). Status
 /// changes are restricted to clear rules.
@@ -331,18 +453,18 @@ pub fn update_finding_actor(db: &Db, id: &str, patch: &FindingPatch, actor: &str
                         // F7 (Diana): the actor must be the call context, never a hardcoded
                         // "user" — the serve process passes `api`, the CLI `cli`.
                         match existing.status.as_str() {
-                            "resolved" | "verified" => log_event(tx, id, "reopened", "Reopened by user", actor)?,
-                            "ignored" => log_event(tx, id, "unignored", "Un-ignored by user (tracking resumed)", actor)?,
-                            _ => log_event(tx, id, "status", "Status set to open", actor)?,
+                            "resolved" | "verified" => log_event_with_audit(tx, &existing, "reopened", "Reopened by user", actor)?,
+                            "ignored" => log_event_with_audit(tx, &existing, "unignored", "Un-ignored by user (tracking resumed)", actor)?,
+                            _ => log_event_with_audit(tx, &existing, "status", "Status set to open", actor)?,
                         }
                     }
                     "in_progress" => {
                         tx.execute("UPDATE findings SET status = 'in_progress', status_changed_at = ?2 WHERE id = ?1", params![id, ts])?;
-                        log_event(tx, id, "status", "Marked as in progress", actor)?;
+                        log_event_with_audit(tx, &existing, "status", "Marked as in progress", actor)?;
                     }
                     "ignored" => {
                         tx.execute("UPDATE findings SET status = 'ignored', status_changed_at = ?2, verified_at = NULL WHERE id = ?1", params![id, ts])?;
-                        log_event(tx, id, "ignored", "Ignored by user (no longer tracked; still listed under Ignored)", actor)?;
+                        log_event_with_audit(tx, &existing, "ignored", "Ignored by user (no longer tracked; still listed under Ignored)", actor)?;
                     }
                     "resolved" => {
                         return Err(anyhow!("A finding can only be resolved automatically by a rescan that no longer reports it, or by vendor confirmation. Run a rescan after updating the dependency."));
@@ -644,6 +766,31 @@ mod tests {
         let f = get_finding(&db, "f1").unwrap().unwrap();
         assert_eq!(f.priority, "none");
         assert_eq!(f.status, "open");
+    }
+
+    #[test]
+    fn status_reopen_and_unignore_write_durable_audit_rows() {
+        let db = Db::open_in_memory().unwrap();
+        seed(&db);
+        update_finding(&db, "f1", &FindingPatch { status: Some("in_progress".into()), ..Default::default() }).unwrap();
+        // Simulate the engine's resolved state; the public patch API deliberately
+        // does not allow users to resolve directly.
+        { db.lock().execute("UPDATE findings SET status = 'resolved' WHERE id = 'f1'", []).unwrap(); }
+        update_finding(&db, "f1", &FindingPatch { status: Some("open".into()), ..Default::default() }).unwrap();
+        update_finding(&db, "f1", &FindingPatch { status: Some("ignored".into()), ..Default::default() }).unwrap();
+        update_finding(&db, "f1", &FindingPatch { status: Some("open".into()), ..Default::default() }).unwrap();
+        let (items, total) = list_audit(&db, Some("p1"), 100, 0).unwrap();
+        assert_eq!(total, 4);
+        for action in ["status", "reopened", "ignored", "unignored"] {
+            assert!(items.iter().any(|e| e.action == action), "missing {action} audit event: {items:?}");
+        }
+        assert!(items.iter().all(|e| e.component.as_deref() == Some("lodash") && e.project_name.as_deref() == Some("P")));
+        let (empty, empty_total) = list_audit(&db, Some("p1"), 0, 0).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty_total, 4);
+        let (page, page_total) = list_audit(&db, Some("p1"), 1, 1).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page_total, 4);
     }
 
     /// B12: "Reopened by user" is only truthful when the finding was closed

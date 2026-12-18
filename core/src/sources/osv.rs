@@ -13,6 +13,7 @@ use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
 use super::nvd::format_nvd_time;
+use super::SourceSyncResult;
 
 pub struct OsvVuln {
     pub id: String,
@@ -250,7 +251,7 @@ async fn get_vuln(client: &reqwest::Client, id: &str) -> Result<OsvVuln> {
     parse_osv(&v).ok_or_else(|| anyhow!("OSV vuln {id}: unparsable"))
 }
 
-pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String)> {
+pub async fn sync_structured(db: &Db, client: &reqwest::Client) -> Result<SourceSyncResult> {
     let state = db.get_source_state("osv");
     let known: std::collections::HashMap<String, String> = state
         .get("known")
@@ -308,12 +309,13 @@ pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String
     }
     let mut items: Vec<NewFeedItem> = Vec::new();
     let mut fetched = 0i64;
+    let mut partial = false;
     let mut track_known: Vec<(String, String)> = found_ids.iter().map(|(id, m, _)| (id.clone(), m.clone())).collect();
     let mut discovered: Vec<OsvVuln> = Vec::new();
     for (id, _m) in new_or_changed.iter().take(80) {
         match get_vuln(client, id).await {
             Ok(v) => { fetched += 1; discovered.push(v); }
-            Err(e) => db.log("warn", &format!("osv: {e:#}")),
+            Err(e) => { partial = true; db.log("warn", &format!("osv: {e:#}")); },
         }
     }
     for v in &discovered {
@@ -352,14 +354,17 @@ pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String
             let after = format_nvd_time(poll_start).replace(".000Z", "Z");
             let url = format!("https://api.osv.dev/v1/poll?ecosystem={}&after={}", urlencoding::encode(eco), urlencoding::encode(&after));
             let res = client.get(&url).timeout(std::time::Duration::from_secs(60)).send().await;
-            let Ok(res) = res else { continue };
-            if !res.status().is_success() { continue; }
-            let mut text = crate::util::read_body_capped(res, crate::util::MAX_FEED_BODY_BYTES).await.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+            let Ok(res) = res else { partial = true; continue; };
+            if !res.status().is_success() { partial = true; continue; }
+            let mut text = match crate::util::read_body_capped(res, crate::util::MAX_FEED_BODY_BYTES).await {
+                Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                Err(_) => { partial = true; String::new() }
+            };
             // /v1/poll returns newline-delimited JSON objects.
             for line in text.split('\n') {
                 let line = line.trim();
                 if line.is_empty() { continue; }
-                let Ok(val) = serde_json::from_str::<Value>(line) else { continue };
+                let Ok(val) = serde_json::from_str::<Value>(line) else { partial = true; continue; };
                 let modified = val.get("modified").and_then(|m| m.as_str()).unwrap_or("").to_string();
                 if let Some(v) = parse_osv(&val) {
                     fetched += 1;
@@ -393,7 +398,11 @@ pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String
     }
     let st = json!({"initialized": true, "known": Value::Object(known_map), "last_poll": format_nvd_time(poll_start.max(window_end))});
     db.set_source_state("osv", &st)?;
-    Ok((fetched, summary.inserted, format!("{} advisories checked against {} packages, {} new items", fetched, pkgs.len(), summary.inserted)))
+    Ok(SourceSyncResult::from_ingest(fetched, &summary, format!("{} advisories checked against {} packages, {} new items", fetched, pkgs.len(), summary.inserted), partial))
+}
+
+pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String)> {
+    Ok(sync_structured(db, client).await?.into_legacy())
 }
 
 /// Ad-hoc: refresh advisories for one component (used by patches). Returns OSV vuln ids.

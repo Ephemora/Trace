@@ -20,6 +20,7 @@ Every command accepts `--db <PATH>` (shown as a global option on each subcommand
 | `trace serve [--addr 127.0.0.1:47820]` | Run the HTTP API, SSE and the background loop (source syncs, scheduled scans) in the foreground |
 | `trace settings list \| get <key> \| set <key> <value>` | Read or write settings (values parsed as JSON, falling back to string). Secret keys (`ai_api_key`, `nvd_api_key`, `github_token`, `api_token`) print masked (`••••` + last 4); the real `api_token` is printed once by `trace serve` at startup |
 | `trace exposure [--json]` | My Exposure summary |
+| `trace audit list [--project ID\|PREFIX\|Name] [--limit N] [--offset N] [--json]` | Durable finding audit snapshots, including events for findings deleted later |
 | `trace mcp` | Run the read-only MCP server for AI assistants (JSON-RPC over stdio) — see [MCP server](#mcp-server-ai-assistants) |
 
 ## List output: columns and legends
@@ -35,7 +36,7 @@ The list commands print a header line and a one-line legend under the table, so 
 
 ### `--json` list envelope: one convention for all list commands
 
-Every list command's `--json` output is **one object — `{"items": [...], "total": N}` — never a bare array**. `total` is the full match count BEFORE `--limit`/`--offset` cut the page, so `items.length < total` means more rows exist. The paginated lists (`feed list`, `component list`) additionally carry `limit` and `offset` fields.
+Every list command's `--json` output is **one object — `{"items": [...], "total": N}` — never a bare array**. `total` is the full match count BEFORE `--limit`/`--offset` cut the page, so `items.length < total` means more rows exist. The paginated lists (`feed list`, `component list`, `audit list`) additionally carry `limit` and `offset` fields.
 
 Compatibility: `project list`, `finding list`, `project history` and `vuln search` printed a bare array before this convention — scripts must switch from `jq '.[0].id'` to `jq '.items[0].id'`. The HTTP API shapes are **unchanged** and are documented per endpoint in [API.md](API.md) (the API does not share one list envelope).
 
@@ -61,6 +62,7 @@ stderr):
 | `trace project history` | ✓ |
 | `trace component list` | ✓ |
 | `trace finding list` | ✓ |
+| `trace audit list` | ✓ |
 | `trace finding show` | ✓ |
 | `trace finding verify` | ✓ |
 | `trace finding evidence` | ✓ |
@@ -80,7 +82,7 @@ Commands **without** `--json`: `feed read`,
 
 ```bash
 trace feed sources [--json]              # sources, interval, last run, state — "items stored" = locally kept feed entries, not the per-run fetch count
-trace feed sync [SOURCE] [--json]        # sync one source now (or all): nvd, cisa_kev, epss, osv, github_advisories, nvd_keyword, exploit_intel, patch_updates — an unknown source fails with exit 1 (the documented exception, see exit codes below); with --json the per-source outcomes print to stdout as {"ok", "results": [{source, status, detail|error}]} while the progress lines stay on stderr
+trace feed sync [SOURCE] [--json]        # sync one source now (or all): nvd, cisa_kev, epss, osv, github_advisories, nvd_keyword, exploit_intel, patch_updates — an unknown source is a usage error with exit 2 (it names the available sources); with --json the per-source outcomes print to stdout as {"ok", "results": [{source, status, detail|error}]} while the progress lines stay on stderr
 trace feed list [--kind K] [--severity S[,S…]] [--source S] [--product P] [--since 24h|7d|30d|90d|ISO] [--unread] [--affected] [--q TEXT] [--limit N] [--offset N] [--json]
 trace feed show <ID> [--post] [--json]   # one entry with X-post text
 trace feed read [CVE] | --all            # mark entries read
@@ -189,6 +191,21 @@ A finding becomes `resolved` when a rescan no longer reports it. It becomes `ver
 
 `finding aipack` prints the canonical Markdown brief for a finding — finding, component, vulnerability, evidence and remediation task, framed as an LLM task (`technical_details` capped at 1500 characters, at most 5 references). Paste it into any AI chat, or let `finding advise` send it as the system prompt to the configured OpenAI-compatible endpoint: this requires `ai_enabled` and `ai_model` (Settings → AI in the desktop app, or `trace settings set …`), with `http://127.0.0.1:11434` (local Ollama) as the default base URL. `--prompt` is `impact`, `plan`, `ticket` or any custom instruction sent verbatim; `--text` appends extra context. The answer prints to stdout, the destination (`model @ base_url`) to stderr. Nothing is sent unless the AI is enabled and you run the command; `ai_api_key` is masked in `settings get` / `list` / `set` output.
 
+## Durable finding audit
+
+```bash
+trace audit list [--project ID|PREFIX|Name] [--limit N] [--offset N] [--json]
+```
+
+`audit list` reads the denormalised `finding_audit` snapshots. Unlike `finding show` /
+`finding activity`, it does not join against `findings`: reopen, un-ignore, status,
+verification and exclude-drop events remain available after a finding or its component
+has been deleted. `--project` uses the same id, unique-prefix and exact-name resolution
+as `finding list --project`. JSON uses the standard `{items, total, limit, offset}`
+envelope; human output includes `showing X of Y (use --offset Z for the next page)`
+when another page exists. Each item carries `ts`, `action`, `actor`, `cve_id`,
+`component`, `version`, `severity`, `detail`, `project_id` and `project_name`.
+
 ## Tasks & watchlists
 
 ```bash
@@ -258,6 +275,6 @@ trace finding evidence "$FID"
 trace report --scope full --format pdf -o ephemora-nightly.pdf
 ```
 
-Exit codes: `0` success, `1` error (message on stderr), `2` `doctor` found errors or bad usage (invalid filter values, unknown arguments, invalid `--format`/`--kind` values — each lists the allowed values).
+Exit codes: `0` success, `1` error (message on stderr), `2` `doctor` found errors or bad usage (invalid filter values, unknown arguments, unknown feed sources, invalid `--format`/`--kind` values — each lists the allowed values).
 
-One documented exception: `feed sync <unknown-source>` fails with exit `1` (it names the available sources and is meant for interactive use). Every other invalid value — `--severity`, `--status`, `--kind`, `--since`, `--every`, `--format` — is a usage error with exit `2`.
+Every invalid value — `--severity`, `--status`, `--kind`, `--since`, `--every`, `--format`, and an unknown `feed sync` source — is a usage error with exit `2`.
