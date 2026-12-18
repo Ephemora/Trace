@@ -173,10 +173,25 @@ pub fn parse_osv(v: &Value) -> Option<OsvVuln> {
     })
 }
 
+/// True when the incoming record's `modified` timestamp is at least as new as
+/// the one stored on the CVE row. Timestamps across feeds are not always full
+/// RFC 3339, so parse when both parse and fall back to a string comparison
+/// (OSV/NVD stamps are UTC and zero-padded; within one format lexicographic
+/// order matches chronological order). A missing stored stamp never blocks a
+/// refresh; a missing incoming stamp cannot prove freshness.
+fn record_not_older(incoming: Option<&str>, stored: Option<&str>) -> bool {
+    let Some(incoming) = incoming.map(str::trim).filter(|s| !s.is_empty()) else { return false };
+    let Some(stored) = stored.map(str::trim).filter(|s| !s.is_empty()) else { return true };
+    match (chrono::DateTime::parse_from_rfc3339(incoming), chrono::DateTime::parse_from_rfc3339(stored)) {
+        (Ok(a), Ok(b)) => a >= b,
+        _ => incoming >= stored,
+    }
+}
+
 pub fn upsert_osv_cve(db: &Db, v: &OsvVuln) -> Result<()> {
     let primary = v.cve.clone().unwrap_or_else(|| v.id.clone());
     let existing = get_cve(db, &primary)?;
-    let inc = Cve {
+    let mut inc = Cve {
         id: primary.clone(),
         title: if v.summary.is_empty() { None } else { Some(v.summary.clone()) },
         summary: if v.summary.is_empty() { None } else { Some(truncate(&v.summary, 1000)) },
@@ -199,9 +214,28 @@ pub fn upsert_osv_cve(db: &Db, v: &OsvVuln) -> Result<()> {
         updated_at: now(),
         ..Default::default()
     };
+    // Welle 3 branch-list consolidation — an OSV record carries the COMPLETE
+    // current fix-branch list of its affected ranges, so the stored list is
+    // refreshed per source record instead of unioned forever (CVE-2026-39365
+    // kept the dead 6.4.2 branch because every re-sync unioned):
+    // - same record, not older (re-published feed record): REPLACE below —
+    //   branches the source dropped are dead; alternatives it still lists
+    //   (backports of other majors, other minor lines) survive.
+    // - same record, older snapshot (typical: osv-scanner replaying a lagging
+    //   local DB through scan::ingest_osv_output): SKIP the incoming fix list
+    //   — never roll back, never re-add dropped branches; stored modified stays.
+    // - different record (new source aliasing the same CVE): UNION — branch
+    //   lists of different records/sources complement each other.
+    let same_record = existing.as_ref().map_or(false, |e| e.merged_ids.iter().any(|m| m == &v.id) || e.id == v.id);
+    let fresh_refresh = same_record && record_not_older(v.modified.as_deref(), existing.as_ref().and_then(|e| e.modified.as_deref()));
+    if same_record && !fresh_refresh {
+        inc.fix_versions.clear();
+        inc.modified = None;
+    }
     let mut merged = existing.unwrap_or_else(|| inc.clone());
     if v.cve.is_some() { crate::cve::uniq_push(&mut merged.merged_ids, v.id.clone()); }
     merge_cve(&mut merged, &inc);
+    if fresh_refresh { merged.fix_versions = v.fixed.clone(); }
     merged.updated_at = now();
     upsert_cve(db, &merged)?;
     Ok(())
@@ -371,6 +405,117 @@ pub async fn advisories_for_package(client: &reqwest::Client, ecosystem: &str, n
     let Ok(res) = client.post("https://api.osv.dev/v1/query").json(&body).send().await else { return vec![] };
     let Ok(v) = crate::util::json_capped(res, crate::util::MAX_API_BODY_BYTES).await else { return vec![] };
     v.get("vulns").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.get("id").and_then(|i| i.as_str()).map(|s| s.to_string())).collect()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Db;
+
+    /// Real OSV record shape (npm advisory, ECOSYSTEM range with
+    /// introduced/fixed events) as delivered by /v1/vulns, /v1/poll and the
+    /// osv-scanner output that `scan::ingest_osv_output` replays. `fixed`
+    /// carries the record's COMPLETE fix-branch list — exactly what
+    /// `parse_osv` flattens into `OsvVuln::fixed`.
+    fn osv_record(id: &str, cve_alias: Option<&str>, modified: &str, fixed: &[&str]) -> Value {
+        let mut events = vec![json!({"introduced": "5.0.0"})];
+        for f in fixed { events.push(json!({"fixed": f})); }
+        let mut rec = json!({
+            "id": id,
+            "modified": modified,
+            "summary": "Vite dev server file disclosure",
+            "details": "The dev server serves files outside the root.",
+            "severity": [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}],
+            "affected": [{
+                "package": {"name": "vite", "ecosystem": "npm"},
+                "ranges": [{"type": "ECOSYSTEM", "events": events}]
+            }],
+            "references": [{"type": "WEB", "url": "https://example.com/advisory"}],
+            "database_specific": {"severity": "MODERATE"}
+        });
+        if let Some(cve) = cve_alias {
+            rec["aliases"] = json!([cve]);
+        }
+        rec
+    }
+
+    fn sync_record(db: &Db, rec: &Value) {
+        let v = parse_osv(rec).expect("fixture must parse as an OSV record");
+        upsert_osv_cve(db, &v).unwrap();
+    }
+
+    fn row(db: &Db, id: &str) -> crate::models::Cve {
+        crate::cve::get_cve(db, id).unwrap().expect("cve row exists")
+    }
+
+    /// Welle 3 branch-list consolidation: re-publishing the SAME OSV record
+    /// (modified bumped) with a new branch list must REPLACE the stored list.
+    /// The source dropped the 6.4.2 branch — union would keep it forever as a
+    /// dead branch (evidence: CVE-2026-39365 stored ["8.0.5","7.3.2","6.4.2"]
+    /// while upstream moved the branch to 6.4.4/6.4.6, and every explanation
+    /// kept showing 6.4.2).
+    #[test]
+    fn refresh_replaces_superseded_branch_list() {
+        let db = Db::open_in_memory().unwrap();
+        sync_record(&db, &osv_record("GHSA-4w7w-66w2-5vf9", Some("CVE-2026-39365"), "2026-09-10T03:50:42Z", &["6.4.2"]));
+        assert_eq!(row(&db, "CVE-2026-39365").fix_versions, vec!["6.4.2"]);
+        sync_record(&db, &osv_record("GHSA-4w7w-66w2-5vf9", Some("CVE-2026-39365"), "2026-12-17T10:00:00Z", &["6.4.4", "6.4.6"]));
+        let fixes = row(&db, "CVE-2026-39365").fix_versions;
+        assert_eq!(fixes, vec!["6.4.4", "6.4.6"], "same-record refresh must replace the stored branch list");
+        assert!(!fixes.contains(&"6.4.2".to_string()), "branch the source dropped must not survive");
+    }
+
+    /// Counter-case: alternative branches (other minor lines / backports) are
+    /// legitimate. As long as the source still lists both, a refresh keeps
+    /// both — consolidation must stay faithful to the source, never invent
+    /// version heuristics that drop listed branches.
+    #[test]
+    fn refresh_keeps_alternative_branches_the_source_still_lists() {
+        let db = Db::open_in_memory().unwrap();
+        sync_record(&db, &osv_record("GHSA-alt-branch-0001", Some("CVE-2026-3901"), "2026-09-10T03:50:42Z", &["6.3.0", "6.4.6"]));
+        sync_record(&db, &osv_record("GHSA-alt-branch-0001", Some("CVE-2026-3901"), "2026-12-17T10:00:00Z", &["6.3.0", "6.4.6"]));
+        assert_eq!(row(&db, "CVE-2026-3901").fix_versions, vec!["6.3.0", "6.4.6"], "branches the source still lists stay");
+    }
+
+    /// A DIFFERENT OSV record aliasing the same CVE is a different source:
+    /// its first ingest unions its branches into the stored list (multi-
+    /// package CVEs complement each other; provenance per branch would need a
+    /// schema change — out of scope here).
+    #[test]
+    fn new_record_unions_into_existing_cve() {
+        let db = Db::open_in_memory().unwrap();
+        sync_record(&db, &osv_record("GHSA-record-one-001", Some("CVE-2026-3902"), "2026-09-10T03:50:42Z", &["6.4.4"]));
+        sync_record(&db, &osv_record("GHSA-record-two-002", Some("CVE-2026-3902"), "2026-09-11T03:50:42Z", &["2.1.0"]));
+        assert_eq!(row(&db, "CVE-2026-3902").fix_versions, vec!["6.4.4", "2.1.0"], "new record = new source: union");
+    }
+
+    /// A STALE snapshot of an already-merged record (typical: osv-scanner
+    /// replaying an older local DB through scan::ingest_osv_output) must
+    /// neither roll the stored list back nor re-add branches the source has
+    /// since dropped. Metadata stays at the newer state too.
+    #[test]
+    fn stale_snapshot_neither_rolls_back_nor_readds_dropped_branches() {
+        let db = Db::open_in_memory().unwrap();
+        sync_record(&db, &osv_record("GHSA-stale-0001", Some("CVE-2026-3903"), "2026-09-10T03:50:42Z", &["6.4.2"]));
+        sync_record(&db, &osv_record("GHSA-stale-0001", Some("CVE-2026-3903"), "2026-12-17T10:00:00Z", &["6.4.4", "6.4.6"]));
+        // Stale replay: old modified timestamp, old branch list.
+        sync_record(&db, &osv_record("GHSA-stale-0001", Some("CVE-2026-3903"), "2026-09-10T03:50:42Z", &["6.4.2"]));
+        let cve = row(&db, "CVE-2026-3903");
+        assert_eq!(cve.fix_versions, vec!["6.4.4", "6.4.6"], "stale snapshot must not re-add the dropped branch");
+        assert_eq!(cve.modified.as_deref(), Some("2026-12-17T10:00:00Z"), "stale snapshot must not roll back the stored modified");
+    }
+
+    /// Records without a CVE alias are stored under their own id
+    /// (merged_ids stays empty) — the same-record detection must still fire
+    /// via `existing.id == record id`, or their refreshes would union forever.
+    #[test]
+    fn self_id_record_refresh_replaces() {
+        let db = Db::open_in_memory().unwrap();
+        sync_record(&db, &osv_record("GHSA-no-alias-0001", None, "2026-09-10T03:50:42Z", &["1.0.0"]));
+        assert_eq!(row(&db, "GHSA-no-alias-0001").fix_versions, vec!["1.0.0"]);
+        sync_record(&db, &osv_record("GHSA-no-alias-0001", None, "2026-12-17T10:00:00Z", &["1.0.4", "2.0.0"]));
+        assert_eq!(row(&db, "GHSA-no-alias-0001").fix_versions, vec!["1.0.4", "2.0.0"], "self-id refresh must replace, not union");
+    }
 }
 
 
