@@ -33,6 +33,12 @@ The list commands print a header line and a one-line legend under the table, so 
 | `project history` | STARTED, STATUS, TRIGGER, PROJECT, COMPS, NEW, RESOLVED, VERIFIED, MS | `NEW`/`RESOLVED`/`VERIFIED` = finding changes made by that scan · `MS` = scan duration |
 | `feed sources` | SOURCE, EVERY, LAST RUN, STATE | `items stored` = feed entries currently kept locally from this source (all syncs, after retention) — not the per-run fetch count `feed sync` reports |
 
+### `--json` list envelope: one convention for all list commands
+
+Every list command's `--json` output is **one object — `{"items": [...], "total": N}` — never a bare array**. `total` is the full match count BEFORE `--limit`/`--offset` cut the page, so `items.length < total` means more rows exist. The paginated lists (`feed list`, `component list`) additionally carry `limit` and `offset` fields.
+
+Compatibility: `project list`, `finding list`, `project history` and `vuln search` printed a bare array before this convention — scripts must switch from `jq '.[0].id'` to `jq '.items[0].id'`. The HTTP API shapes are **unchanged** and are documented per endpoint in [API.md](API.md) (the API does not share one list envelope).
+
 ### `--json` support by command
 
 Commands that print lists or structured data accept `--json` for
@@ -45,6 +51,8 @@ stderr):
 | `trace exposure` | ✓ |
 | `trace feed list` | ✓ |
 | `trace feed show` | ✓ |
+| `trace feed sync` | ✓ (per-source outcomes; progress stays on stderr) |
+| `trace feed sources` | ✓ |
 | `trace vuln search` | ✓ |
 | `trace vuln show` | ✓ |
 | `trace vuln explain` | ✓ |
@@ -56,24 +64,29 @@ stderr):
 | `trace finding show` | ✓ |
 | `trace finding verify` | ✓ |
 | `trace finding evidence` | ✓ |
+| `trace task list` | ✓ |
+| `trace watch list` | ✓ |
 | `trace watch show` | ✓ |
+| `trace tools` | ✓ |
 
-Commands **without** `--json`: `feed sources`, `feed sync`, `feed read`,
+Commands **without** `--json`: `feed read`,
 `project add`, `project remove`, `project schedule`, `project exclude`,
 `project graph`, `project sbom`, `component fix`, `finding status`,
-`finding priority`, `finding note`, `finding activity`, `task *`,
-`watch list/add/remove`, `settings *`, `doctor`, `tools`, `serve`, `mcp`,
+`finding priority`, `finding note`, `finding activity`, `task create/status/remove`,
+`watch add/remove`, `settings *`, `doctor`, `serve`, `mcp`,
 `report` (uses `--format json` instead).
 
 ## Live feed
 
 ```bash
-trace feed sources                       # sources, interval, last run, state — "items stored" = locally kept feed entries, not the per-run fetch count
-trace feed sync [SOURCE]                 # sync one source now (or all): nvd, cisa_kev, epss, osv, github_advisories, nvd_keyword, exploit_intel, patch_updates — an unknown source fails with exit 1
-trace feed list [--kind K] [--severity S[,S…]] [--source S] [--product P] [--since 24h|7d|30d|90d|ISO] [--unread] [--affected] [--q TEXT] [--limit N] [--json]
+trace feed sources [--json]              # sources, interval, last run, state — "items stored" = locally kept feed entries, not the per-run fetch count
+trace feed sync [SOURCE] [--json]        # sync one source now (or all): nvd, cisa_kev, epss, osv, github_advisories, nvd_keyword, exploit_intel, patch_updates — an unknown source fails with exit 1 (the documented exception, see exit codes below); with --json the per-source outcomes print to stdout as {"ok", "results": [{source, status, detail|error}]} while the progress lines stay on stderr
+trace feed list [--kind K] [--severity S[,S…]] [--source S] [--product P] [--since 24h|7d|30d|90d|ISO] [--unread] [--affected] [--q TEXT] [--limit N] [--offset N] [--json]
 trace feed show <ID> [--post] [--json]   # one entry with X-post text
 trace feed read [CVE] | --all            # mark entries read
 ```
+
+`feed list` and `component list` page: `--limit N` sets the page size (the library caps one page at 200 feed / 500 component rows — a larger `--limit` is fetched page by page, never silently truncated) and `--offset M` skips exactly M rows. When more rows exist beyond the current page, the human output says `showing X of Y (use --offset Z for the next page)`; with `--json` the same information is in the `total`/`limit`/`offset` fields, never as stdout noise.
 
 `--since` accepts `24h`, `7d`, `30d`, `90d` or an ISO date (RFC 3339 like
 `2026-01-31T12:00:00Z`, or `2026-01-31` for UTC midnight). Invalid values
@@ -136,7 +149,7 @@ trace project remove <ID>
 ## Components
 
 ```bash
-trace component list [--project ID] [--q TEXT] [--outdated] [--vulnerable] [--limit N] [--json]
+trace component list [--project ID] [--q TEXT] [--outdated] [--vulnerable] [--limit N] [--offset N] [--json]
 trace component fix <ID> [--version V] [--apply]
 ```
 
@@ -179,16 +192,18 @@ A finding becomes `resolved` when a rescan no longer reports it. It becomes `ver
 ## Tasks & watchlists
 
 ```bash
-trace task list
+trace task list [--json]
 trace task create <TITLE> [--findings ID,ID] [--owner NAME] [--due DATE] [--priority P] [--description TEXT]
 trace task status <ID> <open|in_progress|done>
 trace task remove <ID>
 
-trace watch list
+trace watch list [--json]
 trace watch add <VALUE> [--kind cve|keyword|product|vendor|ecosystem|package] [--list ID] [--label TEXT]
 trace watch show <ID> [--json]
 trace watch remove <ID>
 ```
+
+`watch add --kind` accepts exactly `cve`, `keyword`, `product`, `vendor`, `ecosystem`, `package`; an unknown kind is a usage error (exit 2) listing the allowed values.
 
 ## Reports
 
@@ -202,7 +217,7 @@ to that one project; an unresolvable project fails with exit 1. Without
 `-o`, the text formats (`json`, `csv`, `feed_csv`) print to stdout; `pdf` and
 `html` are written to a file named `ephemora-trace-<scope>-<timestamp>.pdf|.html`
 in the current directory (the command names the path it wrote on stderr).
-HTML is a self-contained document; PDF is paginated A4 with the scope's content; `csv` is findings rows for the `findings` scope and a `metric,value` summary table for the `exposure` scope (feed rows for the `feed` scope); `feed_csv` is always the feed table.
+HTML is a self-contained document; PDF is paginated A4 with the scope's content; `csv` is findings rows for the `findings` scope and a `metric,value` summary table for the `exposure` scope (feed rows for the `feed` scope); `feed_csv` is always the feed table. An unknown `--format` is a usage error (exit 2) listing the allowed values — same for `project sbom --format` (`cyclonedx`, `cdx`, `spdx`, `vex`, `raw`).
 
 ## MCP server (AI assistants)
 
@@ -224,7 +239,7 @@ All data stays on this machine; the server never writes.
 ```bash
 # add a project and scan it right away
 trace project add "Storefront" --path ~/code/storefront --description "Customer-facing storefront" --scan
-ID=$(trace project list --json | jq -r '.[0].id')
+ID=$(trace project list --json | jq -r '.items[0].id')
 
 # what am I exposed to?
 trace exposure
@@ -235,7 +250,7 @@ trace finding list --severity critical,high
 # fix one component and prove it
 CID=$(trace component list --project "$ID" --vulnerable --json | jq -r '.items[0].id')
 trace component fix "$CID" --apply
-FID=$(trace finding list --project "$ID" --status active --q vite --json | jq -r '.[0].id')
+FID=$(trace finding list --project "$ID" --status active --q vite --json | jq -r '.items[0].id')
 trace finding verify "$FID"
 trace finding evidence "$FID"
 
@@ -243,4 +258,6 @@ trace finding evidence "$FID"
 trace report --scope full --format pdf -o ephemora-nightly.pdf
 ```
 
-Exit codes: `0` success, `1` error (message on stderr), `2` `doctor` found errors or bad usage (invalid filter values, unknown arguments).
+Exit codes: `0` success, `1` error (message on stderr), `2` `doctor` found errors or bad usage (invalid filter values, unknown arguments, invalid `--format`/`--kind` values — each lists the allowed values).
+
+One documented exception: `feed sync <unknown-source>` fails with exit `1` (it names the available sources and is meant for interactive use). Every other invalid value — `--severity`, `--status`, `--kind`, `--since`, `--every`, `--format` — is a usage error with exit `2`.
