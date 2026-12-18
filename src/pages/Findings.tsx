@@ -11,7 +11,7 @@ import { Button, Chip, EcoChip, Empty, ErrorState, KevTag, Modal, PageHead, Scor
 export function FindingsPage() {
   const { t } = useI18n();
   const [q, setQ] = useQueryState();
-  const { status: engineStatus } = useStore();
+  const { status: engineStatus, exposure } = useStore();
   const { data: projects } = useAsync(() => api.projects(), []);
   const status = q.status ?? "open,in_progress";
   const severity = q.severity ?? "";
@@ -42,6 +42,15 @@ export function FindingsPage() {
     return c;
   }, [data]);
 
+  // B13: "Awaiting verification" must show its count on the default view too. The default
+  // loads ?status=open,in_progress, so `counts` above never sees resolved rows. Instead of a
+  // second fetch we reuse the /exposure payload the store already loads and refreshes globally
+  // (store.tsx) — its `resolved_unverified` is exactly COUNT(status='resolved') (exposure.rs).
+  // The button clears project/severity filters on click, so the global number matches what the
+  // click delivers. `counts.resolved` stays as the fallback until exposure has loaded (and when
+  // the resolved tab is already open, where the rows carry the same number).
+  const awaitingCount = exposure ? exposure.resolved_unverified : (counts.resolved ?? 0);
+
   const toggle = (id: string) => setSel((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; });
   const allSelected = filtered.length > 0 && filtered.every((f) => sel.has(f.id));
 
@@ -57,7 +66,7 @@ export function FindingsPage() {
   return (
     <div className="page">
       <PageHead title={t("nav.findings")} sub={t("find.sub")} actions={<>
-        <Button icon={<ShieldCheck />} variant={counts.resolved ? "primary" : undefined} onClick={() => setQ({ status: "resolved", severity: undefined, project: undefined, kev: undefined })}>{t("find.awaiting")}{counts.resolved ? ` (${counts.resolved})` : ""}</Button>
+        <Button icon={<ShieldCheck />} variant={awaitingCount > 0 ? "primary" : undefined} onClick={() => setQ({ status: "resolved", severity: undefined, project: undefined, kev: undefined })}>{t("find.awaiting")}{awaitingCount > 0 ? ` (${awaitingCount})` : ""}</Button>
       </>} />
 
       <div className="row gap-8 wrap" style={{ marginBottom: 10 }}>
