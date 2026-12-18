@@ -248,6 +248,7 @@ CREATE TABLE IF NOT EXISTS ignored_vulns (
   created_at TEXT NOT NULL,
   review_by TEXT,
   expires_at TEXT,
+  justification TEXT,
   PRIMARY KEY (project_id, vuln_id)
 );
 
@@ -420,11 +421,12 @@ fn migrate(c: &Connection) {
             }
         }
     }
-    // P2.17: ignore governance — optional review/expiry dates on the ignore
-    // decision (per project+vuln). Nullable TEXT, no default: NULL means "not
-    // set". Expiry is stored and surfaced for review only — there is no
+    // P2.17 + Diana#7: ignore governance — optional review/expiry dates and
+    // the structured CycloneDX `justification` on the ignore decision (per
+    // project+vuln). Nullable TEXT, no default: NULL means "not set".
+    // Expiry is stored and surfaced for review only — there is no
     // auto-un-ignore at expiry (enforcement is explicitly out of scope).
-    for (table, column) in [("ignored_vulns", "review_by"), ("ignored_vulns", "expires_at")] {
+    for (table, column) in [("ignored_vulns", "review_by"), ("ignored_vulns", "expires_at"), ("ignored_vulns", "justification")] {
         if !has_column(table, column) {
             if let Err(e) = c.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"), []) {
                 if !e.to_string().contains("duplicate column name") {
@@ -1141,13 +1143,14 @@ mod tests {
         let db = Db::open(&path).unwrap();
         {
             let c = db.lock();
-            let (reason, review_by, expires_at): (String, Option<String>, Option<String>) = c.query_row(
-                "SELECT reason, review_by, expires_at FROM ignored_vulns WHERE project_id = 'p1' AND vuln_id = 'RUSTSEC-2026-0543'",
+            let (reason, review_by, expires_at, justification): (String, Option<String>, Option<String>, Option<String>) = c.query_row(
+                "SELECT reason, review_by, expires_at, justification FROM ignored_vulns WHERE project_id = 'p1' AND vuln_id = 'RUSTSEC-2026-0543'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             ).unwrap();
             assert_eq!(reason, "not network-exposed", "legacy ignore row intact");
             assert_eq!((review_by.as_deref(), expires_at.as_deref()), (None, None), "governance columns start empty");
+            assert_eq!(justification, None, "the Diana#7 justification column starts empty (NULL)");
         }
         // opening the same file again is a no-op (idempotent migration)
         let db2 = Db::open(&path).unwrap();

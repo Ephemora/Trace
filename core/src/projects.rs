@@ -69,6 +69,28 @@ pub fn ensure_machine_project(db: &Db, hostname: &str) -> Result<(Project, bool)
     Ok((p, true))
 }
 
+/// H2: shared `local_path` validation for project CREATE and UPDATE.
+/// `local` projects scan a directory, `sbom` imports read one SBOM file — a
+/// missing path or a path of the wrong kind is rejected with an error that
+/// names the path, never stored silently (the scan would fail later on a
+/// missing folder / SBOM file). Other source types (git/image/machine) do
+/// not take a user-supplied `local_path` and stay unchecked.
+fn validate_project_path(source_type: &str, p: &str) -> Result<()> {
+    let path = Path::new(p);
+    match source_type {
+        "local" => {
+            if !path.exists() { return Err(anyhow!("Path does not exist: {p}")); }
+            if !path.is_dir() { return Err(anyhow!("Path is not a directory: {p}")); }
+        }
+        "sbom" => {
+            if !path.exists() { return Err(anyhow!("Path does not exist: {p}")); }
+            if !path.is_file() { return Err(anyhow!("Path is not a file: {p}")); }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub fn create_project(db: &Db, req: &NewProject) -> Result<Project> {
     let name = req.name.trim();
     if name.is_empty() {
@@ -77,9 +99,7 @@ pub fn create_project(db: &Db, req: &NewProject) -> Result<Project> {
     let source_type = if req.source_type.is_empty() { "local".into() } else { req.source_type.clone() };
     validate_source_type(&source_type)?;
     if let Some(p) = &req.local_path {
-        if source_type == "local" && !Path::new(p).exists() {
-            return Err(anyhow!("Path does not exist: {p}"));
-        }
+        validate_project_path(&source_type, p)?;
     }
     let id = new_id();
     let ts = now();
@@ -102,6 +122,16 @@ pub fn create_project(db: &Db, req: &NewProject) -> Result<Project> {
 /// normalized (callers go through `crate::exclude::normalize_exclude_patterns`
 /// so API/CLI share the same validation and errors).
 pub fn update_project(db: &Db, id: &str, name: Option<&str>, description: Option<&str>, local_path: Option<&str>, source_uri: Option<&str>, tags: Option<Vec<String>>, exclude_patterns: Option<Vec<String>>) -> Result<()> {
+    // H2: a supplied `local_path` is validated like at CREATE (existence and
+    // kind, per the project's source type) — a typo'd path must not be stored
+    // silently. The project lookup also keeps the "not found" error ahead of
+    // any write.
+    if let Some(p) = local_path {
+        let c = db.lock();
+        let source_type: Option<String> = c.query_row("SELECT source_type FROM projects WHERE id = ?1", params![id], |r| r.get(0)).optional()?;
+        let Some(source_type) = source_type else { return Err(anyhow!("project {id} not found")); };
+        validate_project_path(&source_type, p)?;
+    }
     let c = db.lock();
     let n = c.execute(
         "UPDATE projects SET name = COALESCE(?2, name), description = COALESCE(?3, description), local_path = COALESCE(?4, local_path), source_uri = COALESCE(?5, source_uri), tags = COALESCE(?6, tags), exclude_patterns = COALESCE(?7, exclude_patterns), updated_at = ?8 WHERE id = ?1",
@@ -586,6 +616,92 @@ mod tests {
         let project = create_project(&db, &req).unwrap();
         assert_eq!(project.source_type, "local");
         assert_eq!(project.kind, "repo");
+    }
+
+    /// H2: a project UPDATE must validate a supplied `local_path` like CREATE
+    /// does — a nonexistent path or a path of the wrong kind is rejected with
+    /// an error that names the path, never stored silently (the next scan
+    /// would fail on a missing folder).
+    #[test]
+    fn update_project_validates_local_path_for_local_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("trace.db")).unwrap();
+        let root = dir.path().join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let p = create_project(&db, &NewProject {
+            name: "local".into(), source_type: "local".into(),
+            local_path: Some(root.to_string_lossy().to_string()), ..Default::default()
+        }).unwrap();
+        // nonexistent path → rejected, the error names the path
+        let missing = dir.path().join("nope");
+        let err = update_project(&db, &p.id, None, None, Some(missing.to_str().unwrap()), None, None, None).unwrap_err().to_string();
+        assert!(err.contains("Path does not exist"), "unexpected error: {err}");
+        assert!(err.contains(missing.to_str().unwrap()), "error must name the path: {err}");
+        // a regular file is not a directory
+        let file = dir.path().join("file.txt");
+        std::fs::write(&file, "x").unwrap();
+        let err = update_project(&db, &p.id, None, None, Some(file.to_str().unwrap()), None, None, None).unwrap_err().to_string();
+        assert!(err.contains("not a directory"), "unexpected error: {err}");
+        assert!(err.contains(file.to_str().unwrap()), "error must name the path: {err}");
+        // a rejected update leaves the stored path untouched
+        assert_eq!(get_project(&db, &p.id).unwrap().unwrap().local_path.as_deref(), Some(root.to_string_lossy().as_ref()));
+        // an existing directory is accepted and stored
+        update_project(&db, &p.id, None, None, Some(root.to_string_lossy().as_ref()), None, None, None).unwrap();
+        assert_eq!(get_project(&db, &p.id).unwrap().unwrap().local_path.as_deref(), Some(root.to_string_lossy().as_ref()));
+    }
+
+    /// H2: SBOM projects reference one SBOM FILE as `local_path` — CREATE and
+    /// UPDATE both validate it (existence + is-a-file), with the path in the
+    /// error. A project without any path stays creatable (the scan reports
+    /// "SBOM file missing" later, as before).
+    #[test]
+    fn sbom_project_paths_are_validated_at_create_and_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("trace.db")).unwrap();
+        let sbom = dir.path().join("doc.cdx.json");
+        std::fs::write(&sbom, "{}").unwrap();
+        // nonexistent SBOM path → rejected at CREATE, error names the path
+        let missing = dir.path().join("missing.cdx.json");
+        let err = create_project(&db, &NewProject {
+            name: "sbom".into(), source_type: "sbom".into(),
+            local_path: Some(missing.to_string_lossy().to_string()), ..Default::default()
+        }).unwrap_err().to_string();
+        assert!(err.contains("Path does not exist"), "unexpected error: {err}");
+        assert!(err.contains(missing.to_str().unwrap()), "error must name the path: {err}");
+        // a directory is not an SBOM file
+        let err = create_project(&db, &NewProject {
+            name: "sbom".into(), source_type: "sbom".into(),
+            local_path: Some(dir.path().to_string_lossy().to_string()), ..Default::default()
+        }).unwrap_err().to_string();
+        assert!(err.contains("not a file"), "unexpected error: {err}");
+        // an existing SBOM file is accepted
+        let p = create_project(&db, &NewProject {
+            name: "sbom".into(), source_type: "sbom".into(),
+            local_path: Some(sbom.to_string_lossy().to_string()), ..Default::default()
+        }).unwrap();
+        // UPDATE on an sbom project validates the same way
+        let err = update_project(&db, &p.id, None, None, Some(dir.path().to_string_lossy().as_ref()), None, None, None).unwrap_err().to_string();
+        assert!(err.contains("not a file"), "unexpected error: {err}");
+        update_project(&db, &p.id, None, None, Some(sbom.to_string_lossy().as_ref()), None, None, None).unwrap();
+        assert_eq!(get_project(&db, &p.id).unwrap().unwrap().local_path.as_deref(), Some(sbom.to_string_lossy().as_ref()));
+        // no path at all stays allowed (unchanged behaviour)
+        create_project(&db, &NewProject { name: "sbom-nopath".into(), source_type: "sbom".into(), ..Default::default() }).unwrap();
+    }
+
+    /// A local project still accepts a directory at CREATE (the strengthened
+    /// check requires is_dir, not just exists).
+    #[test]
+    fn create_project_rejects_file_as_local_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("trace.db")).unwrap();
+        let file = dir.path().join("file.txt");
+        std::fs::write(&file, "x").unwrap();
+        let err = create_project(&db, &NewProject {
+            name: "local".into(), source_type: "local".into(),
+            local_path: Some(file.to_string_lossy().to_string()), ..Default::default()
+        }).unwrap_err().to_string();
+        assert!(err.contains("not a directory"), "unexpected error: {err}");
+        assert!(err.contains(file.to_str().unwrap()), "error must name the path: {err}");
     }
 
     /// WP4: exclude patterns round-trip through create and update; the stored

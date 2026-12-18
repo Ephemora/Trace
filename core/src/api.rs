@@ -1198,6 +1198,57 @@ mod tests {
         assert!(props.iter().any(|p| p["name"] == "ephemora:review-by" && p["value"] == "2027-01-31"), "review-by property: {props:?}");
         assert!(props.iter().any(|p| p["name"] == "ephemora:expires" && p["value"] == future), "expires property: {props:?}");
     }
+
+    /// Diana#7: the governance ignore accepts an optional CycloneDX
+    /// `analysis.justification` — validated against the CycloneDX 1.5
+    /// enumeration (400 otherwise, nothing written) — and the VEX export sets
+    /// `analysis.justification` when present. Note: `vulnerable_code_not_in_execute_path`
+    /// is NOT a CycloneDX value in any spec version (the equivalent is
+    /// `code_not_reachable`), so it is correctly rejected.
+    #[tokio::test]
+    async fn vex_ignore_justification_validated_and_exported() {
+        let st = test_state(None);
+        let fid = seed_finding(&st.db);
+        let pid = crate::findings::get_finding(&st.db, &fid).unwrap().unwrap().project_id;
+        // record an SBOM so the route serves at all
+        {
+            let c = st.db.lock();
+            c.execute("INSERT INTO sboms (project_id, sbom, component_count, generated_by, generated_at) VALUES (?1,'{\"bomFormat\":\"CycloneDX\"}',1,'test',?2)", rusqlite::params![pid, crate::db::now()]).unwrap();
+        }
+        let post_ignore = |body: String| {
+            let app = router(st.clone());
+            let uri = format!("/api/projects/{pid}/ignore");
+            async move {
+                app.oneshot(HttpRequest::builder().method("POST").uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body)).unwrap()).await.unwrap()
+            }
+        };
+        // invalid values are 400 and leave nothing behind
+        for bad in ["not_a_real_value", "vulnerable_code_not_in_execute_path"] {
+            let res = post_ignore(format!(r#"{{"vuln_id":"GHSA-route-test-1","justification":"{bad}"}}"#)).await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "justification {bad:?} must be rejected: not a CycloneDX 1.5 value");
+            let n: i64 = { let c = st.db.lock(); c.query_row("SELECT COUNT(*) FROM ignored_vulns", [], |r| r.get(0)).unwrap() };
+            assert_eq!(n, 0, "a rejected ignore must not write ignored_vulns");
+        }
+        // a valid CycloneDX 1.5 justification is accepted and stored
+        let res = post_ignore(r#"{"vuln_id":"GHSA-route-test-1","justification":"code_not_present"}"#.into()).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        {
+            let c = st.db.lock();
+            let j: Option<String> = c.query_row("SELECT justification FROM ignored_vulns WHERE vuln_id = 'GHSA-route-test-1'", [], |r| r.get(0)).unwrap();
+            assert_eq!(j.as_deref(), Some("code_not_present"));
+        }
+        // the VEX export carries analysis.justification and not_affected
+        let app = router(st.clone());
+        let res = app.oneshot(HttpRequest::builder().uri(format!("/api/projects/{pid}/sbom?format=vex")).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let doc: Value = serde_json::from_slice(&bytes).unwrap();
+        let v = doc["vulnerabilities"].as_array().unwrap().iter().find(|v| v["id"] == "CVE-2026-31337").expect("the finding's CVE in the VEX");
+        assert_eq!(v["analysis"]["state"], "not_affected");
+        assert_eq!(v["analysis"]["justification"], "code_not_present");
+    }
 }
 
 fn need_engine(st: &AppState) -> Result<&Engine, ApiError> {
@@ -1737,8 +1788,8 @@ async fn project_sbom(State(st): State<AppState>, Path(id): Path<String>, Query(
             // ephemora:expires properties.
             let reasons: std::collections::HashMap<String, crate::scanners::sbom::VexIgnore> = {
                 let c = st.db.lock();
-                c.prepare("SELECT vuln_id, reason, review_by, expires_at FROM ignored_vulns WHERE project_id = ?1")
-                    .and_then(|mut s| s.query_map(rusqlite::params![id], |r| Ok((r.get::<_, String>(0)?, crate::scanners::sbom::VexIgnore { reason: r.get(1)?, review_by: r.get(2)?, expires_at: r.get(3)? }))).map(|rows| rows.filter_map(|x| x.ok()).collect()))
+                c.prepare("SELECT vuln_id, reason, review_by, expires_at, justification FROM ignored_vulns WHERE project_id = ?1")
+                    .and_then(|mut s| s.query_map(rusqlite::params![id], |r| Ok((r.get::<_, String>(0)?, crate::scanners::sbom::VexIgnore { reason: r.get(1)?, review_by: r.get(2)?, expires_at: r.get(3)?, justification: r.get(4)? }))).map(|rows| rows.filter_map(|x| x.ok()).collect()))
                     .unwrap_or_default()
             };
             (format!("{}-vex.json", slug(&p.name)), serde_json::to_string_pretty(&crate::scanners::sbom::export_vex(&p, &comps, &findings, &reasons)).unwrap().into_bytes(), "application/json")
@@ -1791,6 +1842,72 @@ fn component_neighbors(c: &rusqlite::Connection, comp: &crate::models::Component
 
 #[derive(Deserialize, Default)]
 struct FixBody { version: Option<String>, apply: Option<bool> }
+
+/// Tom#5 backend: the exact version pin of `name` in a range-based manifest,
+/// if the manifest pins one (the manifests the fixers refuse to rewrite).
+/// Supported:
+/// - npm `package.json`: a plain semver spec in a dependency section is an
+///   exact pin; ranges (`^`, `~`, `*`, `latest`, `workspace:`, …) are not.
+/// - cargo `Cargo.toml`: only `=x` is an exact pin (a plain `x` is a caret
+///   range), inside [dependencies]/[dev-dependencies]/[build-dependencies].
+/// - pypi `pyproject.toml`: PEP 621 requirement strings `name==x` are exact
+///   pins (poetry-style plain specs are caret ranges).
+/// Returns the spec including its pin operator (`=x` / `==x` / plain semver).
+fn manifest_pin_spec(ecosystem: &str, fname: &str, content: &str, name: &str) -> Option<String> {
+    match (ecosystem, fname) {
+        ("npm", "package.json") => {
+            let v: serde_json::Value = serde_json::from_str(content).ok()?;
+            let exact = regex::Regex::new(r"^\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$").ok()?;
+            for section in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
+                if let Some(spec) = v.get(section).and_then(|s| s.get(name)).and_then(|s| s.as_str()) {
+                    if exact.is_match(spec) { return Some(spec.to_string()); }
+                }
+            }
+            None
+        }
+        ("cargo", "cargo.toml") => {
+            let mut in_deps = false;
+            for line in content.lines() {
+                let t = line.trim();
+                if t.starts_with('[') {
+                    in_deps = matches!(t, "[dependencies]" | "[dev-dependencies]" | "[build-dependencies]");
+                    continue;
+                }
+                if !in_deps { continue; }
+                let Some((k, val)) = t.split_once('=') else { continue };
+                if k.trim().trim_matches('"') != name { continue; }
+                let spec = val.trim().trim_matches('"').trim_matches('\'');
+                // cargo's only exact-pin syntax is "=x"; a plain spec is a caret range
+                if spec.starts_with('=') { return Some(spec.to_string()); }
+            }
+            None
+        }
+        ("pypi", "pyproject.toml") => {
+            // PEP 621 requirement strings ("name==x", extras allowed); the
+            // name is matched pypi-normalized (case/`-`/`_` insensitive).
+            let pat: String = name.to_lowercase().replace('_', "-").chars()
+                .map(|c| if c == '-' { "[-_]".to_string() } else { c.to_string() }).collect();
+            let re = regex::Regex::new(&format!(r#"(?i)["']\s*{pat}\s*==\s*([0-9][0-9A-Za-z.\-_+]*)["']"#)).ok()?;
+            let caps = re.captures(content)?;
+            Some(format!("=={}", &caps[1]))
+        }
+        _ => None,
+    }
+}
+
+/// Read the exact pin of `name` from one range-based manifest (Tom#5
+/// backend). Same containment as the fixers (M-01): a symlinked manifest or
+/// one resolving outside the canonical project root is never read.
+fn read_manifest_pin(root: &std::path::Path, manifest: &std::path::Path, ecosystem: &str, name: &str) -> Option<String> {
+    let meta = std::fs::symlink_metadata(manifest).ok()?;
+    if meta.file_type().is_symlink() { return None; }
+    let canon_root = std::fs::canonicalize(root).ok()?;
+    let canon = std::fs::canonicalize(manifest).ok()?;
+    if !canon.starts_with(&canon_root) { return None; }
+    let content = std::fs::read_to_string(&canon).ok()?;
+    let fname = manifest.file_name()?.to_str()?.to_lowercase();
+    manifest_pin_spec(ecosystem, &fname, &content, name)
+}
 
 /// POST /components/{id}/fix — compute the fix for one component.
 ///
@@ -1854,8 +1971,35 @@ async fn component_fix(State(st): State<AppState>, Path(id): Path<String>, Json(
     let apply = b.apply.unwrap_or(false);
     let mut updated_files: Vec<String> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
+    // Tom#5 backend: the range-based manifests whose exact pin of the
+    // component we can read. `find_manifests` prefers lockfiles over manifests
+    // in the same directory, so a package.json next to its lockfile is NOT in
+    // the list — the pin read must still see it, so the siblings of every
+    // returned manifest are probed for the ecosystem's range-based manifest.
+    let range_manifest_names: &[&str] = match comp.ecosystem.as_str() {
+        "npm" => &["package.json"],
+        "cargo" => &["cargo.toml"],
+        "pypi" => &["pyproject.toml"],
+        _ => &[],
+    };
+    let mut pin_candidates: Vec<std::path::PathBuf> = Vec::new();
     if let Some(root) = &root {
-        for m in crate::scan::find_manifests(root) {
+        let manifests = crate::scan::find_manifests(root);
+        for m in &manifests {
+            pin_candidates.push(m.clone());
+            if let Some(dir) = m.parent() {
+                if let Ok(rd) = std::fs::read_dir(dir) {
+                    for e in rd.flatten() {
+                        let fname = e.file_name().to_string_lossy().to_lowercase();
+                        if range_manifest_names.contains(&fname.as_str()) {
+                            let p = e.path();
+                            if !pin_candidates.contains(&p) { pin_candidates.push(p); }
+                        }
+                    }
+                }
+            }
+        }
+        for m in manifests {
             let res = if apply {
                 crate::fixers::apply_fix(root, &m, &comp.ecosystem, &comp.name, comp.purl.as_deref(), &version)
             } else {
@@ -1879,7 +2023,28 @@ async fn component_fix(State(st): State<AppState>, Path(id): Path<String>, Json(
         "go" => format!("go get {}@{}", comp.name, version),
         _ => format!("Update {} to {}", comp.name, version),
     };
-    ok(json!({"version": version, "updated_files": updated_files, "skipped": skipped, "command": command, "manual": updated_files.is_empty(), "dry_run": !apply, "applied": apply}))
+    // Tom#5 backend: the explicit pin verdict. `manifest_pins` lists every
+    // exact pin of the component found in a range-based manifest of its
+    // ecosystem (path + spec as written); `manifest_pins_old_version` is true
+    // when one of them pins the INSTALLED (old) version — the next package
+    // manager run would reinstall it and silently revert the fix. A range
+    // spec or a pin already at the target version is not "the old version".
+    let mut manifest_pins: Vec<Value> = Vec::new();
+    if let Some(root) = &root {
+        for m in &pin_candidates {
+            if let Some(spec) = read_manifest_pin(root, m, &comp.ecosystem, &comp.name) {
+                manifest_pins.push(json!({"path": m.to_string_lossy().to_string(), "spec": spec}));
+            }
+        }
+    }
+    let pin_version = |spec: &str| spec.trim().trim_start_matches('=').trim().to_string();
+    let installed = comp.version.clone().unwrap_or_default();
+    let manifest_pins_old_version = {
+        let inst = installed.trim();
+        !inst.is_empty() && version.trim() != inst
+            && manifest_pins.iter().any(|p| p["spec"].as_str().map(|s| pin_version(s) == inst).unwrap_or(false))
+    };
+    ok(json!({"version": version, "updated_files": updated_files, "skipped": skipped, "command": command, "manual": updated_files.is_empty(), "dry_run": !apply, "applied": apply, "manifest_pins_old_version": manifest_pins_old_version, "manifest_pins": manifest_pins}))
 }
 
 // ---------------- findings ----------------
@@ -2299,6 +2464,22 @@ async fn project_verification(State(st): State<AppState>, Path(id): Path<String>
     ok(json!({"items": out}))
 }
 
+/// Diana#7: the CycloneDX 1.5 `analysis.justification` enumeration — the only
+/// values a conformant VEX may carry. (The often-quoted
+/// `vulnerable_code_not_in_execute_path` is NOT a CycloneDX value in any
+/// spec version; the equivalent is `code_not_reachable`.)
+pub const VEX_JUSTIFICATION_VALUES: &[&str] = &[
+    "code_not_present",
+    "code_not_reachable",
+    "requires_configuration",
+    "requires_dependency",
+    "requires_environment",
+    "protected_by_compiler",
+    "protected_at_runtime",
+    "protected_at_perimeter",
+    "protected_by_mitigating_control",
+];
+
 #[derive(Deserialize)]
 struct IgnoreBody {
     vuln_id: String,
@@ -2309,6 +2490,10 @@ struct IgnoreBody {
     /// P2.17 governance: optional expiry date, ISO date, must be in the future.
     #[serde(default)]
     expires_at: Option<String>,
+    /// Diana#7: optional CycloneDX `analysis.justification` enum value
+    /// (validated against the CycloneDX 1.5 enumeration, 400 otherwise).
+    #[serde(default)]
+    justification: Option<String>,
 }
 
 /// Validate one governance date of the ignore body: exactly `YYYY-MM-DD` and a
@@ -2334,13 +2519,23 @@ async fn project_ignore(State(st): State<AppState>, Path(id): Path<String>, Json
     // rejected ignore must leave ignored_vulns, findings and the event log untouched.
     if let Some(v) = &b.review_by { validate_ignore_date(v, "review_by", false)?; }
     if let Some(v) = &b.expires_at { validate_ignore_date(v, "expires_at", true)?; }
+    // Diana#7: the optional CycloneDX justification is validated against the
+    // CycloneDX 1.5 enumeration before anything is written — a rejected
+    // ignore leaves ignored_vulns, findings and the event log untouched.
+    // Blank means "not set" (stored NULL), exactly like an empty reason.
+    let justification = b.justification.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(j) = justification {
+        if !VEX_JUSTIFICATION_VALUES.contains(&j) {
+            return Err(ApiError(StatusCode::BAD_REQUEST, format!("invalid justification {j:?}: allowed CycloneDX 1.5 values: {}", VEX_JUSTIFICATION_VALUES.join(", "))));
+        }
+    }
     // S17: the ignore decision becomes part of the finding's audit trail — one
     // `ignored` event per matched finding, with the reason (and the governance
     // dates when set). Everything runs in one transaction so the ignored_vulns
     // row, the finding statuses and the events cannot end up half-applied.
     let n = st.db.tx(|tx| {
-        tx.execute("INSERT OR REPLACE INTO ignored_vulns (project_id, vuln_id, reason, created_at, review_by, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            rusqlite::params![id, b.vuln_id, b.reason, crate::db::now(), b.review_by, b.expires_at])?;
+        tx.execute("INSERT OR REPLACE INTO ignored_vulns (project_id, vuln_id, reason, created_at, review_by, expires_at, justification) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![id, b.vuln_id, b.reason, crate::db::now(), b.review_by, b.expires_at, justification])?;
         let mut stmt = tx.prepare("SELECT id FROM findings WHERE project_id = ?1 AND (vuln_id = ?2 OR cve_id = ?2)")?;
         let ids: Vec<String> = stmt.query_map(rusqlite::params![id, b.vuln_id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
@@ -2598,6 +2793,63 @@ mod fix_route_tests {
         let (code, body) = post_fix(app, &comp, "{}").await;
         assert_eq!(code, StatusCode::OK, "{body}");
         assert_eq!(body["version"], json!("4.17.21"), "target must cover every finding, not the stale union-min 4.17.20: {body}");
+    }
+
+    /// Tom#5 backend: the preview reads range-based manifests and reports an
+    /// explicit pin verdict — `manifest_pins_old_version` plus the pinned
+    /// specs in `manifest_pins` — instead of the UI deriving the warning from
+    /// `skipped` hints. A package.json next to its lockfile is exactly the
+    /// case `find_manifests` filters out, so the pin read must see it.
+    #[tokio::test]
+    async fn fix_preview_reports_manifest_pin_of_old_version() {
+        let st = test_state(None);
+        let (comp, dir) = seed(&st.db, true, true); // lockfile @4.17.20, fix target 4.17.21
+        // package.json pins lodash EXACTLY at the old installed version
+        std::fs::write(dir.path().join("package.json"), r#"{"name":"app","dependencies":{"lodash":"4.17.20"}}"#).unwrap();
+        let app = router(st);
+        let (code, body) = post_fix(app, &comp, "{}").await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["manifest_pins_old_version"], json!(true), "package.json pins the old version: {body}");
+        let pins = body["manifest_pins"].as_array().expect("manifest_pins array");
+        assert!(pins.iter().any(|p| p["spec"] == "4.17.20" && p["path"].as_str().unwrap_or("").ends_with("package.json")), "pin must name the file and spec: {body}");
+    }
+
+    /// Tom#5 backend: a range spec is NOT an exact pin (no warning), and an
+    /// exact pin already at the TARGET version is not "the old version".
+    #[tokio::test]
+    async fn fix_preview_manifest_pin_false_for_range_or_fixed_pin() {
+        let st = test_state(None);
+        let (comp, dir) = seed(&st.db, true, true);
+        let app = router(st);
+        // range spec — npm would resolve within it, not pinned
+        std::fs::write(dir.path().join("package.json"), r#"{"name":"app","dependencies":{"lodash":"^4.17.20"}}"#).unwrap();
+        let (code, body) = post_fix(app.clone(), &comp, "{}").await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["manifest_pins_old_version"], json!(false), "{body}");
+        assert_eq!(body["manifest_pins"], json!([]), "{body}");
+        // exact pin already at the target version — the manifest is fixed
+        std::fs::write(dir.path().join("package.json"), r#"{"name":"app","dependencies":{"lodash":"4.17.21"}}"#).unwrap();
+        let (code, body) = post_fix(app, &comp, "{}").await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["manifest_pins_old_version"], json!(false), "{body}");
+        let pins = body["manifest_pins"].as_array().expect("manifest_pins array");
+        assert!(pins.iter().any(|p| p["spec"] == "4.17.21"), "the pin is still reported, just not as the old one: {body}");
+    }
+
+    /// Tom#5 backend parsing units: cargo's only exact-pin syntax is "=x"
+    /// (a plain "x" is a caret range), pypi's PEP 621 exact pin is "name==x".
+    #[test]
+    fn manifest_pin_parsing_cargo_and_pypi() {
+        let cargo = "[package]\nname = \"app\"\n\n[dependencies]\nserde = \"1.0\"\nlodash = \"=4.17.20\"\n";
+        assert_eq!(manifest_pin_spec("cargo", "cargo.toml", cargo, "lodash").as_deref(), Some("=4.17.20"));
+        assert_eq!(manifest_pin_spec("cargo", "cargo.toml", cargo, "serde"), None, "a plain cargo spec is a caret range, not an exact pin");
+        let pypi = "[project]\ndependencies = [\"requests>=2.0\", \"lodash==4.17.20\"]\n";
+        assert_eq!(manifest_pin_spec("pypi", "pyproject.toml", pypi, "lodash").as_deref(), Some("==4.17.20"));
+        assert_eq!(manifest_pin_spec("pypi", "pyproject.toml", pypi, "requests"), None);
+        // npm: plain semver is an exact pin, ranges are not
+        let npm = r#"{"dependencies":{"lodash":"4.17.20","other":"^1.0.0"}}"#;
+        assert_eq!(manifest_pin_spec("npm", "package.json", npm, "lodash").as_deref(), Some("4.17.20"));
+        assert_eq!(manifest_pin_spec("npm", "package.json", npm, "other"), None);
     }
 
     /// B9: preview manual hints are scoped to the component's ecosystem — a
