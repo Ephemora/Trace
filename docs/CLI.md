@@ -38,7 +38,7 @@ The list commands print a header line and a one-line legend under the table, so 
 ```bash
 trace feed sources                       # sources, interval, last run, state — "entries stored" = locally kept feed entries, not the per-run fetch count
 trace feed sync [SOURCE]                 # sync one source now (or all): nvd, cisa_kev, epss, osv, github_advisories, nvd_keyword, exploit_intel, patch_updates — an unknown source fails with exit 1
-trace feed list [--kind K] [--severity S] [--source S] [--product P] [--since 24h|7d|30d|90d|ISO] [--unread] [--affected] [--q TEXT] [--limit N] [--json]
+trace feed list [--kind K] [--severity S[,S…]] [--source S] [--product P] [--since 24h|7d|30d|90d|ISO] [--unread] [--affected] [--q TEXT] [--limit N] [--json]
 trace feed show <ID> [--post] [--json]   # one entry with X-post text
 trace feed read [CVE] | --all            # mark entries read
 ```
@@ -47,6 +47,12 @@ trace feed read [CVE] | --all            # mark entries read
 `2026-01-31T12:00:00Z`, or `2026-01-31` for UTC midnight). Invalid values
 fail with a usage error (exit 2) listing the allowed forms instead of
 silently ignoring the filter.
+
+`--severity` accepts the stored severity values `critical`, `high`, `medium`,
+`low`, `unknown` (plus `all` = no severity filter) as a single value or a
+comma-separated OR list (`--severity critical,high`). Unknown values fail
+with a usage error (exit 2) that lists the allowed values instead of
+silently returning no entries.
 
 ## Vulnerabilities
 
@@ -72,7 +78,7 @@ trace project remove <ID>
 
 `project scan` resolves the project source (local folder, git clone/update, image pull, SBOM file), runs enabled scanners and the built-in engine, updates the component inventory, correlates findings, resolves findings that are no longer reported, verifies fixes against recorded evidence and prints a summary. The summary explains itself: `Scan partial · N engine(s) degraded (see warning)` ties the status to the stderr warning with the same engine count; `M engine matches → K open findings (dedup: one per component × advisory — multi-engine reports merged)` shows how the per-engine match counts relate to the findings total (several scanners reporting the same vulnerability for the same component are ONE finding); and when the manifest parser had to skip manifests, a note spells out what `skipped` means (typically no pinned versions: a manifest whose lockfile is missing, e.g. package.json without package-lock.json, or a file that failed to parse).
 
-`project exclude` shows, replaces or clears the project's scan exclude patterns. `--set` takes the new patterns — space-separated in one flag (`--set examples 'examples/**'`) or by repeating the flag — and **replaces** the whole list; `--clear` removes all patterns; without either flag the current patterns are printed. A pattern is a directory/file name or glob taken out of every scan of this project — e.g. `examples`, `examples/**`, `*.spec.js` (also accepted by `project add --exclude`). Changes take effect on the next scan of the project.
+`project exclude` shows, replaces or clears the project's scan exclude patterns. `--set` takes the new patterns — space-separated in one flag (`--set examples 'examples/**'`) or by repeating the flag — and **replaces** the whole list; `--clear` removes all patterns; without either flag the current patterns are printed. A pattern is a directory/file name or glob taken out of every scan of this project — e.g. `examples`, `examples/**`, `*.spec.js` (also accepted by `project add --exclude`). Changes take effect on the next scan of the project. The project ID may be abbreviated to a unique prefix, same rule as the other project commands; an ambiguous or unknown ID fails without changing anything.
 
 `project history` lists the last 100 scan runs — all projects when no ID is given, otherwise one project by positional `<ID>` or `--project ID` (passing both is a usage error). Project IDs may be abbreviated to a unique prefix, same rule as the finding commands; an unknown ID fails with exit 1.
 
