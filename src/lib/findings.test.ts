@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { totalOpenFindings, unknownOpenCount } from "./findings";
+import { findingsCountBases, hasFixAvailable, sortFindings, totalOpenFindings, unknownOpenCount } from "./findings";
 
 describe("unknownOpenCount", () => {
   it("returns the RUSTSEC-style unknown findings hidden between open total and named buckets", () => {
@@ -44,5 +44,85 @@ describe("totalOpenFindings", () => {
 
   it("is positive for a project with only unknown findings", () => {
     expect(totalOpenFindings(4, 0, 0, 0, 0)).toBe(4);
+  });
+});
+
+describe("findingsCountBases", () => {
+  it("names the tester's dataset: 35 open, 7 awaiting, 42 total", () => {
+    // Dana's example: card chip "35 open · 7 awaiting", tab counter 42.
+    const b = findingsCountBases(35, 7);
+    expect(b).toEqual({ open: 35, awaiting: 7, total: 42 });
+  });
+
+  it("open is open_findings (open AND in_progress, including unknown severity)", () => {
+    // exposure.rs:83 counts status IN ('open','in_progress') — the helper must
+    // not split these apart and must not drop unknown-severity findings.
+    expect(findingsCountBases(35, 0).open).toBe(35);
+  });
+
+  it("awaiting is resolved_findings / exposure.resolved_unverified", () => {
+    expect(findingsCountBases(0, 7).awaiting).toBe(7);
+  });
+
+  it("total is what the project Findings tab counts (open + awaiting)", () => {
+    expect(findingsCountBases(35, 7).total).toBe(42);
+    // verified/ignored findings are in NEITHER base — they never enter total.
+    expect(findingsCountBases(3, 2).total).toBe(5);
+  });
+
+  it("clamps negative inputs defensively (counter drift must not show negative bases)", () => {
+    expect(findingsCountBases(-1, -5)).toEqual({ open: 0, awaiting: 0, total: 0 });
+  });
+});
+
+describe("hasFixAvailable", () => {
+  it("is true when a concrete fix version exists", () => {
+    expect(hasFixAvailable({ fix_versions: ["1.2.3"] })).toBe(true);
+    expect(hasFixAvailable({ fix_versions: ["*", "1.2.3"] })).toBe(true);
+  });
+
+  it("mirrors the table: the '*' wildcard and empty strings are NOT a fix", () => {
+    // The Fix column renders "*" and "" as "no fix" — the filter must agree.
+    expect(hasFixAvailable({ fix_versions: ["*"] })).toBe(false);
+    expect(hasFixAvailable({ fix_versions: [""] })).toBe(false);
+    expect(hasFixAvailable({ fix_versions: [] })).toBe(false);
+  });
+});
+
+describe("sortFindings", () => {
+  const f = (id: string, over: Partial<{ severity: string; score: number | null; epss: number | null; kev: boolean }> = {}) => ({
+    id, severity: "medium", score: null, epss: null, kev: false, ...over,
+  });
+
+  it("keeps the historical default order: severity → score → KEV", () => {
+    const rows = [f("a", { severity: "low" }), f("b", { severity: "critical" }), f("c", { severity: "high", score: 9 }), f("d", { severity: "high", score: 7, kev: true })];
+    expect(sortFindings(rows).map((r) => r.id)).toEqual(["b", "c", "d", "a"]);
+  });
+
+  it("sorts by EPSS descending with unknown (null) last", () => {
+    const rows = [f("a", { epss: 0.1 }), f("b", { epss: null }), f("c", { epss: 0.9 }), f("d", { epss: 0.1, severity: "critical" })];
+    expect(sortFindings(rows, "epss").map((r) => r.id)).toEqual(["c", "d", "a", "b"]);
+  });
+
+  it("sorts by score descending with unknown (null) last", () => {
+    const rows = [f("a", { score: 5 }), f("b", { score: null }), f("c", { score: 9.8 })];
+    expect(sortFindings(rows, "score").map((r) => r.id)).toEqual(["c", "a", "b"]);
+  });
+
+  it("breaks ties deterministically on id — same input, same output", () => {
+    const rows = [f("z", { severity: "high" }), f("a", { severity: "high" }), f("m", { severity: "high" })];
+    expect(sortFindings(rows).map((r) => r.id)).toEqual(["a", "m", "z"]);
+    expect(sortFindings(rows).map((r) => r.id)).toEqual(sortFindings(rows).map((r) => r.id));
+  });
+
+  it("does not mutate the input array", () => {
+    const rows = [f("b"), f("a")];
+    sortFindings(rows, "epss");
+    expect(rows.map((r) => r.id)).toEqual(["b", "a"]);
+  });
+
+  it("is stable for equal keys and never flips rows", () => {
+    const rows = [f("a", { epss: 0.5, severity: "low" }), f("b", { epss: 0.5, severity: "low" })];
+    expect(sortFindings(rows, "epss").map((r) => r.id)).toEqual(["a", "b"]);
   });
 });

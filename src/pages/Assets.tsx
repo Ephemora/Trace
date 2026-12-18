@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, ArrowUpRight, Box, CalendarClock, Check, Container, Download, FileCode2, FolderKanban, FolderOpen, GitBranch, Layers, Loader2, Monitor, Pencil as Edit, Play, Plus, RefreshCw, ShieldAlert, Trash2, Upload } from "lucide-react";
 import { api, downloadUrl, pickPath } from "../lib/api";
-import { totalOpenFindings, unknownOpenCount } from "../lib/findings";
+import { findingsCountBases, totalOpenFindings, unknownOpenCount } from "../lib/findings";
 import { cls, dayStamp, duration, ecosystemLabel, relativeTime, sev, trunc } from "../lib/format";
 import { useI18n, type MessageKey } from "../lib/i18n";
 import { navigate, useQueryState } from "../lib/router";
@@ -13,6 +13,34 @@ import { GraphView } from "./GraphView";
 const SOURCE_ICON: Record<string, React.ReactNode> = { local: <FolderOpen size={15} />, machine: <Monitor size={15} />, git: <GitBranch size={15} />, image: <Container size={15} />, sbom: <FileCode2 size={15} /> };
 const SRC_KEYS: Record<string, MessageKey> = { local: "assets.srcLocal", machine: "assets.srcMachine", git: "assets.srcGit", image: "assets.srcImage", sbom: "assets.srcSbom" };
 const srcKey = (st: string): MessageKey => SRC_KEYS[st] ?? "assets.srcLocal";
+
+// S13: scan-run and engine-outcome statuses were rendered as raw values ("ok", "partial",
+// "not-installed", …). These maps translate every status the engine writes
+// (core/src/scan.rs: run = running|ok|partial|error|failed, EngineOutcome = ok|partial|
+// error|unavailable|not-installed|skipped|disabled). An unknown future value falls back
+// to the raw string instead of a wrong label.
+const RUN_STATUS_KEYS: Record<string, MessageKey> = {
+  ok: "assets.scanned",
+  running: "assets.scanRunning",
+  partial: "scanSt.partial",
+  error: "assets.scanFailed",
+  failed: "scanSt.failed",
+};
+const ENGINE_STATUS_KEYS: Record<string, MessageKey> = {
+  ok: "engSt.ok",
+  partial: "engSt.partial",
+  error: "engSt.error",
+  unavailable: "engSt.unavailable",
+  "not-installed": "engSt.not-installed",
+  skipped: "engSt.skipped",
+  disabled: "engSt.disabled",
+};
+/** Label for a scan-run status; unknown values pass through untranslated (never a wrong claim). */
+const runStatusLabel = (t: (k: MessageKey) => string, st: string): string => (RUN_STATUS_KEYS[st] ? t(RUN_STATUS_KEYS[st]) : st);
+/** Chip tone for a scan-run status: running/partial amber, ok green, everything else red. */
+const runStatusTone = (st: string): "green" | "amber" | "red" => (st === "ok" ? "green" : st === "running" || st === "partial" ? "amber" : "red");
+/** Label for an engine-outcome status; unknown values pass through untranslated. */
+const engineStatusLabel = (t: (k: MessageKey) => string, st: string): string => (ENGINE_STATUS_KEYS[st] ? t(ENGINE_STATUS_KEYS[st]) : st);
 
 export function AssetsPage() {
   const { t } = useI18n();
@@ -53,6 +81,9 @@ function ProjectCard({ p }: { p: Project }) {
   // "no open findings".
   const unknownFindings = unknownOpenCount(p.open_findings, p.critical_findings, p.high_findings, p.medium_findings, p.low_findings);
   const total = totalOpenFindings(p.open_findings, p.critical_findings, p.high_findings, p.medium_findings, p.low_findings);
+  // S12: labeled counting bases — "open" is open_findings, "awaiting" is resolved_findings
+  // (resolved, not yet verified). Same vocabulary as the Findings page and the tab line.
+  const bases = findingsCountBases(p.open_findings, p.resolved_findings);
   return (
     <button className="proj-card" onClick={() => navigate(`/assets/${p.id}`)}>
       <div className="row top">
@@ -63,12 +94,15 @@ function ProjectCard({ p }: { p: Project }) {
             <span className="pc-path ellipsis" title={p.local_path ?? p.source_uri ?? ""}>{p.local_path ?? p.source_uri ?? t(srcKey(p.source_type))}</span>
           </span>
         </span>
-        {p.last_scan_status ? <Chip tone={p.last_scan_status === "ok" ? "green" : p.last_scan_status === "error" ? "red" : "amber"}>{p.last_scan_status === "ok" ? t("assets.scanned") : p.last_scan_status === "error" ? t("assets.scanFailed") : t("assets.scanRunning")}</Chip> : <Chip outline>{t("assets.notScanned")}</Chip>}
+        {p.last_scan_status ? <Chip tone={runStatusTone(p.last_scan_status)}>{runStatusLabel(t, p.last_scan_status)}</Chip> : <Chip outline>{t("assets.notScanned")}</Chip>}
       </div>
       <div className="pc-stats">
         <span><b>{p.components}</b> {t("w.components")}</span>
         {total > 0 ? (
           <>
+            {/* S12: the card total is labeled "open" so it reads as a counting base,
+                not as a bare sum ("35 open · 7 awaiting"). */}
+            <span style={{ fontWeight: 600 }}>{t("find.basesOpen", { n: bases.open })}</span>
             {p.critical_findings > 0 ? <span className="red">{t("exp.barCritical", { n: p.critical_findings })}</span> : null}
             {p.high_findings > 0 ? <span>{t("exp.barHigh", { n: p.high_findings })}</span> : null}
             {p.medium_findings > 0 ? <span>{t("exp.barMedium", { n: p.medium_findings })}</span> : null}
@@ -76,7 +110,7 @@ function ProjectCard({ p }: { p: Project }) {
             {unknownFindings > 0 ? <span className="faint">{t("exp.barUnknown", { n: unknownFindings })}</span> : null}
           </>
         ) : <span>{p.last_scan_at ? t("assets.noOpenFindings") : t("assets.notScannedYet")}</span>}
-        {p.resolved_findings > 0 ? <span className="muted">{t("assets.nResolved", { n: p.resolved_findings, s: "" })}</span> : null}
+        {bases.awaiting > 0 ? <span className="muted">{t("find.basesAwaiting", { n: bases.awaiting })}</span> : null}
         {p.outdated_components > 0 ? <span className="amber">{t("assets.nOutdated", { n: p.outdated_components, s: "" })}</span> : null}
       </div>
       <div className="row gap-8 faint" style={{ fontSize: 12 }}>
@@ -323,6 +357,14 @@ export function ProjectPage({ id }: { id: string }) {
         { value: "scans", label: t("assets.tabScans"), count: runs.length },
         { value: "sbom", label: "SBOM" },
       ]} />
+      {/* S12: the findings tab counter (open + awaiting) is a sum of two bases — say so
+          right under the label instead of leaving "42" unexplained. Same vocabulary as
+          the project cards and the Findings page. */}
+      {tab === "findings" ? (
+        <div className="muted" style={{ fontSize: 12, margin: "-8px 0 12px" }}>
+          {t("find.basesTotalLine", findingsCountBases(p.open_findings, p.resolved_findings))}
+        </div>
+      ) : null}
 
       {tab === "findings" ? <ProjectFindings project={p} findings={findings} verif={verif} loading={loading} onScan={startScan} scanning={scanning || scanActive} /> : null}
       {tab === "components" ? <ProjectComponents projectId={id} components={components} /> : null}
@@ -525,7 +567,8 @@ function ScanHistory({ runs }: { runs: ScanRun[] }) {
       {runs.map((r, i) => (
         <div key={r.id} style={{ borderBottom: i === runs.length - 1 ? 0 : "1px solid var(--rule)", padding: "12px 16px" }}>
           <div className="row gap-8 wrap">
-            <Chip tone={r.status === "ok" ? "green" : r.status === "running" ? "amber" : "red"}>{r.status}</Chip>
+            {/* S13: translated run status (was the raw "ok"/"partial"/… value). */}
+            <Chip tone={runStatusTone(r.status)}>{runStatusLabel(t, r.status)}</Chip>
             <span style={{ fontWeight: 600, fontSize: 13.5 }}>{r.trigger === "manual" ? t("assets.trigManual") : r.trigger === "verify" ? t("assets.trigVerify") : r.trigger === "schedule" ? t("assets.trigSchedule") : r.trigger === "initial" ? t("assets.trigInitial") : r.trigger === "cli" ? t("assets.trigCli") : r.trigger}</span>
             <span className="muted" style={{ fontSize: 12.5 }} title={new Date(r.started_at).toLocaleString()}>{dayStamp(r.started_at)} · {duration(r.duration_ms)}</span>
             <div className="grow" />
@@ -544,7 +587,9 @@ function ScanHistory({ runs }: { runs: ScanRun[] }) {
               {r.engines.map((e, j) => (
                 <span key={j} className="row gap-6 chip outline" title={e.detail} style={{ height: 22 }}>
                   <span className={cls("health-dot", e.status === "ok" ? "ok" : e.status === "skipped" || e.status === "disabled" ? "idle" : "warn")} />
-                  {e.engine}{e.version ? ` ${e.version}` : ""} · {e.status === "ok" ? `${e.findings} ${t("w.findings")}` : e.status}{e.duration_ms ? ` · ${duration(e.duration_ms)}` : ""}
+                  {/* S13: translated engine status (was the raw "skipped"/"not-installed"/… value);
+                      "ok" keeps showing the findings count, like before. */}
+                  {e.engine}{e.version ? ` ${e.version}` : ""} · {e.status === "ok" ? `${e.findings} ${t("w.findings")}` : engineStatusLabel(t, e.status)}{e.duration_ms ? ` · ${duration(e.duration_ms)}` : ""}
                 </span>
               ))}
             </div>

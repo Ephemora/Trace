@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
-import { ArrowRight, CheckCircle2, Filter, Flame, ListFilter, Loader2, Plus, RefreshCw, Search, ShieldCheck, X } from "lucide-react";
+import { ArrowRight, CheckCircle2, Filter, Flame, ListFilter, Loader2, Plus, RefreshCw, Search, ShieldCheck, Wrench, X } from "lucide-react";
 import { api } from "../lib/api";
-import { cls, ecosystemLabel, PRIORITY_LABEL, priorityLabel, relativeTime, sev, trunc } from "../lib/format";
+import { findingsCountBases, hasFixAvailable, sortFindings, type FindingsSort } from "../lib/findings";
+import { cls, ecosystemLabel, pct, PRIORITY_LABEL, priorityLabel, relativeTime, trunc } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { Link, navigate, useQueryState } from "../lib/router";
 import { useAsync, useStore } from "../lib/store";
-import type { Finding } from "../lib/types";
 import { Button, Chip, EcoChip, Empty, ErrorState, KevTag, Modal, PageHead, Score, Segmented, SeverityBadge, Skeleton, StatusPill } from "../components/ui";
+
+/** Header button of a sortable column (P2.12) — visually a table header, focusable button. */
+const TH_SORT_BTN: React.CSSProperties = { background: "none", border: 0, padding: 0, font: "inherit", color: "inherit", cursor: "pointer", textAlign: "inherit" };
 
 export function FindingsPage() {
   const { t } = useI18n();
@@ -17,6 +20,10 @@ export function FindingsPage() {
   const severity = q.severity ?? "";
   const project = q.project ?? "";
   const kev = q.kev === "1";
+  // P2.12: client-side "Fix available" filter + sort — same URL convention as the graph
+  // filters (gkev/gfix in src/lib/graph/filters.ts): boolean = "1", absent = default.
+  const fix = q.fix === "1";
+  const sort: FindingsSort | undefined = q.sort === "epss" || q.sort === "score" ? q.sort : undefined;
   const unassigned = q.unassigned === "1";
   const prio = q.priority ?? "";
   const text = q.q ?? "";
@@ -26,15 +33,16 @@ export function FindingsPage() {
 
   useEffect(() => { setSearch(text); }, [text]);
   useEffect(() => { const tm = window.setTimeout(() => { if (search !== text) setQ({ q: search || undefined }); }, 250); return () => clearTimeout(tm); }, [search]); // eslint-disable-line
-  useEffect(() => { setSel(new Set()); }, [status, severity, project, kev, unassigned, prio, text]);
+  useEffect(() => { setSel(new Set()); }, [status, severity, project, kev, fix, unassigned, prio, text]);
 
   const { data, loading, error, reload } = useAsync(() => api.findings({ status, severity: severity || undefined, project_id: project || undefined, kev: kev ? "true" : undefined, unassigned: unassigned ? "true" : undefined, q: text || undefined }), [status, severity, project, kev, unassigned, text]);
   const filtered = useMemo(() => {
     let rows = data ?? [];
     if (prio) rows = rows.filter((f) => f.priority === prio);
-    const order = { critical: 4, high: 3, medium: 2, low: 1, unknown: 0 } as Record<string, number>;
-    return rows.slice().sort((a, b) => order[sev(b.severity)] - order[sev(a.severity)] || (b.score ?? 0) - (a.score ?? 0) || (b.kev ? 1 : 0) - (a.kev ? 1 : 0));
-  }, [data, prio]);
+    if (fix) rows = rows.filter(hasFixAvailable);
+    // Deterministic client sort (severity → score → KEV by default; epss/score selectable).
+    return sortFindings(rows, sort);
+  }, [data, prio, fix, sort]);
 
   const counts = useMemo(() => {
     const c: Record<string, number> = {};
@@ -51,11 +59,16 @@ export function FindingsPage() {
   // the resolved tab is already open, where the rows carry the same number).
   const awaitingCount = exposure ? exposure.resolved_unverified : (counts.resolved ?? 0);
 
+  // S12: labeled counting bases for the global list — open = exposure.open_findings
+  // (status open/in_progress, the default tab), awaiting = resolved_unverified,
+  // total = their sum. Same helper and vocabulary as the project cards and tab line.
+  const bases = exposure ? findingsCountBases(exposure.open_findings, exposure.resolved_unverified) : null;
+
   const toggle = (id: string) => setSel((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; });
   const allSelected = filtered.length > 0 && filtered.every((f) => sel.has(f.id));
 
-  const filtersOn = [severity, project, kev ? "1" : "", unassigned ? "1" : "", prio, text].filter(Boolean).length;
-  const clearFilters = () => { setSearch(""); setQ({ severity: undefined, project: undefined, kev: undefined, unassigned: undefined, priority: undefined, q: undefined }); };
+  const filtersOn = [severity, project, kev ? "1" : "", fix ? "1" : "", unassigned ? "1" : "", prio, text].filter(Boolean).length;
+  const clearFilters = () => { setSearch(""); setQ({ severity: undefined, project: undefined, kev: undefined, fix: undefined, sort: undefined, unassigned: undefined, priority: undefined, q: undefined }); };
 
   // A scan of the filtered project is running right now (engine active task "scan:{projectId}",
   // same key Shell.tsx reads from status.active). While it runs, an empty result would claim
@@ -66,11 +79,11 @@ export function FindingsPage() {
   return (
     <div className="page">
       <PageHead title={t("nav.findings")} sub={t("find.sub")} actions={<>
-        <Button icon={<ShieldCheck />} variant={awaitingCount > 0 ? "primary" : undefined} onClick={() => setQ({ status: "resolved", severity: undefined, project: undefined, kev: undefined })}>{t("find.awaiting")}{awaitingCount > 0 ? ` (${awaitingCount})` : ""}</Button>
+        <Button icon={<ShieldCheck />} variant={awaitingCount > 0 ? "primary" : undefined} onClick={() => setQ({ status: "resolved", severity: undefined, project: undefined, kev: undefined, fix: undefined })} title={bases ? t("find.basesTotalLine", bases) : undefined}>{t("find.awaiting")}{awaitingCount > 0 ? ` (${awaitingCount})` : ""}</Button>
       </>} />
 
       <div className="row gap-8 wrap" style={{ marginBottom: 10 }}>
-        <Segmented value={status} onChange={(v) => setQ({ status: v, severity: undefined, project: undefined, kev: undefined, unassigned: undefined, priority: undefined })} options={[
+        <Segmented value={status} onChange={(v) => setQ({ status: v, severity: undefined, project: undefined, kev: undefined, fix: undefined, unassigned: undefined, priority: undefined })} options={[
           { value: "open,in_progress", label: t("st.open") }, { value: "resolved", label: t("find.awaiting") }, { value: "verified", label: t("st.verified") }, { value: "ignored", label: t("st.ignored") }, { value: "all", label: t("find.segAll") },
         ]} />
         <div className="grow" />
@@ -79,6 +92,8 @@ export function FindingsPage() {
         <select className="select sm" value={project} onChange={(e) => setQ({ project: e.target.value || undefined })} aria-label={t("find.ariaProject")}><option value="">{t("find.allProjects")}</option>{(projects ?? []).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</select>
         <select className="select sm" value={prio} onChange={(e) => setQ({ priority: e.target.value || undefined })} aria-label={t("find.ariaPriority")}><option value="">{t("find.anyPriority")}</option>{Object.keys(PRIORITY_LABEL).map((k) => <option key={k} value={k}>{priorityLabel(k)}</option>)}</select>
         <button className={cls("btn sm", kev && "primary")} onClick={() => setQ({ kev: kev ? undefined : "1" })} title={t("find.kevTitle")}><Flame size={13} />{t("find.kevOnly")}</button>
+        {/* P2.12: "Fix available" — client-side filter over the loaded rows, combinable with KEV. */}
+        <button className={cls("btn sm", fix && "primary")} onClick={() => setQ({ fix: fix ? undefined : "1" })} title={t("find.fixAvailTitle")}><Wrench size={13} />{t("find.fixAvail")}</button>
         <button className={cls("btn sm", unassigned && "primary")} onClick={() => setQ({ unassigned: unassigned ? undefined : "1" })} title={t("find.noTaskTitle")}>{t("find.noTask")}</button>
         {filtersOn > 0 ? <button className="btn sm ghost" onClick={clearFilters}><X />{t("find.clear")}</button> : null}
       </div>
@@ -118,7 +133,15 @@ export function FindingsPage() {
                 <th style={{ width: 210 }}>{t("find.thComponent")}</th>
                 <th style={{ width: 96 }}>{t("find.thStatus")}</th>
                 <th style={{ width: 90 }}>{t("find.thFix")}</th>
-                <th style={{ width: 92 }}>{t("find.thScore")}</th>
+                <th style={{ width: 92 }}>
+                  {/* P2.12: clickable sort toggles — click sorts, click again resets to the
+                      default order (severity → score → KEV). "EPSS" is a controlled glossary
+                      term and stays untranslated, like "SBOM". */}
+                  <button type="button" onClick={() => setQ({ sort: sort === "score" ? undefined : "score" })} title={t("find.sortTitle")} style={TH_SORT_BTN}>{t("find.thScore")}{sort === "score" ? " ↓" : ""}</button>
+                </th>
+                <th style={{ width: 66 }}>
+                  <button type="button" onClick={() => setQ({ sort: sort === "epss" ? undefined : "epss" })} title={t("feed.epssTitle")} style={TH_SORT_BTN}>EPSS{sort === "epss" ? " ↓" : ""}</button>
+                </th>
                 <th style={{ width: 80 }}>{t("find.thPriority")}</th>
               </tr>
             </thead>
@@ -135,12 +158,22 @@ export function FindingsPage() {
                   <td><StatusPill status={f.status} /></td>
                   <td>{f.fix_versions[0] && f.fix_versions[0] !== "*" ? <span className="mono green" style={{ fontSize: 12, fontWeight: 500 }}>→ {f.fix_versions[0]}</span> : <span className="faint" style={{ fontSize: 12 }}>{f.fix_state === "fixed" ? t("find.fixUpgrade") : f.fix_state === "not-fixed" ? t("find.noFix") : "—"}</span>}</td>
                   <td><Score score={f.score} /></td>
+                  {/* P2.12: EPSS as a percent; 0 and unknown stay empty (no invented precision).
+                      Same tooltip as the feed's EPSS chip. */}
+                  <td className="mono" style={{ fontSize: 12 }} title={t("feed.epssTitle")}>{f.epss ? pct(f.epss, 1) : ""}</td>
                   <td>{f.priority && f.priority !== "none" ? <Chip tone={f.priority === "urgent" ? "red" : f.priority === "high" ? "amber" : undefined}>{priorityLabel(f.priority)}</Chip> : <span className="faint">—</span>}</td>
                 </tr>
               ))}
             </tbody>
           </table>
-          <div className="faint" style={{ fontSize: 12, padding: "8px 12px", borderTop: "1px solid var(--rule)" }}>{filtered.length} {t(filtered.length === 1 ? "w.finding" : "w.findings")}</div>
+          <div className="faint" style={{ fontSize: 12, padding: "8px 12px", borderTop: "1px solid var(--rule)" }}>
+            {filtered.length} {t(filtered.length === 1 ? "w.finding" : "w.findings")}
+            {/* S12: on the unfiltered default view the shown number IS the "open" base —
+                label it and point at the other bases (awaiting, total) from the same
+                exposure payload. With filters on, the row count is a filtered subset,
+                so no global bases are claimed there. */}
+            {bases && status === "open,in_progress" && filtersOn === 0 ? ` · ${t("find.basesTotalLine", bases)}` : ""}
+          </div>
         </div>
       )}
 
