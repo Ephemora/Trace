@@ -82,6 +82,7 @@ curl -s -H "X-Ephemora-Token: $TOKEN" http://127.0.0.1:47820/api/status | jq
 | GET | `/projects/{id}/graph` | `{nodes[], edges[], note}` — nodes: `project:*`, `comp:*`, `cve:*`; edge kinds: `direct`, `dependency`, `vulnerability` |
 | GET | `/projects/{id}/sbom?format=cyclonedx\|spdx\|vex\|raw` | Recorded SBOM of the last scan; `404` `{"error": "no scan recorded yet"}` until a scan has recorded an SBOM for the project. `vex` returns a conformant **CycloneDX 1.5 VEX document** (see [VEX export](#vex-export)) |
 | GET | `/projects/{id}/scan-diff?from=<scan_id\|timestamp>&to=<scan_id\|timestamp>` | What changed between two scans of the project (see [Scan diff](#scan-diff)) |
+| GET | `/projects/{id}/audit-verify` | Verify the tamper-evident hash chain over the project's finding events (see [Audit chain](#audit-chain)) → `{ok, checked, broken_at}`; `404` for unknown projects |
 | GET | `/projects/{id}/components?q=&outdated_only=true&vulnerable_only=true` | Components of the project |
 | GET | `/components?project_id=&q=&outdated_only=true&vulnerable_only=true&page=&per_page=` | Inventory across projects → `{items[], total}` |
 | GET | `/components/{id}` | `{component, findings, depends_on, required_by}` |
@@ -96,7 +97,7 @@ curl -s -H "X-Ephemora-Token: $TOKEN" http://127.0.0.1:47820/api/status | jq
 | Method | Path | Description |
 | --- | --- | --- |
 | GET | `/findings` | Query: `project_id`, `status` (comma separated: `open,in_progress,resolved,verified,ignored`; default all), `severity`, `kev=true`, `q` → `Finding[]` |
-| GET | `/findings/{id}` | `{finding, events, evidence, cve, explanation, suggested_fix}` |
+| GET | `/findings/{id}` | `{finding, events, evidence, cve, explanation, suggested_fix, ignore}` — `ignore` is the finding's ignore decision from `ignored_vulns` (`{reason, review_by, expires_at, ignored_at}`, all nullable except `ignored_at`) or `null` when the advisory is not ignored in the project; the row keyed by the finding's `vuln_id` wins over the one keyed by its `cve_id` |
 | PATCH | `/findings/{id}` | `{status?, priority?, notes?, task_id?}` — `status` only accepts `open`, `in_progress`, `ignored`; resolution is driven by scans |
 | POST | `/findings/{id}/comment` | `{text}` → adds an activity event |
 | POST | `/findings/{id}/verify` | Runs a synchronous verification rescan of the project (network on) → `{verified, finding, evidence, run}`; if the finding is already verified → `{verified: true, evidence, note}` |
@@ -182,6 +183,29 @@ A finding is *present in a run's results* when it was first seen at or before th
 }
 ```
 
+## Audit chain
+
+Every event a finding's audit trail receives through the application is chained with SHA-256 (P1.7): `finding_events` carries the nullable columns `prev_hash` (the hash of the previous chained event of the same finding, `""` for the first one — the chain genesis) and `hash`. The hash input is a fixed canonical contract — fields in exactly this order, joined with the ASCII unit separator U+001F:
+
+```
+prev_hash ∥ id ∥ created_at ∥ finding_id ∥ action ∥ actor ∥ detail
+```
+
+`id` is the row id (decimal), a NULL `detail` and the chain genesis hash as the empty string, and the digest is lowercase hex. The `actor` records the call context: `cli` for CLI actions, `api` for actions through this HTTP API, `engine` for events the scan engine writes directly. Events written before the chain existed (actor `user`) keep their stored values — existing rows are never rewritten.
+
+`GET /api/projects/{id}/audit-verify` recomputes the chain over the project's findings and returns:
+
+```jsonc
+// GET /api/projects/{id}/audit-verify
+{ "ok": true, "checked": 2, "broken_at": null }   // honest trail: 2 chained events verified
+{ "ok": false, "checked": 1, "broken_at": 42 }    // event row 42's content or link no longer matches
+```
+
+- `checked` counts the chained (hashed) events that verified; `broken_at` is the row id of the first mismatch and `null` when the chain holds.
+- Events without a hash are outside the chain and pass unchecked: the legacy prefix written before P1.7 and engine events written directly by the scanner. The chain starts at a finding's first hashed event and continues across unchained rows with the last known hash — the legacy segment start is valid by definition.
+- Deleting a chained middle row breaks the next row's link and is detected (`broken_at` = the following row). Deleting trailing rows, whole unchained rows or a whole finding (its events cascade with it) is not detectable — a hash chain cannot prove the absence of an append-only log's tail.
+- `404` for unknown projects; unknown paths answer `404`, a wrong method on this GET-only route `405` — both with the documented `{"error": …}` body.
+
 ## Example responses
 
 ```jsonc
@@ -205,6 +229,8 @@ A finding is *present in a run's results* when it was first seen at or before th
                 "scans": ["<before scan id>", "<after scan id>"] },
   "explanation": { "headline": "CVE-2026-112942 · …", "risk_level": "none",
                    "recommendation": "No action required. The fix was verified.", "sentences": ["…"] },
-  "suggested_fix": "6.4.4"
+  "suggested_fix": "6.4.4",
+  "ignore": { "reason": "not reachable in this deployment", "review_by": "2026-01-31",
+              "expires_at": "2026-12-31", "ignored_at": "2026-02-01T10:00:00.000Z" }
 }
 ```

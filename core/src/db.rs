@@ -161,7 +161,9 @@ CREATE TABLE IF NOT EXISTS finding_events (
   action TEXT NOT NULL,
   detail TEXT,
   actor TEXT NOT NULL DEFAULT 'user',
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  prev_hash TEXT,
+  hash TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_fev_finding ON finding_events(finding_id);
 
@@ -427,6 +429,22 @@ fn migrate(c: &Connection) {
             if let Err(e) = c.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"), []) {
                 if !e.to_string().contains("duplicate column name") {
                     let _ = c.execute("INSERT INTO engine_log (ts, level, message) VALUES (?1, ?2, ?3)", params![now(), "error", &format!("migration ignored_vulns.{column} column failed: {e}")]);
+                }
+            }
+        }
+    }
+
+    // P1.7: tamper-evident audit chain on finding_events — nullable TEXT
+    // columns for the previous chained row's hash and the row's own hash.
+    // NULL means "outside the chain": the legacy prefix written before P1.7
+    // and engine events written directly by scan.rs. The chain starts at the
+    // first hashed event of a finding (`prev_hash` = `""`); existing rows are
+    // never rewritten (see findings::verify_event_chain).
+    for (table, column) in [("finding_events", "prev_hash"), ("finding_events", "hash")] {
+        if !has_column(table, column) {
+            if let Err(e) = c.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"), []) {
+                if !e.to_string().contains("duplicate column name") {
+                    let _ = c.execute("INSERT INTO engine_log (ts, level, message) VALUES (?1, ?2, ?3)", params![now(), "error", &format!("migration {table}.{column} column failed: {e}")]);
                 }
             }
         }
@@ -1187,6 +1205,89 @@ mod tests {
         let lic: String = c2.query_row("SELECT license FROM components WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 1, "migration must not duplicate or lose rows");
         assert_eq!(lic, "MIT", "reopening must not reset migrated data");
+    }
+
+    /// P1.7: a finding_events table from before the hash-chain columns must
+    /// migrate forward in place: existing rows keep every value (a legacy
+    /// actor `"user"` is never rewritten) and the new columns start out NULL
+    /// ("outside the chain"). The first event written after the migration is
+    /// the chain genesis and verifies immediately.
+    #[test]
+    fn finding_events_hash_chain_columns_migrate_legacy_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE projects (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'repo',
+                    source_type TEXT NOT NULL DEFAULT 'local', source_uri TEXT, local_path TEXT,
+                    description TEXT, tags TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 CREATE TABLE components (
+                    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL, version TEXT, ecosystem TEXT NOT NULL DEFAULT 'generic',
+                    purl TEXT, cpe TEXT, license TEXT, found_by TEXT,
+                    direct INTEGER NOT NULL DEFAULT 0, is_container INTEGER NOT NULL DEFAULT 0,
+                    latest_version TEXT, latest_check_at TEXT,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 CREATE TABLE findings (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    component_id TEXT NOT NULL REFERENCES components(id) ON DELETE CASCADE,
+                    vuln_id TEXT NOT NULL, cve_id TEXT, engine TEXT NOT NULL,
+                    severity TEXT NOT NULL DEFAULT 'unknown',
+                    score REAL, epss REAL, kev INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    fix_versions TEXT NOT NULL DEFAULT '[]',
+                    fix_state TEXT, workaround TEXT, priority TEXT NOT NULL DEFAULT 'none',
+                    notes TEXT, matched_rule TEXT, vendor_resolved TEXT, task_id TEXT,
+                    first_seen TEXT NOT NULL, last_seen TEXT NOT NULL, status_changed_at TEXT NOT NULL,
+                    resolved_at TEXT, verified_at TEXT, resolved_in_scan TEXT, verified_in_scan TEXT,
+                    UNIQUE(project_id, component_id, vuln_id, engine));
+                 CREATE TABLE finding_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    finding_id TEXT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+                    action TEXT NOT NULL, detail TEXT,
+                    actor TEXT NOT NULL DEFAULT 'user', created_at TEXT NOT NULL);
+                 INSERT INTO projects VALUES ('p1', 'Legacy', 'repo', 'local', NULL, NULL, NULL, '[]', '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z');
+                 INSERT INTO components VALUES ('c1', 'p1', 'lodash', '4.17.20', 'npm', NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z');
+                 INSERT INTO findings (id, project_id, component_id, vuln_id, engine, status, first_seen, last_seen, status_changed_at)
+                   VALUES ('f1', 'p1', 'c1', 'CVE-2024-0001', 'grype', 'open', '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z');
+                 INSERT INTO finding_events (finding_id, action, detail, actor, created_at)
+                   VALUES ('f1', 'detected', 'Detected by grype', 'engine', '2024-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        {
+            let c = db.lock();
+            // legacy event intact, chain columns present and NULL (outside the chain)
+            let (actor, detail, prev_hash, hash): (String, String, Option<String>, Option<String>) = c.query_row(
+                "SELECT actor, detail, prev_hash, hash FROM finding_events WHERE id = 1", [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ).unwrap();
+            assert_eq!((actor.as_str(), detail.as_str()), ("engine", "Detected by grype"), "legacy event row intact");
+            assert_eq!((prev_hash.as_deref(), hash.as_deref()), (None, None), "legacy rows start outside the chain");
+        }
+        // opening the same file again is a no-op (idempotent migration)
+        let db2 = Db::open(&path).unwrap();
+        // the first new event becomes the chain genesis and verifies at once
+        crate::findings::log_event(&db2.lock(), "f1", "comment", "after migration", "cli").unwrap();
+        {
+            let c = db2.lock();
+            let (prev_hash, hash): (String, String) = c.query_row(
+                "SELECT prev_hash, hash FROM finding_events WHERE action = 'comment'", [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            assert_eq!(prev_hash, "", "first new event is the chain genesis");
+            assert_eq!(hash.len(), 64, "hash is a lowercase SHA-256 hex digest");
+            let count: i64 = c.query_row("SELECT COUNT(*) FROM finding_events", [], |r| r.get(0)).unwrap();
+            assert_eq!(count, 2, "migration must not duplicate or lose rows");
+        }
+        let v = crate::findings::verify_event_chain(&db2, Some("p1")).unwrap();
+        assert!(v.ok, "mixed legacy + new trail verifies (legacy prefix valid)");
+        assert_eq!((v.checked, v.broken_at), (1, None), "only the new, chained event is checked");
     }
 
     /// The database file (and its directory) must be restricted to the owner:
