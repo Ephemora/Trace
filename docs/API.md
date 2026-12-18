@@ -4,7 +4,7 @@ The engine exposes a small JSON API on loopback. The desktop shell starts it on 
 
 - Base path: `/api`
 - Content type: `application/json` (Report downloads: `text/html`, `text/csv`, `application/pdf`)
-- Errors: non-2xx with `{"error": "message"}` (`404` for unknown ids **and unknown paths**, `400` for invalid input, `503` when an endpoint needs the engine and it is not running)
+- Errors: non-2xx with `{"error": "message"}` (`404` for unknown ids **and unknown paths**, `405` for a known path with an unsupported method, `400` for invalid input, `503` when an endpoint needs the engine and it is not running)
 - Authentication: every request needs the session token — header `X-Ephemora-Token: <token>`, or `?token=…` for SSE and downloads. The desktop app injects its per-launch token automatically; `trace serve` prints its token at startup (override with `EPHEMORA_API_TOKEN`). Without a valid token the API answers `401`, from a non-allowlisted origin `403`.
 - The listener is bound to loopback only and is intended for the local UI and scripts on the same machine.
 
@@ -80,7 +80,8 @@ curl -s -H "X-Ephemora-Token: $TOKEN" http://127.0.0.1:47820/api/status | jq
 | POST | `/projects/{id}/ignore` | `{vuln_id, reason?, review_by?, expires_at?}` — ignore one advisory across the project: every finding matched by `vuln_id` **or** `cve_id` is set to status `ignored` → `{"ignored": n}`; `404` for unknown projects. **Audit trail**: each matched finding gets an `ignored` event in its event log with the reason (missing/empty → `no reason recorded`), the `vuln_id` and — when set — `review by …` / `expires …`; re-ignoring appends a fresh event. **Governance**: `review_by` and `expires_at` are optional ISO dates (`YYYY-MM-DD`); `expires_at` must be in the future, anything malformed or past → `400` `{"error": …}` (nothing is written). The decision is stored on the `ignored_vulns` row; re-ignoring replaces it (omitted governance fields are cleared). Expiry is recorded for review only — findings are **not** auto-un-ignored when it passes |
 | PUT | `/projects/{id}/schedule` | `{enabled, interval_minutes}` |
 | GET | `/projects/{id}/graph` | `{nodes[], edges[], note}` — nodes: `project:*`, `comp:*`, `cve:*`; edge kinds: `direct`, `dependency`, `vulnerability` |
-| GET | `/projects/{id}/sbom?format=cyclonedx\|spdx\|vex\|raw` | Recorded SBOM of the last scan; `404` `{"error": "no scan recorded yet"}` until a scan has recorded an SBOM for the project |
+| GET | `/projects/{id}/sbom?format=cyclonedx\|spdx\|vex\|raw` | Recorded SBOM of the last scan; `404` `{"error": "no scan recorded yet"}` until a scan has recorded an SBOM for the project. `vex` returns a conformant **CycloneDX 1.5 VEX document** (see [VEX export](#vex-export)) |
+| GET | `/projects/{id}/scan-diff?from=<scan_id\|timestamp>&to=<scan_id\|timestamp>` | What changed between two scans of the project (see [Scan diff](#scan-diff)) |
 | GET | `/projects/{id}/components?q=&outdated_only=true&vulnerable_only=true` | Components of the project |
 | GET | `/components?project_id=&q=&outdated_only=true&vulnerable_only=true&page=&per_page=` | Inventory across projects → `{items[], total}` |
 | GET | `/components/{id}` | `{component, findings, depends_on, required_by}` |
@@ -114,6 +115,72 @@ curl -s -H "X-Ephemora-Token: $TOKEN" http://127.0.0.1:47820/api/status | jq
 | Method | Path | Description |
 | --- | --- | --- |
 | GET | `/reports/{scope}/{format}?project_id=` | `scope`: `exposure`, `projects` (alias `assets`), `findings`, `remediation` (alias `tasks`), `intelligence`, `feed`, `full`. `format`: `html`, `pdf`, `json`, `csv`, `feed_csv`. `csv` on the `feed` scope returns feed rows. Returns the document with `Content-Disposition: attachment` |
+
+## VEX export
+
+`GET /api/projects/{id}/sbom?format=vex` returns a **CycloneDX 1.5 VEX document** (P2.16). The previous export was an OpenVEX-flavoured JSON-LD (`@context`, `@ephemora`, `statements`) that external tools could not consume: products carried internal database ids and the `justification` field violated the OpenVEX enum. The CycloneDX format was chosen over a repaired OpenVEX because the finding data model maps onto its vulnerability vocabulary one to one (ratings ← severity/score, `analysis.state` ← status + verification, `analysis.detail` ← ignore reason/notes, `recommendation` ← fix versions, `workaround` ← workaround, `source.name` ← engine), the same status mapping already used by the `cyclonedx` SBOM export applies, and the document carries the affected components (with purls) so every `affects[].ref` resolves.
+
+Schema per vulnerability entry:
+
+- `id` — canonical advisory id (CVE when present, otherwise GHSA/RUSTSEC/…), `source.name` — the engine that found it
+- `ratings[]` — `{severity, score?}` from the stored severity/CVSS score (no score → severity only; `unknown` severity passes through, a valid CycloneDX enum value)
+- `analysis.state` — CycloneDX enum: `open` → `exploitable`, `in_progress` → `in_triage`, `ignored` → `not_affected`, `resolved` + verified → `resolved`, `resolved` unverified → `in_triage` (an unverified fix must not claim `resolved` externally)
+- `analysis.detail` — the **ignore reason** from `ignored_vulns` (matched by `vuln_id` or `cve_id`) for ignored findings; otherwise the user's notes. No `analysis.justification` is ever emitted — a CycloneDX justification enum cannot be derived from free-text reasons, and an empty string would violate the spec
+- `recommendation` — `Upgrade to <fix versions>` when fixes are recorded; `workaround` when present; `description` — the advisory title when present
+- `affects[].ref` — the affected component's `bom-ref`; the referenced components are included in the document's `components` array (unaffected components stay out)
+- `properties` — `ephemora:status` (raw status), `ephemora:engine`, `ephemora:verified` — the EPHEMORA-internal state beyond the spec
+
+Compatibility: this is a **clean format switch**. No consumer of the old fields exists in the repo (the UI downloads the file, it does not parse it); the remediation state the old `ephemora` object carried is preserved as `ephemora:*` properties. The CLI `trace project sbom --format vex` emits the same document.
+
+```jsonc
+// GET /api/projects/{id}/sbom?format=vex
+{
+  "bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
+  "serialNumber": "urn:uuid:…",
+  "metadata": { "timestamp": "…", "tools": { "components": [ { "type": "application", "name": "EPHEMORA TRACE", "version": "…" } ] },
+                "component": { "type": "application", "bom-ref": "<project id>", "name": "Storefront" } },
+  "components": [ { "type": "library", "bom-ref": "<component id>", "name": "vite", "version": "5.4.21", "purl": "pkg:npm/vite@5.4.21" } ],
+  "vulnerabilities": [ {
+    "id": "CVE-2026-112942", "source": { "name": "osv-scanner" },
+    "ratings": [ { "severity": "high", "score": 7.5 } ],
+    "recommendation": "Upgrade to 6.4.4",
+    "analysis": { "state": "not_affected", "detail": "not reachable in this deployment" },
+    "affects": [ { "ref": "<component id>" } ],
+    "properties": [ { "name": "ephemora:status", "value": "ignored" }, { "name": "ephemora:engine", "value": "osv-scanner" }, { "name": "ephemora:verified", "value": "false" } ]
+  } ]
+}
+```
+
+## Scan diff
+
+`GET /api/projects/{id}/scan-diff?from=<scan_id|timestamp>&to=<scan_id|timestamp>` (P2.14) reports what changed between two scans of **one** project. Both endpoints accept a scan run id of the project or an ISO timestamp — a timestamp resolves to the latest finished run that started at or before it. Invalid values (unknown id, unparseable timestamp, timestamp before any run, unfinished run, `from` after `to`, same run twice) → `400` `{"error": …}`; unknown project → `404`. Machine-readable JSON only — it is a diff query, not a report scope.
+
+A finding is *present in a run's results* when it was first seen at or before the run finished and was not resolved by then. Buckets:
+
+- `new[]` — not present in `from`, present in `to` (first detected by a scan between the two, too)
+- `resolved[]` — present in `from`, gone in `to` (resolved by `to` itself or by a scan in between)
+- `changed[]` — present in both with a status transition strictly after `from` finished and up to `to` finished; each entry is `{finding, status_changed_at, events[]}` where `events[]` are the finding's `finding_events` inside that window (verify/ignore/reopen/comment …) as the what-changed evidence. Severity/score refreshes are no status transitions and do not move a finding into `changed`
+- `counts` — `{new, resolved, changed, unchanged, by_severity}` with `by_severity[severity][bucket]` for every stored severity (`critical`, `high`, `medium`, `low`, `unknown`)
+
+```jsonc
+// GET /api/projects/{id}/scan-diff?from=<scan_id>&to=<scan_id>
+{
+  "project_id": "…",
+  "runs": { "from": { "id": "…", "started_at": "…", "finished_at": "…", "…": "…" },
+            "to":   { "id": "…", "started_at": "…", "finished_at": "…", "…": "…" } },
+  "new": [ { "id": "…", "vuln_id": "GHSA-…", "severity": "critical", "status": "open", "first_seen": "…", "…": "…" } ],
+  "resolved": [ { "id": "…", "…": "…" } ],
+  "changed": [ { "finding": { "id": "…", "status": "verified", "…": "…" },
+                 "status_changed_at": "…",
+                 "events": [ { "action": "verified", "detail": "…", "actor": "scan", "created_at": "…" } ] } ],
+  "counts": { "new": 1, "resolved": 1, "changed": 1, "unchanged": 12,
+              "by_severity": { "critical": { "new": 1, "resolved": 0, "changed": 0 },
+                               "high": { "new": 0, "resolved": 1, "changed": 0 },
+                               "medium": { "new": 0, "resolved": 0, "changed": 1 },
+                               "low": { "new": 0, "resolved": 0, "changed": 0 },
+                               "unknown": { "new": 0, "resolved": 0, "changed": 0 } } }
+}
+```
 
 ## Example responses
 

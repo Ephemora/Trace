@@ -724,7 +724,11 @@ async fn run(cli: Cli) -> Result<()> {
                 let text = match format.as_str() {
                     "cyclonedx" | "cdx" => serde_json::to_string_pretty(&scanners::sbom::export_cyclonedx(&p, &comps, &edges, &findings))?,
                     "spdx" => serde_json::to_string_pretty(&scanners::sbom::export_spdx(&p, &comps))?,
-                    "vex" => serde_json::to_string_pretty(&scanners::sbom::export_vex(&p, &findings))?,
+                    "vex" => {
+                        // P2.16: ignore reasons feed the VEX analysis detail.
+                        let reasons: std::collections::HashMap<String, String> = { let c = db.lock(); let x: rusqlite::Result<std::collections::HashMap<String, String>> = c.prepare("SELECT vuln_id, COALESCE(reason, '') FROM ignored_vulns WHERE project_id = ?1")?.query_map(rusqlite::params![p.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect(); x? };
+                        serde_json::to_string_pretty(&scanners::sbom::export_vex(&p, &comps, &findings, &reasons))?
+                    }
                     "raw" => projects::get_sbom(&db, &p.id)?.map(|s| s.0).unwrap_or_else(|| "{}".into()),
                     other => return Err(anyhow!("unsupported format {other}")),
                 };

@@ -183,6 +183,21 @@ async fn unknown_path() -> ApiError {
     ApiError(StatusCode::NOT_FOUND, "unknown API path".into())
 }
 
+/// Follow-up on the B15 fallback: axum answers a method the path does not
+/// know (PATCH on a GET-only route) with 405 and an EMPTY body — the same
+/// contract gap `unknown_path` closed for 404s. This layer rewrites every 405
+/// to the documented `{"error": …}` body while keeping axum's `Allow` header,
+/// so clients still learn which methods the path accepts. No handler returns
+/// 405 itself, so replacing the body is safe.
+async fn method_not_allowed_body(req: Request, next: Next) -> Response {
+    let res = next.run(req).await;
+    if res.status() != StatusCode::METHOD_NOT_ALLOWED { return res; }
+    let allow = res.headers().get(header::ALLOW).cloned();
+    let mut out = ApiError(StatusCode::METHOD_NOT_ALLOWED, "method not allowed".into()).into_response();
+    if let Some(allow) = allow { out.headers_mut().insert(header::ALLOW, allow); }
+    out
+}
+
 pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/status", get(status))
@@ -220,6 +235,8 @@ pub fn router(state: AppState) -> Router {
         .route("/projects/{id}/components", get(project_components))
         .route("/projects/{id}/verification", get(project_verification))
         .route("/projects/{id}/ignore", post(project_ignore))
+        // P2.14: what changed between two scans of one project
+        .route("/projects/{id}/scan-diff", get(project_scan_diff))
         // components
         .route("/components", get(components))
         .route("/components/{id}", get(component_detail))
@@ -265,7 +282,11 @@ pub fn router(state: AppState) -> Router {
     // the CORS layer wraps it so preflight answers carry the allowed methods/headers.
     // The body limit sits on the gated router: oversized bodies are rejected before
     // any handler (or JSON extractor) buffers them.
+    // Follow-up on B15: method-not-allowed answers carry the documented error
+    // body too (innermost layer, so the gate's token/origin checks still run
+    // before a 405 is even possible to reach).
     let gated = api
+        .layer(middleware::from_fn(method_not_allowed_body))
         .layer(middleware::from_fn_with_state(state.clone(), gate))
         .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES));
     Router::new()
@@ -1444,7 +1465,17 @@ async fn project_sbom(State(st): State<AppState>, Path(id): Path<String>, Query(
     let (name, bytes, ct) = match q.format.as_deref().unwrap_or("cyclonedx") {
         "cyclonedx" | "cdx" => (format!("{}-sbom.cdx.json", slug(&p.name)), serde_json::to_string_pretty(&crate::scanners::sbom::export_cyclonedx(&p, &comps, &edges, &findings)).unwrap().into_bytes(), "application/json"),
         "spdx" => (format!("{}-sbom.spdx.json", slug(&p.name)), serde_json::to_string_pretty(&crate::scanners::sbom::export_spdx(&p, &comps)).unwrap().into_bytes(), "application/json"),
-        "vex" => (format!("{}-vex.json", slug(&p.name)), serde_json::to_string_pretty(&crate::scanners::sbom::export_vex(&p, &findings)).unwrap().into_bytes(), "application/json"),
+        "vex" => {
+            // P2.16: the ignore reasons (ignored_vulns) feed the VEX analysis
+            // detail — the not_affected evidence lives with the findings.
+            let reasons: std::collections::HashMap<String, String> = {
+                let c = st.db.lock();
+                c.prepare("SELECT vuln_id, COALESCE(reason, '') FROM ignored_vulns WHERE project_id = ?1")
+                    .and_then(|mut s| s.query_map(rusqlite::params![id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map(|rows| rows.filter_map(|x| x.ok()).collect()))
+                    .unwrap_or_default()
+            };
+            (format!("{}-vex.json", slug(&p.name)), serde_json::to_string_pretty(&crate::scanners::sbom::export_vex(&p, &comps, &findings, &reasons)).unwrap().into_bytes(), "application/json")
+        }
         "raw" => { let raw = crate::projects::get_sbom(&st.db, &id).ok().flatten().map(|s| s.0).unwrap_or_else(|| "{}".into()); (format!("{}-sbom.raw.cdx.json", slug(&p.name)), raw.into_bytes(), "application/json") }
         other => return ApiError(StatusCode::BAD_REQUEST, format!("unsupported format {other}: cyclonedx, spdx, vex or raw")).into_response(),
     };
@@ -1777,6 +1808,148 @@ async fn scan_detail(State(st): State<AppState>, Path(id): Path<String>) -> ApiR
     let c = st.db.lock();
     let run = c.query_row("SELECT r.id, r.project_id, p.name, r.status, r.trigger, r.engines, r.components, r.findings_total, r.findings_new, r.resolved_now, r.verified_now, r.reopened, r.error, r.started_at, r.finished_at, r.duration_ms FROM scan_runs r JOIN projects p ON p.id = r.project_id WHERE r.id = ?1", rusqlite::params![id], scan_from_row).ok();
     match run { Some(r) => ok(r), None => Err(ApiError(StatusCode::NOT_FOUND, "scan not found".into())) }
+}
+
+// ---------------- scan diff (P2.14) ----------------
+
+#[derive(Deserialize, Default)]
+struct ScanDiffQ { from: Option<String>, to: Option<String> }
+
+/// GET /api/projects/{id}/scan-diff?from=<scan_id|timestamp>&to=<scan_id|timestamp>
+///
+/// What changed between two scans of ONE project. The endpoints accept either
+/// a scan run id of this project or an ISO timestamp (the latest finished run
+/// that started at or before it is used).
+///
+/// A finding is "present in a run's results" when it existed and was not
+/// resolved by the time the run finished. Presence is reconstructed from the
+/// `finding_events` audit trail, not the current row: rows keep only the LAST
+/// resolve/reopen cycle (a resolve → reopen → resolve sequence overwrites
+/// `resolved_at`/`resolved_in_scan`), while every scan transition is logged as
+/// an event (`resolved`, `reopened`, `verified`, `detected`). The row's
+/// `resolved_at` is the fallback for findings without events. "Still reported
+/// …" is the vendor-verified variant scan.rs writes when the vendor still
+/// lists the installed version as affected — the engine still reports it, so
+/// it stays present; any other `verified` event is a confirmed fix.
+///
+/// Buckets (mutually exclusive): `new` = first seen after `from` finished and
+/// present in `to`; `resolved` = present in `from`, gone in `to` (resolved by
+/// `to` itself or by a scan in between); `changed` = present in `to` (after
+/// `from`) with a state change in the window — a status transition while
+/// present in both, or a resolve → reopen cycle that brought it back;
+/// `changed[]` entries carry the window's `finding_events` as the
+/// what-changed evidence. Severity/score refreshes are no status transitions.
+/// `counts.by_severity` counts each bucket per stored severity.
+async fn project_scan_diff(State(st): State<AppState>, Path(id): Path<String>, Query(q): Query<ScanDiffQ>) -> ApiResult {
+    // 404 (not a 500 from a FK violation) when the project does not exist.
+    if crate::projects::get_project(&st.db, &id)?.is_none() { return Err(ApiError(StatusCode::NOT_FOUND, "project not found".into())); }
+    let from = q.from.clone().ok_or_else(|| bad("missing query parameter from=<scan_id|timestamp>"))?;
+    let to = q.to.clone().ok_or_else(|| bad("missing query parameter to=<scan_id|timestamp>"))?;
+    let (a, b) = { let c = st.db.lock(); (resolve_diff_run(&c, &id, &from, "from")?, resolve_diff_run(&c, &id, &to, "to")?) };
+    if a.id == b.id { return Err(bad("from and to must resolve to different scan runs")); }
+    if a.started_at > b.started_at { return Err(bad("from must be the earlier scan run")); }
+    let findings = crate::findings::list_findings(&st.db, &FindingQuery { project_id: Some(id.clone()), ..Default::default() })?;
+    // All timestamps here are `db::now()` RFC3339-millis-UTC strings, so plain
+    // string comparison orders them correctly.
+    let a_end = a.finished_at.clone().unwrap_or_else(|| a.started_at.clone());
+    let b_end = b.finished_at.clone().unwrap_or_else(|| b.started_at.clone());
+    let events: std::collections::HashMap<String, Vec<(String, String, String, String)>> = {
+        let c = st.db.lock();
+        let mut stmt = c.prepare("SELECT e.finding_id, e.created_at, e.action, e.actor, COALESCE(e.detail, '') FROM finding_events e JOIN findings f ON f.id = e.finding_id WHERE f.project_id = ?1 ORDER BY e.created_at")?;
+        let rows = stmt.query_map(rusqlite::params![id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?;
+        let mut map: std::collections::HashMap<String, Vec<(String, String, String, String)>> = Default::default();
+        for row in rows {
+            let (fid, at, action, actor, detail) = row?;
+            map.entry(fid).or_default().push((at, action, actor, detail));
+        }
+        map
+    };
+    let present_at = |f: &Finding, end: &str| -> bool {
+        if f.first_seen.as_str() > end { return false; }
+        match events.get(f.id.as_str()) {
+            None => f.resolved_at.as_deref().map_or(true, |r| r > end),
+            Some(evs) => {
+                let mut present = true;
+                for (at, action, _, detail) in evs {
+                    if at.as_str() > end { break; }
+                    match action.as_str() {
+                        "resolved" => present = false,
+                        "reopened" | "detected" => present = true,
+                        "verified" => present = detail.starts_with("Still reported"),
+                        _ => {} // ignored/unignored/status/priority/… never change scan presence
+                    }
+                }
+                present
+            }
+        }
+    };
+    let mut new: Vec<&Finding> = Vec::new();
+    let mut resolved: Vec<&Finding> = Vec::new();
+    let mut changed: Vec<&Finding> = Vec::new();
+    let mut unchanged = 0i64;
+    for f in &findings {
+        let was = present_at(f, &a_end);
+        let is = present_at(f, &b_end);
+        if is && f.first_seen.as_str() > a_end.as_str() { new.push(f); }
+        else if was && !is { resolved.push(f); }
+        else if is && (!was || (f.status_changed_at.as_str() > a_end.as_str() && f.status_changed_at.as_str() <= b_end.as_str())) { changed.push(f); }
+        else if was && is { unchanged += 1; }
+        // absent in both runs' results → not part of this diff
+    }
+    let changed_out: Vec<Value> = changed.iter().map(|f| {
+        let evs: Vec<Value> = events.get(f.id.as_str()).map(|list| list.iter()
+            .filter(|(at, _, _, _)| at.as_str() > a_end.as_str() && at.as_str() <= b_end.as_str())
+            .map(|(at, action, actor, detail)| json!({"action": action, "actor": actor, "detail": if detail.is_empty() { Value::Null } else { Value::String(detail.clone()) }, "created_at": at}))
+            .collect()).unwrap_or_default();
+        json!({"finding": f, "status_changed_at": f.status_changed_at, "events": evs})
+    }).collect();
+    let counts = |list: &[&Finding]| {
+        let mut m = std::collections::HashMap::new();
+        for f in list { *m.entry(f.severity.clone()).or_insert(0i64) += 1; }
+        m
+    };
+    let (new_by_sev, resolved_by_sev, changed_by_sev) = (counts(&new), counts(&resolved), counts(&changed));
+    let by_severity: Value = Value::Object(SEVERITIES.iter().map(|sev| {
+        let key = sev.to_string();
+        (key.clone(), json!({"new": new_by_sev.get(&key).copied().unwrap_or(0), "resolved": resolved_by_sev.get(&key).copied().unwrap_or(0), "changed": changed_by_sev.get(&key).copied().unwrap_or(0)}))
+    }).collect());
+    ok(json!({
+        "project_id": id,
+        "runs": {"from": a, "to": b},
+        "new": new,
+        "resolved": resolved,
+        "changed": changed_out,
+        "counts": {"new": new.len(), "resolved": resolved.len(), "changed": changed.len(), "unchanged": unchanged, "by_severity": by_severity},
+    }))
+}
+
+/// Resolve one diff endpoint: an exact scan id of this project wins,
+/// otherwise the value is an ISO timestamp and the latest finished run that
+/// started at or before it is used. Anything else is a 400.
+fn resolve_diff_run(c: &rusqlite::Connection, project_id: &str, value: &str, which: &str) -> Result<ScanRun, ApiError> {
+    const SELECT: &str = "SELECT r.id, r.project_id, p.name, r.status, r.trigger, r.engines, r.components, r.findings_total, r.findings_new, r.resolved_now, r.verified_now, r.reopened, r.error, r.started_at, r.finished_at, r.duration_ms FROM scan_runs r JOIN projects p ON p.id = r.project_id";
+    match c.query_row(&format!("{SELECT} WHERE r.project_id = ?1 AND r.id = ?2"), rusqlite::params![project_id, value], scan_from_row).optional() {
+        Ok(Some(run)) => {
+            if run.finished_at.is_none() { return Err(bad(format!("{which} scan {value} has not finished yet"))); }
+            return Ok(run);
+        }
+        Ok(None) => {}
+        Err(e) => return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+    let Some(ts) = crate::db::parse_dt(value) else {
+        return Err(bad(format!("{which} must be a scan id of this project or an ISO timestamp, got {value:?}")));
+    };
+    let runs: Vec<ScanRun> = c.prepare(&format!("{SELECT} WHERE r.project_id = ?1 ORDER BY r.started_at ASC"))?.query_map(rusqlite::params![project_id], scan_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut best: Option<ScanRun> = None;
+    for run in runs {
+        // A run that never finished has no completed snapshot to diff against.
+        if run.finished_at.is_none() { continue; }
+        match crate::db::parse_dt(&run.started_at) {
+            Some(start) if start <= ts => best = Some(run),
+            _ => {}
+        }
+    }
+    best.ok_or_else(|| bad(format!("no finished scan of this project at or before {value:?} for {which}")))
 }
 
 async fn project_verification(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
@@ -2500,6 +2673,165 @@ mod contract_route_tests {
             let res = app.oneshot(get(&format!("/api/projects/{}/sbom{fmt}", p.id))).await.unwrap();
             assert_eq!(res.status(), StatusCode::OK, "format {fmt:?} must still serve after a recorded scan");
         }
+    }
+
+    // ---------------- P2.14: scan diff ----------------
+
+    /// Seed two finished runs and findings around their windows: f1 unchanged
+    /// (row fallback), f2 resolved in between (row fallback), f3 new in
+    /// between, f4 vendor-verified during run B ("Still reported" → present,
+    /// changed), f5 already resolved by run A itself (must NOT count as
+    /// resolved), f6 resolved by run B per event log, f7 resolved and
+    /// reopened inside the window (resolve → reopen → changed), plus the
+    /// severity counts and the event evidence for the changed findings.
+    fn seed_scan_diff(db: &Arc<Db>) -> (Project, String, String) {
+        let p = new_project(db, "Diff target");
+        let comps = vec![
+            Component { id: "comp-vite".into(), project_id: p.id.clone(), name: "vite".into(), version: Some("5.4.21".into()), ecosystem: "npm".into(), ..Default::default() },
+            Component { id: "comp-clean".into(), project_id: p.id.clone(), name: "clean".into(), version: Some("1.0.0".into()), ecosystem: "npm".into(), ..Default::default() },
+        ];
+        crate::projects::store_inventory(db, &p.id, Some("{\"bomFormat\":\"CycloneDX\",\"components\":[]}"), &comps, &[], Some("test")).unwrap();
+        let run = |id: &str, started: &str, finished: &str| {
+            let c = db.lock();
+            c.execute("INSERT INTO scan_runs (id, project_id, status, trigger, engines, components, findings_total, findings_new, resolved_now, verified_now, reopened, started_at, finished_at) VALUES (?1,?2,'ok','manual','[]',2,2,0,0,0,0,?3,?4)",
+                rusqlite::params![id, p.id, started, finished]).unwrap();
+        };
+        run("run-a", "2026-12-17T10:00:00.000Z", "2026-12-17T10:01:00.000Z");
+        run("run-b", "2026-12-17T11:00:00.000Z", "2026-12-17T11:01:00.000Z");
+        let finding = |id: &str, vuln: &str, sev: &str, status: &str, first: &str, changed_at: &str, resolved: Option<&str>| {
+            let c = db.lock();
+            c.execute("INSERT INTO findings (id, project_id, component_id, vuln_id, engine, severity, status, first_seen, last_seen, status_changed_at, resolved_at, verified_at, verified_in_scan) VALUES (?1,?2,'comp-vite',?3,'osv-scanner',?4,?5,?6,?7,?8,?9,?10,?11)",
+                rusqlite::params![id, p.id, vuln, sev, status, first, changed_at, changed_at, resolved, if status == "verified" { Some(changed_at) } else { None }, if status == "verified" { Some("run-b") } else { None }]).unwrap();
+        };
+        let event = |fid: &str, action: &str, detail: &str, at: &str| {
+            let c = db.lock();
+            c.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, ?2, ?3, 'engine', ?4)",
+                rusqlite::params![fid, action, detail, at]).unwrap();
+        };
+        finding("f1", "GHSA-unchanged", "low", "open", "2026-12-17T09:00:00.000Z", "2026-12-17T09:00:00.000Z", None);
+        finding("f2", "GHSA-resolved", "high", "resolved", "2026-12-17T09:00:00.000Z", "2026-12-17T10:30:00.000Z", Some("2026-12-17T10:30:00.000Z"));
+        finding("f3", "GHSA-new", "critical", "open", "2026-12-17T10:30:00.000Z", "2026-12-17T10:30:00.000Z", None);
+        // vendor-verified (scan.rs "Still reported …"): still present, state changed
+        finding("f4", "GHSA-verified", "medium", "verified", "2026-12-17T09:00:00.000Z", "2026-12-17T11:00:30.000Z", None);
+        event("f4", "verified", "Still reported as high by osv-scanner — the vendor does not treat the installed version as fixed. Status set to verified (vendor states affected).", "2026-12-17T11:00:30.000Z");
+        // resolved DURING run A: already gone in A's results — neither new,
+        // nor resolved between A and B, nor unchanged.
+        finding("f5", "GHSA-gone", "high", "resolved", "2026-12-17T09:00:00.000Z", "2026-12-17T10:00:30.000Z", Some("2026-12-17T10:00:30.000Z"));
+        // resolved by run B per the event log (the row alone would lie)
+        finding("f6", "GHSA-event-resolved", "high", "resolved", "2026-12-17T09:00:00.000Z", "2026-12-17T11:00:45.000Z", Some("2026-12-17T11:00:45.000Z"));
+        event("f6", "resolved", "No longer reported by osv-scanner after rescan · installed Some(\"7.29.17\") satisfies fix 7.29.17", "2026-12-17T11:00:45.000Z");
+        // resolve → reopen inside the window: back in B's results → changed
+        finding("f7", "GHSA-reopened", "medium", "open", "2026-12-17T09:00:00.000Z", "2026-12-17T10:45:00.000Z", None);
+        event("f7", "resolved", "No longer reported by osv-scanner after rescan. No recorded fix version is satisfied by installed version Some(\"5.4.21\").", "2026-12-17T10:30:00.000Z");
+        event("f7", "reopened", "Still present in scan by osv-scanner", "2026-12-17T10:45:00.000Z");
+        (p, "run-a".into(), "run-b".into())
+    }
+
+    #[tokio::test]
+    async fn scan_diff_buckets_new_resolved_changed_with_severity_counts() {
+        let st = test_state(None);
+        let (p, a, b) = seed_scan_diff(&st.db);
+        let app = router(st);
+        let res = app.oneshot(get(&format!("/api/projects/{}/scan-diff?from={a}&to={b}", p.id))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(body["runs"]["from"]["id"], json!("run-a"));
+        assert_eq!(body["runs"]["to"]["id"], json!("run-b"));
+        let ids = |key: &str| {
+            let mut v: Vec<String> = body[key].as_array().unwrap().iter().map(|f| f.get("finding").unwrap_or(f)["id"].as_str().unwrap().to_string()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(ids("new"), vec!["f3"], "first seen after run A → new");
+        assert_eq!(ids("resolved"), vec!["f2", "f6"], "present in A, gone in B (row fallback and event log)");
+        assert_eq!(ids("changed"), vec!["f4", "f7"], "vendor-verified while present, and the resolve → reopen cycle");
+        let by_vuln = |key: &str, vuln: &str| body[key].as_array().unwrap().iter().find(|f| f.get("finding").unwrap_or(f)["vuln_id"] == json!(vuln)).unwrap().clone();
+        let f4 = by_vuln("changed", "GHSA-verified");
+        assert_eq!(f4["finding"]["status"], json!("verified"));
+        assert_eq!(f4["events"].as_array().unwrap().len(), 1, "the window's finding_events come along as evidence");
+        assert_eq!(f4["events"][0]["action"], json!("verified"));
+        let f7 = by_vuln("changed", "GHSA-reopened");
+        let actions: Vec<&str> = f7["events"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
+        assert_eq!(actions, vec!["resolved", "reopened"], "the whole cycle is the what-changed evidence");
+        // f5 (resolved by run A itself) must appear nowhere
+        for key in ["new", "resolved", "changed"] {
+            assert!(!ids(key).contains(&"f5".to_string()), "f5 must not be in {key}");
+        }
+        let counts = &body["counts"];
+        assert_eq!(counts["new"], json!(1));
+        assert_eq!(counts["resolved"], json!(2));
+        assert_eq!(counts["changed"], json!(2));
+        assert_eq!(counts["unchanged"], json!(1), "only f1 stays unchanged");
+        assert_eq!(counts["by_severity"]["critical"]["new"], json!(1));
+        assert_eq!(counts["by_severity"]["high"]["resolved"], json!(2));
+        assert_eq!(counts["by_severity"]["medium"]["changed"], json!(2));
+        assert_eq!(counts["by_severity"]["low"]["new"], json!(0));
+    }
+
+    /// Endpoints accept ISO timestamps (the finished run started at or before
+    /// it) and reject bad input with the documented error contract.
+    #[tokio::test]
+    async fn scan_diff_accepts_timestamps_and_validates_input() {
+        let st = test_state(None);
+        let (p, a, _b) = seed_scan_diff(&st.db);
+        let app = router(st);
+        // timestamp after run-b started → resolves to run-b
+        let res = app.oneshot(get(&format!("/api/projects/{}/scan-diff?from={a}&to=2026-12-17T11:30:00Z", p.id))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(body["runs"]["to"]["id"], json!("run-b"), "timestamp resolves to the latest finished run at or before it");
+        // timestamp before any run → 400, not a silent empty diff
+        let st2 = test_state(None);
+        let (p2, _a2, _b2) = seed_scan_diff(&st2.db);
+        let app = router(st2);
+        let res = app.oneshot(get(&format!("/api/projects/{}/scan-diff?from=2026-01-01T00:00:00Z&to=2026-12-17T11:30:00Z", p2.id))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert!(body_json(res).await["error"].is_string());
+        // garbage endpoint value
+        let st3 = test_state(None);
+        let (p3, a3, _b3) = seed_scan_diff(&st3.db);
+        let app = router(st3);
+        let res = app.oneshot(get(&format!("/api/projects/{}/scan-diff?from={a3}&to=nonsense", p3.id))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        // same run on both sides
+        let st4 = test_state(None);
+        let (p4, _a4, _b4) = seed_scan_diff(&st4.db);
+        let app = router(st4);
+        let res = app.oneshot(get(&format!("/api/projects/{}/scan-diff?from=run-b&to=run-b", p4.id))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        // missing parameter
+        let st5 = test_state(None);
+        let (p5, a5, _b5) = seed_scan_diff(&st5.db);
+        let app = router(st5);
+        let res = app.oneshot(get(&format!("/api/projects/{}/scan-diff?from={a5}", p5.id))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        // unknown project → 404
+        let app = router(test_state(None));
+        let res = app.oneshot(get("/api/projects/does-not-exist/scan-diff?from=run-a&to=run-b")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(res).await["error"], json!("project not found"));
+    }
+
+    // ---------------- Jonas follow-up: 405 speaks the error contract ----------------
+
+    /// axum answers a method the path does not know with 405 and an EMPTY
+    /// body. The fallback layer must return the documented {"error": …} body
+    /// and keep the Allow header.
+    #[tokio::test]
+    async fn method_not_allowed_returns_json_body_and_allow_header() {
+        let app = router(test_state(None));
+        let req = HttpRequest::builder().method(Method::PATCH).uri("/api/status").body(Body::empty()).unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let body = body_json(res).await;
+        assert_eq!(body["error"], json!("method not allowed"), "405 must carry the documented error body, got {body}");
+        // A POST on the GET-only scan-diff route hits the same layer.
+        let app = router(test_state(None));
+        let req = HttpRequest::builder().method(Method::POST).uri("/api/projects/p/scan-diff").body(Body::empty()).unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let body = body_json(res).await;
+        assert_eq!(body["error"], json!("method not allowed"), "{body}");
     }
 
     // ---------------- B11: POST /projects/{id}/scan?trigger= ----------------
