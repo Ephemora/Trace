@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { translate, type MessageKey } from "./i18n";
+import { setCurrentLang, translate, type MessageKey } from "./i18n";
 import { shortDate } from "./format";
-import { findingIgnoreFrom, ignoreGovernanceText, toIgnoreBody, validateIgnoreInput, type FindingIgnore } from "./ignoreGovernance";
+import { findingIgnoreFrom, ignoreGovernanceText, justificationKey, normalizeJustification, toIgnoreBody, validateIgnoreInput, VEX_JUSTIFICATIONS, type FindingIgnore } from "./ignoreGovernance";
 
 const t = (k: MessageKey, vars?: Record<string, string | number>) => translate(k, vars);
 
@@ -100,7 +100,54 @@ describe("validateIgnoreInput (F2 — mirrors the backend rules of POST /project
 
 describe("toIgnoreBody (F2 — form to endpoint body)", () => {
   it("trims the reason and maps empty optional dates to null", () => {
-    expect(toIgnoreBody({ reason: "  duplicate  ", review_by: "", expires_at: "  " })).toEqual({ reason: "duplicate", review_by: null, expires_at: null });
-    expect(toIgnoreBody({ reason: "r", review_by: "2026-12-20", expires_at: "2027-01-31" })).toEqual({ reason: "r", review_by: "2026-12-20", expires_at: "2027-01-31" });
+    expect(toIgnoreBody({ reason: "  duplicate  ", review_by: "", expires_at: "  " })).toEqual({ reason: "duplicate", review_by: null, expires_at: null, justification: null });
+    expect(toIgnoreBody({ reason: "r", review_by: "2026-12-20", expires_at: "2027-01-31" })).toEqual({ reason: "r", review_by: "2026-12-20", expires_at: "2027-01-31", justification: null });
+  });
+});
+
+describe("VEX justification mapping (K4 / Diana#7)", () => {
+  it("offers exactly the CycloneDX 1.5 justification enum values", () => {
+    expect(VEX_JUSTIFICATIONS).toEqual([
+      "component_not_present",
+      "vulnerable_code_not_present",
+      "vulnerable_code_not_in_execute_path",
+      "vulnerable_code_cannot_be_controlled_by_adversary",
+      "inline_mitigations_already_exist",
+    ]);
+  });
+
+  it("maps known values to their justif.* label keys, unknown to null", () => {
+    expect(justificationKey("vulnerable_code_not_in_execute_path")).toBe("justif.vulnerable_code_not_in_execute_path");
+    expect(justificationKey("component_not_present")).toBe("justif.component_not_present");
+    expect(justificationKey("code_not_present")).toBeNull(); // not a CycloneDX value
+    expect(justificationKey("")).toBeNull();
+  });
+
+  it("label keys resolve to real translations in every language", () => {
+    for (const lang of ["en", "de", "ja"] as const) {
+      setCurrentLang(lang);
+      for (const v of VEX_JUSTIFICATIONS) {
+        const key = justificationKey(v)!;
+        const out = translate(key);
+        expect(out).not.toBe(key); // missing key would fall back to the key itself
+      }
+    }
+    setCurrentLang("en");
+  });
+
+  it("normalizeJustification sends only known values — empty/unknown never reach the wire", () => {
+    expect(normalizeJustification("vulnerable_code_not_in_execute_path")).toBe("vulnerable_code_not_in_execute_path");
+    expect(normalizeJustification("  component_not_present  ")).toBe("component_not_present");
+    expect(normalizeJustification("")).toBeNull();
+    expect(normalizeJustification("some free text")).toBeNull();
+    expect(normalizeJustification("code_not_present")).toBeNull();
+  });
+
+  it("toIgnoreBody includes the justification only when it is a known value", () => {
+    expect(toIgnoreBody({ reason: "r", review_by: "", expires_at: "", justification: "inline_mitigations_already_exist" }))
+      .toEqual({ reason: "r", review_by: null, expires_at: null, justification: "inline_mitigations_already_exist" });
+    expect(toIgnoreBody({ reason: "r", review_by: "", expires_at: "", justification: "" }).justification).toBeNull();
+    expect(toIgnoreBody({ reason: "r", review_by: "", expires_at: "", justification: "free text" }).justification).toBeNull();
+    expect(toIgnoreBody({ reason: "r", review_by: "", expires_at: "" }).justification).toBeNull(); // absent
   });
 });

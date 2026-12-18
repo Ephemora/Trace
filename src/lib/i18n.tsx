@@ -1455,6 +1455,36 @@ const en = {
   "gate.step.grypeDbUpdate": "Vulnerability DB update required — first run downloads ~3 GB, can take 10+ min",
   "gate.step.grypeMatch": "Matching SBOM against the Anchore vulnerability DB",
   "gate.step.correlate": "Correlating findings with components",
+  /* ---- S5 (Welle 6 follow-up): notification templates (K2, notif.*) ---- */
+  "notif.kindScan": "Scan",
+  "notif.scanFinished": "Scan finished · {name}",
+  "notif.scanIncomplete": "Scan incomplete · {name}",
+  "notif.scanStats": "{c} components · {f} findings ({n} new, {r} resolved, {v} verified)",
+  "notif.scanDegraded": "{n} engine(s) degraded: {list}",
+  "notif.assetHitTitle": "{id} — {sev} in {project}",
+  "notif.affectsFoundBy": "Affects {comp} · found by {engine}",
+  /* ---- S5: sync-result templates (K8, notif.*) — engine last_result strings ---- */
+  "notif.syncNvd": "{n} CVEs seen, {m} new feed items ({k} after dedup)",
+  "notif.syncNvdKeyword": "{n} vendor-tagged advisories seen, {m} feed items",
+  "notif.syncOsv": "{n} advisories checked against {p} packages, {m} new items",
+  "notif.syncGhsa": "{n} advisories scanned, {m} new items",
+  "notif.syncKev": "KEV catalogue {v} ({n} entries), {m} new KEV announcements",
+  "notif.syncEpssEmpty": "No known CVEs yet",
+  "notif.syncEpss": "{n} local CVEs scored from the daily dump, {m} EPSS change events",
+  "notif.syncExploit": "{n} records checked, {m} exploit signals",
+  "notif.syncPatch": "{n} components checked, {m} new releases for vulnerable components",
+  "notif.syncOutdated": "{n} components checked",
+  "notif.syncRetention": "{n} old feed items removed",
+  /* ---- S5: missing timer-label key (K8) — new key, existing sys.* untouched ---- */
+  "sys.t.nvd_keyword": "NVD keyword advisories",
+  /* ---- S5: VEX justification values (K4, justif.*) — CycloneDX 1.5 enum ---- */
+  "justif.label": "VEX justification",
+  "justif.none": "— none —",
+  "justif.component_not_present": "Component not present",
+  "justif.vulnerable_code_not_present": "Vulnerable code not present",
+  "justif.vulnerable_code_not_in_execute_path": "Vulnerable code not in execute path",
+  "justif.vulnerable_code_cannot_be_controlled_by_adversary": "Vulnerable code cannot be controlled by an adversary",
+  "justif.inline_mitigations_already_exist": "Inline mitigations already exist",
 } as const;
 
 /** Every key of the English dictionary is a valid message key. */
@@ -2871,6 +2901,36 @@ const de: Dict = {
   "gate.step.grypeDbUpdate": "Vulnerability-DB-Update erforderlich — der erste Lauf lädt ~3 GB herunter, kann 10+ Min dauern",
   "gate.step.grypeMatch": "SBOM wird mit der Anchore-Vulnerability-DB abgeglichen",
   "gate.step.correlate": "Findings werden mit Komponenten korreliert",
+  /* ---- S5 (Welle 6 Follow-up): Benachrichtigungs-Templates (K2, notif.*) ---- */
+  "notif.kindScan": "Scan",
+  "notif.scanFinished": "Scan abgeschlossen · {name}",
+  "notif.scanIncomplete": "Scan unvollständig · {name}",
+  "notif.scanStats": "{c} Komponenten · {f} Findings ({n} neu, {r} behoben, {v} verifiziert)",
+  "notif.scanDegraded": "{n} Engine(s) eingeschränkt: {list}",
+  "notif.assetHitTitle": "{id} — {sev} in {project}",
+  "notif.affectsFoundBy": "Betroffen: {comp} · erkannt von {engine}",
+  /* ---- S5: Sync-Result-Templates (K8, notif.*) — Engine-last_result-Strings ---- */
+  "notif.syncNvd": "{n} CVEs gesehen, {m} neue Feed-Einträge ({k} nach Dedup)",
+  "notif.syncNvdKeyword": "{n} hersteller-getaggte Advisories gesehen, {m} Feed-Einträge",
+  "notif.syncOsv": "{n} Advisories gegen {p} Pakete geprüft, {m} neue Einträge",
+  "notif.syncGhsa": "{n} Advisories gescannt, {m} neue Einträge",
+  "notif.syncKev": "KEV-Katalog {v} ({n} Einträge), {m} neue KEV-Ankündigungen",
+  "notif.syncEpssEmpty": "Noch keine bekannten CVEs",
+  "notif.syncEpss": "{n} lokale CVEs aus dem Tages-Dump bewertet, {m} EPSS-Änderungsereignisse",
+  "notif.syncExploit": "{n} Datensätze geprüft, {m} Exploit-Signale",
+  "notif.syncPatch": "{n} Komponenten geprüft, {m} neue Releases für verwundbare Komponenten",
+  "notif.syncOutdated": "{n} Komponenten geprüft",
+  "notif.syncRetention": "{n} alte Feed-Einträge entfernt",
+  /* ---- S5: fehlender Timer-Label-Key (K8) — neuer Key, bestehende sys.* unverändert ---- */
+  "sys.t.nvd_keyword": "NVD-Stichwort-Advisories",
+  /* ---- S5: VEX-Begründungen (K4, justif.*) — CycloneDX-1.5-Enum ---- */
+  "justif.label": "VEX-Begründung",
+  "justif.none": "— keine —",
+  "justif.component_not_present": "Komponente nicht vorhanden",
+  "justif.vulnerable_code_not_present": "Verwundbarer Code nicht vorhanden",
+  "justif.vulnerable_code_not_in_execute_path": "Verwundbarer Code nicht im Ausführpfad",
+  "justif.vulnerable_code_cannot_be_controlled_by_adversary": "Verwundbarer Code nicht durch Angreifer steuerbar",
+  "justif.inline_mitigations_already_exist": "Inline-Mitigationen existieren bereits",
 };
 
 /**
@@ -4304,6 +4364,36 @@ const ja: Dict = {
   "gate.step.grypeDbUpdate": "脆弱性DBの更新が必要 — 初回実行時は約3 GBのダウンロード（10分以上かかる場合があります）",
   "gate.step.grypeMatch": "Anchoreの脆弱性DBとSBOMを照合中",
   "gate.step.correlate": "検出結果とコンポーネントを関連付け中",
+  /* ---- S5 (Welle 6 フォローアップ): 通知テンプレート (K2, notif.*) ---- */
+  "notif.kindScan": "スキャン",
+  "notif.scanFinished": "スキャン完了 · {name}",
+  "notif.scanIncomplete": "スキャン未完了 · {name}",
+  "notif.scanStats": "{c}コンポーネント · {f}件の検出 ({n}件新規、{r}件解決済み、{v}件検証済み)",
+  "notif.scanDegraded": "{n} のエンジンが劣化: {list}",
+  "notif.assetHitTitle": "{id} — {sev} ({project})",
+  "notif.affectsFoundBy": "{comp} に影響 · {engine} が検出",
+  /* ---- S5: 同期結果テンプレート (K8, notif.*) — Engine last_result 文字列 ---- */
+  "notif.syncNvd": "CVE {n} 件を確認、{m} 件の新規フィード項目（重複排除後 {k} 件）",
+  "notif.syncNvdKeyword": "{n} 件のベンダー注記アドバイザリを確認、{m} 件のフィード項目",
+  "notif.syncOsv": "{p} 個のパッケージに対して {n} 件のアドバイザリを確認、{m} 件の新規項目",
+  "notif.syncGhsa": "{n} 件のアドバイザリをスキャン、{m} 件の新規項目",
+  "notif.syncKev": "KEVカタログ {v}（{n} 件）、{m} 件の新規 KEV 通知",
+  "notif.syncEpssEmpty": "まだ既知の CVE なし",
+  "notif.syncEpss": "日次ダンプから {n} 件のローカル CVE をスコアリング、{m} 件の EPSS 変更イベント",
+  "notif.syncExploit": "{n} 件のレコードを確認、{m} 件のエクスプロイトシグナル",
+  "notif.syncPatch": "{n} 個のコンポーネントを確認、脆弱なコンポーネントの {m} 件の新規リリース",
+  "notif.syncOutdated": "{n} 個のコンポーネントを確認",
+  "notif.syncRetention": "{n} 件の古いフィード項目を削除",
+  /* ---- S5: 欠落していたタイマーラベルキー (K8) — 新規キー、既存 sys.* は不変 ---- */
+  "sys.t.nvd_keyword": "NVDキーワードアドバイザリ",
+  /* ---- S5: VEX の根拠 (K4, justif.*) — CycloneDX 1.5 enum ---- */
+  "justif.label": "VEX の根拠",
+  "justif.none": "— なし —",
+  "justif.component_not_present": "コンポーネントが存在しない",
+  "justif.vulnerable_code_not_present": "脆弱なコードが存在しない",
+  "justif.vulnerable_code_not_in_execute_path": "脆弱なコードが実行パスに含まれない",
+  "justif.vulnerable_code_cannot_be_controlled_by_adversary": "脆弱なコードは攻撃者によって制御できない",
+  "justif.inline_mitigations_already_exist": "インラインミティゲーションが既に存在する",
 };
 
 const DICTS: Record<Lang, Dict> = { en, de, ja };

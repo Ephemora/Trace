@@ -68,10 +68,46 @@ export function ignoreGovernanceText(t: (k: MessageKey, vars?: Record<string, st
 // audit event. The dialog below collects exactly that; validation mirrors the
 // backend rules so a bad submission never reaches the wire.
 
+// ---------- VEX justification (K4 / Diana#7 UI part) ----------
+//
+// Optional CycloneDX 1.5 `analysis.justification` enum for an ignore decision.
+// Values are the spec's justification enum (NOT free text — a free-text reason
+// cannot be derived into an enum, see the S1 VEX export notes in sbom.rs).
+// The field is sent ONLY when the user picks a value; the engine's IgnoreBody
+// ignores unknown fields today (no deny_unknown_fields, core/src/api.rs:2303),
+// so older engines safely drop it until the S1 backend accepts it.
+
+/** CycloneDX 1.5 justification enum values, in dialog order. */
+export const VEX_JUSTIFICATIONS = [
+  "component_not_present",
+  "vulnerable_code_not_present",
+  "vulnerable_code_not_in_execute_path",
+  "vulnerable_code_cannot_be_controlled_by_adversary",
+  "inline_mitigations_already_exist",
+] as const;
+export type VexJustification = (typeof VEX_JUSTIFICATIONS)[number];
+
+/** i18n label key for a justification value (justif.* group), null when unknown. */
+export function justificationKey(v: string): MessageKey | null {
+  return (VEX_JUSTIFICATIONS as readonly string[]).includes(v) ? (`justif.${v}` as MessageKey) : null;
+}
+
+/**
+ * The only value that may go on the wire: a known enum value, trimmed.
+ * Empty or unknown input becomes null — the field is then never sent.
+ * Pure, unit-tested.
+ */
+export function normalizeJustification(v: string): VexJustification | null {
+  const t = v.trim();
+  return (VEX_JUSTIFICATIONS as readonly string[]).includes(t) ? (t as VexJustification) : null;
+}
+
 export interface IgnoreFormInput {
   reason: string;
   review_by: string;
   expires_at: string;
+  /** CycloneDX VEX justification enum value, ""/absent = not chosen (never sent then). */
+  justification?: string;
 }
 
 export type IgnoreFormErrors = Partial<Record<"reason" | "review_by" | "expires_at", "required" | "date" | "future">>;
@@ -115,22 +151,26 @@ export function validateIgnoreInput(input: IgnoreFormInput, today: Date = new Da
 }
 
 /** Normalizes the form into the endpoint body: trimmed reason, empty optional
- *  dates become null (the backend stores NULL then). Pure, unit-tested. */
-export function toIgnoreBody(input: IgnoreFormInput): { reason: string; review_by: string | null; expires_at: string | null } {
+ *  dates become null (the backend stores NULL then). The VEX justification is
+ *  sent ONLY when it is a known CycloneDX enum value — empty or unknown input
+ *  becomes null and is never put on the wire. Pure, unit-tested. */
+export function toIgnoreBody(input: IgnoreFormInput): { reason: string; review_by: string | null; expires_at: string | null; justification: string | null } {
   const opt = (v: string) => (v.trim() ? v.trim() : null);
-  return { reason: input.reason.trim(), review_by: opt(input.review_by), expires_at: opt(input.expires_at) };
+  return { reason: input.reason.trim(), review_by: opt(input.review_by), expires_at: opt(input.expires_at), justification: normalizeJustification(input.justification ?? "") };
 }
 
 /**
  * Submits the ignore WITH its governance dates to POST /projects/{id}/ignore.
  *
- * Delegates to `api.projectIgnore` (api.ts), which now carries the full
- * governance body (`vuln_id`, `reason`, `review_by`, `expires_at`). The old
- * wrapper duplicated the fetch logic; this is the thin delegating path.
+ * Delegates to `api.projectIgnore` (api.ts), which carries the full governance
+ * body (`vuln_id`, `reason`, `review_by`, `expires_at`) plus the optional CycloneDX
+ * VEX `justification` (K4/Diana#7) — sent only when set. The engine's IgnoreBody
+ * (core/src/api.rs) ignores unknown fields today (no deny_unknown_fields), so
+ * older engines safely drop it until the S1 backend accepts it.
  */
 export async function submitProjectIgnore(
   projectId: string,
-  body: { vuln_id: string; reason: string; review_by?: string | null; expires_at?: string | null },
+  body: { vuln_id: string; reason: string; review_by?: string | null; expires_at?: string | null; justification?: string | null },
 ): Promise<{ ignored: number }> {
-  return api.projectIgnore(projectId, body.vuln_id, body.reason, body.review_by, body.expires_at);
+  return api.projectIgnore(projectId, body.vuln_id, body.reason, body.review_by, body.expires_at, body.justification);
 }

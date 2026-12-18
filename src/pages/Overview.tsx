@@ -5,6 +5,7 @@ import { useI18n } from "../lib/i18n";
 import { cls, eventLabel, pct, relativeTime, sev, trunc } from "../lib/format";
 import { Link, navigate } from "../lib/router";
 import { useAsync, useStore } from "../lib/store";
+import { renderNotification } from "../lib/notifications";
 import { useOriginBlocked } from "../components/Shell";
 import { feedKindLabel } from "./Feed";
 import type { FeedItem, Finding, Notification, TopRisk } from "../lib/types";
@@ -303,12 +304,16 @@ function PreviewRow({ item }: { item: FeedItem }) {
 
 function NotifRow({ n }: { n: Notification }) {
   const { refreshStatus } = useStore();
+  const { t } = useI18n();
+  // K2: same i18n fallback as the bell popover (Shell.tsx) — known engine
+  // patterns render through notif.* templates, anything else passes through.
+  const rendered = renderNotification(n, t);
   return (
     <button className="row top" style={{ width: "100%", background: "none", border: 0, borderBottom: "1px solid var(--rule)", padding: "10px 12px", textAlign: "left", cursor: "pointer" }} onClick={async () => { await api.notificationRead(n.id); refreshStatus(); if (n.link) navigate(n.link); }}>
       <span className="unread-dot" style={{ marginTop: 6 }} />
       <span className="grow">
-        <span style={{ display: "block", fontSize: 13, fontWeight: 550 }}>{n.title}</span>
-        <span style={{ display: "block", fontSize: 12.5, color: "var(--ink-3)", lineHeight: 1.4, marginTop: 2 }}>{trunc(n.body, 140)}</span>
+        <span style={{ display: "block", fontSize: 13, fontWeight: 550 }}>{rendered.title}</span>
+        <span style={{ display: "block", fontSize: 12.5, color: "var(--ink-3)", lineHeight: 1.4, marginTop: 2 }}>{trunc(rendered.body, 140)}</span>
         <span className="faint" style={{ fontSize: 11.5 }}>{relativeTime(n.created_at)}</span>
       </span>
       {n.cve_id ? <Chip>{n.cve_id}</Chip> : null}
