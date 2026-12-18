@@ -69,8 +69,8 @@ trace component fix <ID> [--version V] [--apply]
 ## Findings & remediation
 
 ```bash
-trace finding list [--project ID] [--status open|in_progress|resolved|verified|ignored|active] [--severity S] [--kev] [--q TEXT] [--limit N] [--json]
-trace finding show <ID> [--json]                 # detail, events, evidence, explanation
+trace finding list [--project ID] [--status open|in_progress|resolved|verified|ignored|active] [--severity S[,S…]] [--kev] [--q TEXT] [--limit N] [--json]
+trace finding show <ID> [--json]                 # detail, title/summary, KEV, EPSS, explanation, events, evidence
 trace finding status <ID> <open|in_progress|ignored>
 trace finding priority <ID> <none|low|medium|high|urgent>
 trace finding note <ID> <TEXT>
@@ -80,6 +80,14 @@ trace finding aipack <ID>                        # canonical Markdown AI brief �
 trace finding advise <ID> [--prompt impact|plan|ticket|TEXT] [--text CONTEXT]   # ask the configured AI (manual)
 trace finding activity [--limit N]               # recent remediation actions
 ```
+
+`--status` and `--severity` accept a single value or a comma-separated list
+(`--severity critical,high` = OR filter). Allowed values are the stored DB
+values — status: `open`, `in_progress`, `resolved`, `verified`, `ignored`
+(plus `active` = open/in_progress/resolved and `all`); severity: `critical`,
+`high`, `medium`, `low`, `unknown` (plus `all`). Unknown values fail with a
+usage error (exit 2) that lists the allowed values instead of silently
+returning no findings.
 
 A finding becomes `resolved` when a rescan no longer reports it. It becomes `verified` when the recorded before-evidence shows the component was affected before the change and the after-scan shows the fix is satisfied (version at or above the fixed version and the identifier no longer matched). A previously resolved finding reported again is reopened.
 
@@ -133,9 +141,8 @@ ID=$(trace project list --json | jq -r '.[0].id')
 # what am I exposed to?
 trace exposure
 trace finding list --severity critical --kev
-# multi-value support in progress: passing several severities in one flag
-# (`--severity critical,high`) does not filter yet and quietly returns nothing —
-# until it ships, run one severity per call as above.
+# several severities in one call (OR filter); unknown values exit 2
+trace finding list --severity critical,high
 
 # fix one component and prove it
 CID=$(trace component list --project "$ID" --vulnerable --json | jq -r '.items[0].id')

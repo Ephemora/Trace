@@ -282,6 +282,48 @@ fn is_secret_setting(key: &str) -> bool {
     matches!(key, "ai_api_key" | "nvd_api_key" | "github_token")
 }
 
+/// Exit code 2 with a clap-formatted usage error. Used for invalid enum
+/// filter values: a mistyped `--severity banana` must never degrade into a
+/// silent `0 findings` false negative (docs/CLI.md: exit 2 = bad usage).
+fn usage_error(msg: impl std::fmt::Display) -> ! {
+    use clap::CommandFactory;
+    Cli::command().error(clap::error::ErrorKind::InvalidValue, msg.to_string()).exit()
+}
+
+/// DB status values of the findings table plus the documented pseudo
+/// filters: `active` (open/in_progress/resolved, the list default) and
+/// `all` (no status filter). Both pseudo values are supported by
+/// `findings::list_findings` and `active` is documented in docs/CLI.md.
+const FINDING_STATUS_VALUES: &[&str] =
+    &["open", "in_progress", "resolved", "verified", "ignored", "active", "all"];
+
+/// DB severity values of the findings table (`findings.severity`; `unknown`
+/// is the stored value for advisories without a CVSS score) plus `all`
+/// (no severity filter). See docs/CLI.md `finding list`.
+const FINDING_SEVERITY_VALUES: &[&str] =
+    &["critical", "high", "medium", "low", "unknown", "all"];
+
+/// Validate a comma-separated enum filter (`--status`, `--severity`):
+/// every non-empty part must be one of `allowed`. Pure function so the
+/// rules are unit-testable; the CLI wrapper turns a violation into a
+/// usage error (exit 2) that lists the allowed values.
+fn check_enum_filter(value: &str, allowed: &[&str]) -> Result<(), String> {
+    let bad: Vec<&str> = value.split(',').filter(|p| !p.is_empty() && !allowed.contains(p)).collect();
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("invalid value '{}' (allowed: {})", bad.join(", "), allowed.join(", ")))
+    }
+}
+
+/// `check_enum_filter` + usage error naming the offending flag.
+fn validate_enum_filter(value: &str, allowed: &[&str], flag: &str) -> String {
+    if let Err(e) = check_enum_filter(value, allowed) {
+        usage_error(format!("{flag}: {e}"));
+    }
+    value.to_string()
+}
+
 /// Resolve a finding by full id or unique id prefix (same rule as `finding show`).
 fn resolve_finding(db: &Db, id: &str) -> Result<Finding> {
     findings::get_finding(db, id)?.or_else(|| {
@@ -756,6 +798,10 @@ async fn run(cli: Cli) -> Result<()> {
         },
         Cmd::Finding(c) => match c {
             FindingCmd::List { project, status, severity, kev, q, limit, json } => {
+                // Enum validation before the query: unknown values must fail
+                // loudly (exit 2) instead of silently matching nothing.
+                let status = status.map(|s| validate_enum_filter(&s, FINDING_STATUS_VALUES, "--status"));
+                let severity = severity.map(|s| validate_enum_filter(&s, FINDING_SEVERITY_VALUES, "--severity"));
                 let mut fs = findings::list_findings(&db, &findings::FindingQuery { project_id: project, status: Some(status.unwrap_or_else(|| "active".into())), severity, q, kev: if kev { Some(true) } else { None }, ..Default::default() })?;
                 fs.truncate(limit as usize);
                 if json { println!("{}", serde_json::to_string_pretty(&fs)?); } else {
@@ -981,8 +1027,48 @@ fn is_transient_source_error(err: &str) -> bool {
 }
 
 #[cfg(test)]
-mod doctor_tests {
-    use super::is_transient_source_error;
+mod cli_validation_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn enum_filter_accepts_stored_and_pseudo_values() {
+        for s in ["open", "in_progress", "resolved", "verified", "ignored", "active", "all"] {
+            assert!(check_enum_filter(s, FINDING_STATUS_VALUES).is_ok(), "{s} must be a valid --status value");
+        }
+        for s in ["critical", "high", "medium", "low", "unknown", "all"] {
+            assert!(check_enum_filter(s, FINDING_SEVERITY_VALUES).is_ok(), "{s} must be a valid --severity value");
+        }
+        // multi-value lists (comma-separated OR)
+        assert!(check_enum_filter("critical,high", FINDING_SEVERITY_VALUES).is_ok());
+        assert!(check_enum_filter("open,in_progress", FINDING_STATUS_VALUES).is_ok());
+        // empty parts are ignored: trailing comma and empty string are fine
+        assert!(check_enum_filter("critical,", FINDING_SEVERITY_VALUES).is_ok());
+        assert!(check_enum_filter("", FINDING_SEVERITY_VALUES).is_ok());
+    }
+
+    #[test]
+    fn enum_filter_rejects_bogus_values_with_allowed_list() {
+        let e = check_enum_filter("banana", FINDING_SEVERITY_VALUES).unwrap_err();
+        assert!(e.contains("banana"), "error names the bad value: {e}");
+        assert!(e.contains("allowed:") && e.contains("critical") && e.contains("unknown"), "error lists allowed values: {e}");
+        // one bad part invalidates the whole list
+        assert!(check_enum_filter("critical,banana", FINDING_SEVERITY_VALUES).is_err());
+        assert!(check_enum_filter("bogus", FINDING_STATUS_VALUES).is_err());
+        assert!(check_enum_filter("CRITICAL", FINDING_SEVERITY_VALUES).is_err(), "stored values are lowercase; matching is strict");
+    }
+
+    #[test]
+    fn finding_list_parses_multi_value_severity_and_status() {
+        let cli = Cli::try_parse_from(["ephemora", "finding", "list", "--severity", "critical,high", "--status", "open,in_progress"]).unwrap();
+        let Cmd::Finding(FindingCmd::List { severity, status, .. }) = cli.cmd else { panic!("expected finding list") };
+        assert_eq!(severity.as_deref(), Some("critical,high"));
+        assert_eq!(status.as_deref(), Some("open,in_progress"));
+    }
+}
+
+#[cfg(test)]
+mod doctor_tests {    use super::is_transient_source_error;
     use crate::{Cli, Cmd};
     use clap::Parser;
 
