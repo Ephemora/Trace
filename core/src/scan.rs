@@ -294,15 +294,63 @@ fn save_run(db: &Db, run: &ScanRun) -> Result<()> {
 }
 
 fn finish_run(db: &Db, run: &ScanRun, project: &Project) -> Result<()> {
-    if db.setting_bool("notify_scan_complete", false) && run.status == "ok" {
+    if !db.setting_bool("notify_scan_complete", false) {
+        return Ok(());
+    }
+    if run.status == "ok" {
         let _ = crate::feed::push_notification(
             db, crate::feed::NotifyKind::Scan,
             &format!("Scan finished · {}", project.name),
             &format!("{} components · {} findings ({} new, {} resolved, {} verified)", run.components, run.findings_total, run.findings_new, run.resolved_now, run.verified_now),
             Some(&format!("/assets/{}", project.id)), None, None,
         );
+    } else if run.status == "partial" {
+        // A degraded scan (bug B1) must be heard, not silent: this is the
+        // engine-side counterpart of the CLI's `warn_degraded_scan`
+        // (bin/trace.rs) — same degraded engines, same `[status] detail`
+        // form — so the notification and the stderr warning tell one story.
+        // A warning that cannot name its cause is not sent.
+        let (n, list) = degraded_engine_list(&run.engines);
+        if n > 0 {
+            let _ = crate::feed::push_notification(
+                db, crate::feed::NotifyKind::Scan,
+                &format!("Scan incomplete · {}", project.name),
+                &format!("{n} engine(s) degraded: {list}"),
+                Some(&format!("/assets/{}", project.id)), Some("warning"), None,
+            );
+        }
     }
+    // `failed` never reaches finish_run: it is set on the Err path of
+    // run_scan, which skips this call entirely. An engine-level `error` is
+    // not a run status — it degrades the run to `partial`, covered above.
+    // See the Run-Status section in docs/SCANNERS.md.
     Ok(())
+}
+
+/// The engine statuses that degrade a scan — the single engine-side rule
+/// behind `aggregate_scan_status` (run status `partial`) and the degraded
+/// list below, mirroring the CLI's `is_degraded_engine` (bin/trace.rs).
+fn is_degraded_engine(status: &str) -> bool {
+    status == "error" || status == "unavailable" || status == "partial"
+}
+
+/// The degraded engines of a run in the exact form the CLI's
+/// `warn_degraded_scan` prints them on stderr: `engine [status] detail`
+/// with the detail truncated at 80 chars (mirroring the CLI's `trunc`),
+/// joined with " · ". Returns the count and the joined list; empty when
+/// nothing degraded — a warning must name its cause.
+fn degraded_engine_list(engines: &[EngineOutcome]) -> (usize, String) {
+    let degraded: Vec<String> = engines.iter()
+        .filter(|e| is_degraded_engine(&e.status))
+        .map(|e| format!("{} [{}] {}", e.engine, e.status, trunc_chars(&e.detail, 80)))
+        .collect();
+    (degraded.len(), degraded.join(" · "))
+}
+
+/// Truncate at n chars with a visible `…` (same semantics as the CLI's
+/// `trunc` in bin/trace.rs): never cut mid-notification silently.
+fn trunc_chars(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n - 1).collect::<String>()) }
 }
 
 /// Severity of a raw finding, refined with the global CVE store when a CVE is known.
@@ -664,7 +712,7 @@ fn dir_has_lock(manifest: &Path) -> bool {
 /// for it instead of "Scan ok"; `failed` stays reserved for a pipeline
 /// abort (the `Err` path of `run_scan`).
 fn aggregate_scan_status(engines: &[EngineOutcome]) -> String {
-    let degraded = engines.iter().any(|e| e.status == "error" || e.status == "unavailable" || e.status == "partial");
+    let degraded = engines.iter().any(|e| is_degraded_engine(&e.status));
     if degraded { "partial".into() } else { "ok".into() }
 }
 
@@ -1972,6 +2020,153 @@ mod tests {
         assert_eq!(condense_stderr("   \n  \n"), "", "whitespace-only stderr condenses to nothing");
         let condensed = condense_stderr(&"x".repeat(500));
         assert!(condensed.chars().count() <= 200, "detail stays bounded: {}", condensed.chars().count());
+    }
+
+    // --- scan completion notifications (Ro-2) --------------------------------
+    //
+    // finish_run used to notify only on run status `ok`: exactly the scan that
+    // needs to be heard about — a degraded one (run status `partial`, bug B1)
+    // stayed silent. These tests pin the honest behavior: `partial` sends its
+    // own warning notification naming the degraded engines in the same form
+    // the CLI's `warn_degraded_scan` prints them on stderr.
+
+    /// A partial run (setting on) must send one warning notification that
+    /// names the degraded engines — and nothing else: healthy engines stay
+    /// out of the warning, the "Scan finished" title must not appear.
+    #[test]
+    fn partial_run_sends_scan_incomplete_notification_with_degraded_engines() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        db.set_setting("notify_scan_complete", &json!(true)).unwrap();
+        let p = project(&db, &NewProject { name: "degraded-proj".into(), source_type: "local".into(), ..Default::default() });
+        let run = ScanRun {
+            project_id: p.id.clone(),
+            status: "partial".into(),
+            components: 12,
+            findings_total: 3,
+            findings_new: 1,
+            engines: vec![
+                EngineOutcome { engine: "syft".into(), status: "ok".into(), ..Default::default() },
+                EngineOutcome { engine: "osv-scanner".into(), status: "error".into(), detail: "No package sources found".into(), ..Default::default() },
+                EngineOutcome { engine: "grype".into(), status: "unavailable".into(), detail: "container image scan needs Grype or Trivy".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        finish_run(&db, &run, &p).unwrap();
+        let c = db.lock();
+        let rows: Vec<(String, String, String, Option<String>, Option<String>)> = c
+            .prepare("SELECT kind, title, body, severity, link FROM notifications ORDER BY rowid").unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap()
+            .collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(rows.len(), 1, "exactly one notification for a partial run, got: {:?}", rows);
+        let (kind, title, body, severity, link) = (&rows[0].0, &rows[0].1, &rows[0].2, &rows[0].3, &rows[0].4);
+        assert_eq!(kind, "scan");
+        assert_eq!(title, "Scan incomplete · degraded-proj", "warning title, never 'Scan finished'");
+        assert!(body.contains("2 engine(s) degraded:"), "count matches the degraded engines only: {body}");
+        assert!(body.contains("osv-scanner [error] No package sources found"), "degraded engine named in the CLI warning form: {body}");
+        assert!(body.contains("grype [unavailable] container image scan needs Grype or Trivy"), "every degraded engine named: {body}");
+        assert!(!body.contains("syft"), "healthy engines are not part of the warning: {body}");
+        assert_eq!(severity.as_deref(), Some("warning"), "the warning severity is honest metadata");
+        assert_eq!(link.as_deref(), Some(format!("/assets/{}", p.id).as_str()));
+    }
+
+    /// The notify_scan_complete gate (default off) must hold for the warning
+    /// too: no setting, no notification — the warning is not a backdoor.
+    #[test]
+    fn partial_run_without_scan_complete_setting_stays_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let p = project(&db, &NewProject { name: "silent-proj".into(), source_type: "local".into(), ..Default::default() });
+        let run = ScanRun {
+            project_id: p.id.clone(),
+            status: "partial".into(),
+            engines: vec![EngineOutcome { engine: "osv-scanner".into(), status: "error".into(), detail: "boom".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        finish_run(&db, &run, &p).unwrap();
+        let c = db.lock();
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM notifications", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "notify_scan_complete defaults off: no notification");
+    }
+
+    /// Regression guard for the existing behavior: an `ok` run keeps sending
+    /// exactly the old "Scan finished" notification (severity NULL) — and
+    /// never the warning title.
+    #[test]
+    fn ok_run_keeps_scan_finished_notification() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        db.set_setting("notify_scan_complete", &json!(true)).unwrap();
+        let p = project(&db, &NewProject { name: "healthy-proj".into(), source_type: "local".into(), ..Default::default() });
+        let run = ScanRun {
+            project_id: p.id.clone(),
+            status: "ok".into(),
+            components: 4,
+            findings_total: 2,
+            findings_new: 2,
+            engines: vec![EngineOutcome { engine: "syft".into(), status: "ok".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        finish_run(&db, &run, &p).unwrap();
+        let c = db.lock();
+        let rows: Vec<(String, String, Option<String>)> = c
+            .prepare("SELECT kind, title, severity FROM notifications ORDER BY rowid").unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+            .collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "scan");
+        assert_eq!(rows[0].1, "Scan finished · healthy-proj");
+        assert_eq!(rows[0].2, None, "the ok notification carries no severity, as before");
+    }
+
+    /// The degraded-engine list must match the CLI's `warn_degraded_scan`
+    /// format one-to-one: degraded engines only, original order,
+    /// `engine [status] detail` with the detail truncated at 80 chars,
+    /// joined with " · ". A warning must name its cause: an empty list
+    /// yields no text to send.
+    #[test]
+    fn degraded_engine_list_matches_cli_warning_format() {
+        let eo = |engine: &str, status: &str, detail: &str| EngineOutcome { engine: engine.into(), status: status.into(), detail: detail.into(), ..Default::default() };
+        let engines = vec![
+            eo("syft", "ok", ""),
+            eo("osv-scanner", "error", "No package sources found"),
+            eo("grype", "unavailable", "container image scan needs Grype or Trivy"),
+            eo("trivy", "not-installed", ""),
+        ];
+        let (n, list) = degraded_engine_list(&engines);
+        assert_eq!(n, 2, "only error/unavailable/partial count as degraded (same rule as aggregate_scan_status)");
+        assert_eq!(list, "osv-scanner [error] No package sources found · grype [unavailable] container image scan needs Grype or Trivy");
+        // detail truncation mirrors the CLI's trunc(detail, 80)
+        let long = "x".repeat(200);
+        let (_, list) = degraded_engine_list(&[eo("sbom-files", "partial", &long)]);
+        let detail_part = list.strip_prefix("sbom-files [partial] ").unwrap();
+        assert_eq!(detail_part.chars().count(), 80, "detail bounded at 80 chars like the stderr warning");
+        assert!(detail_part.ends_with('…'), "truncation is visible");
+        // empty list: a warning with no named cause must never be sent
+        assert_eq!(degraded_engine_list(&[]), (0, String::new()));
+        assert_eq!(degraded_engine_list(&[eo("syft", "ok", ""), eo("trivy", "skipped", "")]), (0, String::new()));
+    }
+
+    /// Defensive pin: a `partial` run whose engine list names no degraded
+    /// engine (only possible via direct DB writes; aggregate_scan_status
+    /// guarantees at least one) must stay silent instead of sending a
+    /// content-free "0 engine(s) degraded" warning.
+    #[test]
+    fn partial_run_without_nameable_degraded_engines_stays_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        db.set_setting("notify_scan_complete", &json!(true)).unwrap();
+        let p = project(&db, &NewProject { name: "odd-proj".into(), source_type: "local".into(), ..Default::default() });
+        let run = ScanRun {
+            project_id: p.id.clone(),
+            status: "partial".into(),
+            engines: vec![EngineOutcome { engine: "syft".into(), status: "ok".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        finish_run(&db, &run, &p).unwrap();
+        let c = db.lock();
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM notifications", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "a warning that cannot name its cause is not sent");
     }
 
     // --- Cross-engine dedup policy ------------------------------------------

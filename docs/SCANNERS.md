@@ -29,6 +29,12 @@ Engine status meanings: `ok` — the engine ran and reported; `partial` — the 
 
 **Overall scan status** (`scan_runs.status`): `ok` only when every engine ended `ok`, `not-installed` or a justified `skipped`. One engine on `error`, `unavailable` or `partial` degrades the run to `partial` — the scan completed and recorded everything it found, but its result is incomplete. `failed` stays reserved for a pipeline abort. A `partial` scan prints `Scan partial …` plus a warning naming the degraded engines (CLI: on stderr, exit code stays 0) instead of `Scan ok`.
 
+**Completion notifications** (engine-side, gated by the `notify_scan_complete` setting, default off — the same gate for every status):
+
+- `ok` → one `scan` notification `Scan finished · {project}` with the component/finding summary (severity unset).
+- `partial` → one `scan` notification `Scan incomplete · {project}` with severity `warning`; the body names the degraded engines in the exact form of the CLI's stderr warning: `{n} engine(s) degraded: {engine} [{status}] {detail}` (detail truncated at 80 chars), joined with ` · `. A degraded scan must be heard, not silent — the notification and the stderr warning tell one story. If no degraded engine can be named (only possible via direct DB writes), no warning is sent: a warning must name its cause.
+- `failed` → no completion notification, by construction: `failed` is set on the error path of `run_scan`, which never calls `finish_run`; every caller surfaces the failure itself (CLI: `Scan failed: …` on stderr with non-zero exit, API: error response). An engine-level `error` is not a run status — it degrades the run to `partial` and is covered by the notification above.
+
 ## Scan progress (live)
 
 Long scans must never be silent. While a scan runs, the engine records the current step in the `scan_progress` table (one row per project: `project_id`, `run_id`, `step`, `detail`, `updated_at`) and broadcasts every step change as an SSE event:
