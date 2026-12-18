@@ -429,4 +429,71 @@ mod tests {
         let res = parse_sbom(r#"{"bomFormat": "CycloneDX", "specVersion": "1.5", "components": []}"#, "p1").unwrap();
         assert_eq!(res.format, "CycloneDX");
     }
+
+    /// Syft's actual CycloneDX license shapes flow into the component record
+    /// (S16): `{"license": {"id": …}}` (what syft emits for npm packages), a
+    /// bare license `name`, and an SPDX `expression`. A component without any
+    /// licenses key stays None — unknown must not become a placeholder.
+    #[test]
+    fn cyclonedx_parser_accepts_syft_license_shapes() {
+        let doc = json!({
+            "bomFormat": "CycloneDX", "specVersion": "1.5",
+            "components": [
+                {"type": "library", "name": "accepts", "version": "1.3.9", "purl": "pkg:npm/accepts@1.3.9",
+                 "licenses": [{"license": {"id": "MIT"}}]},
+                {"type": "library", "name": "styled", "version": "1.0.0", "purl": "pkg:npm/styled@1.0.0",
+                 "licenses": [{"license": {"name": "MIT License"}}]},
+                {"type": "library", "name": "dual", "version": "2.0.0", "purl": "pkg:cargo/dual@2.0.0",
+                 "licenses": [{"expression": "MIT OR Apache-2.0"}]}
+            ]
+        });
+        let res = parse_cyclonedx(&doc, "p1");
+        let by_name = |n: &str| res.components.iter().find(|c| c.name == n).unwrap();
+        assert_eq!(by_name("accepts").license.as_deref(), Some("MIT"), "syft emits license.id for npm packages");
+        assert_eq!(by_name("styled").license.as_deref(), Some("MIT License"), "license.name is honored");
+        assert_eq!(by_name("dual").license.as_deref(), Some("MIT OR Apache-2.0"), "SPDX expression is honored");
+    }
+
+    /// End-to-end document chain (the scan pipeline re-parses the stored
+    /// SBOM text): a Syft-shaped CycloneDX document carries licenses through
+    /// parse → export → parse unchanged, so what store_inventory persists is
+    /// exactly what syft reported.
+    #[test]
+    fn license_survives_parse_export_parse_roundtrip() {
+        let doc = json!({
+            "bomFormat": "CycloneDX", "specVersion": "1.5",
+            "components": [
+                {"type": "library", "name": "accepts", "version": "1.3.9", "purl": "pkg:npm/accepts@1.3.9",
+                 "licenses": [{"license": {"id": "MIT"}}]},
+                {"type": "library", "name": "adler2", "version": "2.0.1", "purl": "pkg:cargo/adler2@2.0.1"}
+            ]
+        });
+        let parsed = parse_cyclonedx(&doc, "p1");
+        let project = Project { id: "p1".into(), name: "Repo".into(), ..Default::default() };
+        let exported = export_cyclonedx(&project, &parsed.components, &parsed.edges, &[]);
+        // the exported document carries the license exactly once …
+        let comps = exported["components"].as_array().unwrap();
+        let acc = comps.iter().find(|c| c["name"] == "accepts").unwrap();
+        assert_eq!(acc["licenses"], json!([{"license": {"name": "MIT"}}]), "license is exported for the component");
+        let adl = comps.iter().find(|c| c["name"] == "adler2").unwrap();
+        assert!(adl.get("licenses").is_none(), "component without license must not grow a placeholder licenses field");
+        // … and survives a re-parse (what run_scan_inner does with sbom_text)
+        let reparsed = parse_cyclonedx(&exported, "p1");
+        assert_eq!(reparsed.components.iter().find(|c| c.name == "accepts").unwrap().license.as_deref(), Some("MIT"));
+        assert_eq!(reparsed.components.iter().find(|c| c.name == "adler2").unwrap().license, None);
+    }
+
+    /// SPDX export: a known license fills licenseConcluded/licenseDeclared, an
+    /// unknown one stays the SPDX-conformant NOASSERTION (never empty).
+    #[test]
+    fn spdx_export_uses_license_or_noassertion() {
+        let mk = |lic: Option<&str>| Component { name: "x".into(), ecosystem: "npm".into(), license: lic.map(|s| s.to_string()), ..Default::default() };
+        let project = Project { id: "p1".into(), name: "Repo".into(), ..Default::default() };
+        let with = export_spdx(&project, &[mk(Some("MIT"))]);
+        assert_eq!(with["packages"][0]["licenseConcluded"], "MIT");
+        assert_eq!(with["packages"][0]["licenseDeclared"], "MIT");
+        let without = export_spdx(&project, &[mk(None)]);
+        assert_eq!(without["packages"][0]["licenseConcluded"], "NOASSERTION");
+        assert_eq!(without["packages"][0]["licenseDeclared"], "NOASSERTION");
+    }
 }

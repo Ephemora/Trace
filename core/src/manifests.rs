@@ -18,6 +18,11 @@ pub struct ParsedPackage {
     pub purl: Option<String>,
     pub direct: bool,
     pub found_by: Option<String>,
+    /// License as recorded by the manifest itself (S16). Only parsers whose
+    /// format actually carries license data set it (npm package-lock v1/v2/v3
+    /// `license` fields); formats without license data (Cargo.lock, go.sum, …)
+    /// leave it None — a missing license is never invented.
+    pub license: Option<String>,
     pub edges: Vec<String>,
 }
 
@@ -104,10 +109,14 @@ fn parse_package_lock(content: &str) -> Vec<ParsedPackage> {
             // must not become `core`. Stripping the scope made vulnerability
             // matchers collide with unrelated unscoped packages (e.g. malware
             // advisories published under the bare name).
+            // S16: lockfileVersion 2/3 entries carry the package's `license`
+            // (string) as npm recorded it at install time — taken over as-is.
+            // A missing/null/object-valued field yields None: nothing invented.
+            let license = info.get("license").and_then(|x| x.as_str()).map(|s| s.to_string()).filter(|s| !s.is_empty());
             out.push(ParsedPackage {
                 name: name.clone(),
                 version: Some(version), ecosystem: "npm".into(), purl: Some(purl), direct,
-                found_by: Some("npm package-lock.json parser".into()), edges: Vec::new(),
+                found_by: Some("npm package-lock.json parser".into()), license, edges: Vec::new(),
             });
         }
         // direct edges from the root
@@ -128,7 +137,9 @@ fn parse_package_lock(content: &str) -> Vec<ParsedPackage> {
                 let purl = npm_purl(name, version);
                 let exists = out.iter().any(|x| x.purl.as_deref() == Some(purl.as_str()));
                 if !exists {
-                    out.push(ParsedPackage { name: name.clone(), version: Some(version.to_string()), ecosystem: "npm".into(), purl: Some(purl), direct, found_by: Some("npm package-lock.json parser".into()), edges: Vec::new() });
+                    // S16: v1 entries may also record a license string.
+                    let license = info.get("license").and_then(|x| x.as_str()).map(|s| s.to_string()).filter(|s| !s.is_empty());
+                    out.push(ParsedPackage { name: name.clone(), version: Some(version.to_string()), ecosystem: "npm".into(), purl: Some(purl), direct, found_by: Some("npm package-lock.json parser".into()), license, edges: Vec::new() });
                 }
                 if let Some(req) = info.get("requires").and_then(|r| r.as_object()) {
                     let parent = npm_purl(name, version);
@@ -160,7 +171,7 @@ fn parse_package_json(content: &str) -> Vec<ParsedPackage> {
                 let range = range.as_str().unwrap_or("").trim();
                 // only exact pins are recorded; ranges are not installed versions
                 if range.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) && range.chars().all(|c| c.is_ascii_digit() || c == '.') {
-                    out.push(ParsedPackage { name: name.clone(), version: Some(range.to_string()), ecosystem: "npm".into(), purl: Some(npm_purl(name, range)), direct: true, found_by: Some("package.json (exact pin only)".into()), edges: vec![] });
+                    out.push(ParsedPackage { name: name.clone(), version: Some(range.to_string()), ecosystem: "npm".into(), purl: Some(npm_purl(name, range)), direct: true, found_by: Some("package.json (exact pin only)".into()), license: None, edges: vec![] });
                 }
             }
         }
@@ -185,7 +196,7 @@ fn parse_yarn_lock(content: &str) -> Vec<ParsedPackage> {
                         // keep the npm scope: yarn keys are "@scope/name@range" and
                         // rsplitn on '@' already left us with "@scope/name"
                         name: name.clone(), version: Some(ver.to_string()), ecosystem: "npm".into(),
-                        purl: Some(purl), direct: true, found_by: Some("yarn.lock parser".into()), edges: vec![],
+                        purl: Some(purl), direct: true, found_by: Some("yarn.lock parser".into()), license: None, edges: vec![],
                     });
                 }
             }
@@ -214,7 +225,7 @@ fn parse_pnpm_lock(content: &str) -> Vec<ParsedPackage> {
             let purl = npm_purl(name_clean, ver);
             if !out.iter().any(|x: &ParsedPackage| x.purl.as_deref() == Some(purl.as_str())) {
                 // keep the npm scope ("@scope/name") — see parse_package_lock
-                out.push(ParsedPackage { name: name_clean.to_string(), version: Some(ver.to_string()), ecosystem: "npm".into(), purl: Some(purl), direct: true, found_by: Some("pnpm-lock.yaml parser".into()), edges: vec![] });
+                out.push(ParsedPackage { name: name_clean.to_string(), version: Some(ver.to_string()), ecosystem: "npm".into(), purl: Some(purl), direct: true, found_by: Some("pnpm-lock.yaml parser".into()), license: None, edges: vec![] });
             }
         }
     }
@@ -236,7 +247,7 @@ fn parse_requirements(content: &str) -> Vec<ParsedPackage> {
         let n = normalize_py_name(name);
         if n.is_empty() || v.is_empty() { continue; }
         let purl = format!("pkg:pypi/{n}@{v}");
-        out.push(ParsedPackage { name: n, version: Some(v), ecosystem: "pypi".into(), purl: Some(purl), direct: true, found_by: Some("requirements.txt parser".into()), edges: vec![] });
+        out.push(ParsedPackage { name: n, version: Some(v), ecosystem: "pypi".into(), purl: Some(purl), direct: true, found_by: Some("requirements.txt parser".into()), license: None, edges: vec![] });
     }
     out
 }
@@ -251,7 +262,7 @@ fn parse_poetry_lock(content: &str) -> Vec<ParsedPackage> {
             let n = normalize_py_name(name);
             let purl = format!("pkg:pypi/{n}@{version}");
             let edges = deps.iter().filter_map(|(d, v)| v.as_ref().map(|v| format!("pkg:pypi/{}@{}", normalize_py_name(d), v.trim_start_matches('^').trim_start_matches('~').trim_start_matches('=')))).collect();
-            out.push(ParsedPackage { name: n, version: Some(version.clone()), ecosystem: "pypi".into(), purl: Some(purl), direct: false, found_by: Some("poetry.lock parser".into()), edges });
+            out.push(ParsedPackage { name: n, version: Some(version.clone()), ecosystem: "pypi".into(), purl: Some(purl), direct: false, found_by: Some("poetry.lock parser".into()), license: None, edges });
         }
         name.clear(); version.clear(); deps.clear();
     };
@@ -293,7 +304,7 @@ fn parse_pyproject(content: &str) -> Vec<ParsedPackage> {
                 if v.starts_with('^') || v.starts_with('~') || v.starts_with('>') || v.starts_with('<') { continue; }
                 if v.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
                     let n = normalize_py_name(k);
-                    out.push(ParsedPackage { name: n.clone(), version: Some(v.to_string()), ecosystem: "pypi".into(), purl: Some(format!("pkg:pypi/{n}@{v}")), direct: true, found_by: Some("pyproject.toml (exact pins)".into()), edges: vec![] });
+                    out.push(ParsedPackage { name: n.clone(), version: Some(v.to_string()), ecosystem: "pypi".into(), purl: Some(format!("pkg:pypi/{n}@{v}")), direct: true, found_by: Some("pyproject.toml (exact pins)".into()), license: None, edges: vec![] });
                 }
             }
         }
@@ -302,7 +313,7 @@ fn parse_pyproject(content: &str) -> Vec<ParsedPackage> {
             if let Some((n, v)) = s.split_once("==") {
                 let n = normalize_py_name(n);
                 let v = v.trim_end_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '.'));
-                if !v.is_empty() { out.push(ParsedPackage { name: n.clone(), version: Some(v.to_string()), ecosystem: "pypi".into(), purl: Some(format!("pkg:pypi/{n}@{v}")), direct: true, found_by: Some("pyproject.toml (exact pins)".into()), edges: vec![] }); }
+                if !v.is_empty() { out.push(ParsedPackage { name: n.clone(), version: Some(v.to_string()), ecosystem: "pypi".into(), purl: Some(format!("pkg:pypi/{n}@{v}")), direct: true, found_by: Some("pyproject.toml (exact pins)".into()), license: None, edges: vec![] }); }
             }
         }
     }
@@ -318,7 +329,7 @@ fn parse_pipfile_lock(content: &str) -> Vec<ParsedPackage> {
                 let ver = info.get("version").and_then(|x| x.as_str()).map(|s| s.trim_start_matches('=').to_string());
                 if let Some(ver) = ver {
                     let n = normalize_py_name(name);
-                    out.push(ParsedPackage { name: n.clone(), version: Some(ver.clone()), ecosystem: "pypi".into(), purl: Some(format!("pkg:pypi/{n}@{ver}")), direct: section == "default", found_by: Some("Pipfile.lock parser".into()), edges: vec![] });
+                    out.push(ParsedPackage { name: n.clone(), version: Some(ver.clone()), ecosystem: "pypi".into(), purl: Some(format!("pkg:pypi/{n}@{ver}")), direct: section == "default", found_by: Some("Pipfile.lock parser".into()), license: None, edges: vec![] });
                 }
             }
         }
@@ -336,7 +347,7 @@ pub fn parse_cargo_lock(content: &str) -> Vec<ParsedPackage> {
         // workspace members have neither a registry nor a git source: they are not dependencies
         if !name.is_empty() && !version.is_empty() && source.starts_with("registry") {
             let purl = format!("pkg:cargo/{}@{}", name, version);
-            out.push(ParsedPackage { name: name.clone(), version: Some(version.clone()), ecosystem: "cargo".into(), purl: Some(purl), direct: false, found_by: Some("Cargo.lock parser".into()), edges: deps.clone() });
+            out.push(ParsedPackage { name: name.clone(), version: Some(version.clone()), ecosystem: "cargo".into(), purl: Some(purl), direct: false, found_by: Some("Cargo.lock parser".into()), license: None, edges: deps.clone() });
         }
         name.clear(); version.clear(); source.clear(); deps.clear();
     };
@@ -412,7 +423,7 @@ fn parse_cargo_toml(content: &str) -> Vec<ParsedPackage> {
                     // carries semver ranges ("1", "0.4") — recording those as
                     // versions produced junk components and false findings.
                     if v.matches('.').count() >= 2 {
-                        out.push(ParsedPackage { name: k.to_string(), version: Some(v.to_string()), ecosystem: "cargo".into(), purl: Some(format!("pkg:cargo/{k}@{v}")), direct: true, found_by: Some("Cargo.toml (exact pins)".into()), edges: vec![] });
+                        out.push(ParsedPackage { name: k.to_string(), version: Some(v.to_string()), ecosystem: "cargo".into(), purl: Some(format!("pkg:cargo/{k}@{v}")), direct: true, found_by: Some("Cargo.toml (exact pins)".into()), license: None, edges: vec![] });
                     }
                 }
             }
@@ -465,6 +476,68 @@ pub fn cargo_direct_names_excluding(root: &Path, excl: &crate::exclude::Excludes
     }
     for own in &first_party { direct.remove(own); }
     direct
+}
+
+/// License expressions declared by the `[package]` table of every Cargo.toml
+/// under `root` (S16): crate name → `license` string, taken over as written
+/// (an SPDX expression like `MIT OR Apache-2.0`). The map fills the license
+/// gap of Cargo.lock — the lockfile records no licenses at all, and dependency
+/// licenses live in the crates.io registry, not in the project tree, so only
+/// crates whose manifest IS in the tree (workspace members, vendored crates)
+/// get a license this way. A manifest that only declares `license-file` or
+/// `license.workspace` contributes nothing: no license is ever invented.
+///
+/// M-01/WP4: reuses the shared bounded, symlink-safe walker with the project's
+/// exclude patterns, so an excluded manifest contributes no license either.
+pub fn cargo_license_map_excluding(root: &Path, excl: &crate::exclude::Excludes) -> HashMap<String, String> {
+    let mut manifests = Vec::new();
+    let mut _locks = Vec::new();
+    walk_cargo_files_excluding(root, 0, "", &mut manifests, &mut _locks, excl);
+    let mut out: HashMap<String, String> = HashMap::new();
+    for m in &manifests {
+        let Ok(content) = std::fs::read_to_string(m) else { continue };
+        if let Some((name, license)) = cargo_toml_package_license(&content) {
+            out.entry(name).or_insert(license);
+        }
+    }
+    out
+}
+
+/// `[package] name` + `license` string of one Cargo.toml (S16). `None` when
+/// the manifest has no `[package]` table (virtual workspace root), no `name`,
+/// or no plain-string `license` — `license-file`, `license.workspace` and
+/// object forms are deliberately not treated as a license expression.
+fn cargo_toml_package_license(content: &str) -> Option<(String, String)> {
+    let mut name: Option<String> = None;
+    let mut license: Option<String> = None;
+    let mut in_package = false;
+    for line in content.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_package = t == "[package]";
+            continue;
+        }
+        if !in_package { continue; }
+        if let Some((k, v)) = t.split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            // take the first `name = "…"` and the first string `license = "…"`;
+            // later occurrences (e.g. a re-declared key) do not overwrite
+            if k == "name" && name.is_none() {
+                let s = v.trim_matches('"');
+                if !s.is_empty() { name = Some(s.to_string()); }
+            } else if k == "license" && license.is_none() {
+                // only a plain quoted string is a license expression; `{ … }`
+                // object forms and workspace inheritance are ignored
+                if v.starts_with('"') {
+                    let s = v.trim_matches('"');
+                    if !s.is_empty() { license = Some(s.to_string()); }
+                }
+            }
+        }
+        if name.is_some() && license.is_some() { break; }
+    }
+    Some((name?, license?))
 }
 
 /// Purls (`pkg:cargo/name@version`) of the locked crate versions that a
@@ -649,7 +722,7 @@ fn parse_go_mod(content: &str) -> Vec<ParsedPackage> {
         if let Some(r) = rest {
             let p: Vec<&str> = r.split_whitespace().collect();
             if p.len() >= 2 && p[1].starts_with('v') {
-                out.push(ParsedPackage { name: p[0].to_string(), version: Some(p[1].to_string()), ecosystem: "go".into(), purl: Some(format!("pkg:golang/{}@{}", p[0], p[1])), direct: true, found_by: Some("go.mod parser".into()), edges: vec![] });
+                out.push(ParsedPackage { name: p[0].to_string(), version: Some(p[1].to_string()), ecosystem: "go".into(), purl: Some(format!("pkg:golang/{}@{}", p[0], p[1])), direct: true, found_by: Some("go.mod parser".into()), license: None, edges: vec![] });
             }
         }
     }
@@ -665,7 +738,7 @@ fn parse_go_sum(content: &str) -> Vec<ParsedPackage> {
         let ver = p[1].trim_end_matches("/go.mod");
         let purl = format!("pkg:golang/{}@{}", p[0], ver);
         if out.iter().any(|x| x.purl.as_deref() == Some(purl.as_str())) { continue; }
-        out.push(ParsedPackage { name: p[0].to_string(), version: Some(ver.to_string()), ecosystem: "go".into(), purl: Some(purl), direct: false, found_by: Some("go.sum parser".into()), edges: vec![] });
+        out.push(ParsedPackage { name: p[0].to_string(), version: Some(ver.to_string()), ecosystem: "go".into(), purl: Some(purl), direct: false, found_by: Some("go.sum parser".into()), license: None, edges: vec![] });
     }
     out
 }
@@ -687,7 +760,7 @@ fn parse_pom(content: &str) -> Vec<ParsedPackage> {
         let purl = if version.is_empty() || version.contains('$') { None } else { Some(format!("pkg:maven/{g}/{a}@{version}")) };
         let name = format!("{g}:{a}");
         if out.iter().any(|x: &ParsedPackage| x.name == name && x.version == Some(version.clone())) { continue; }
-        out.push(ParsedPackage { name, version: if version.is_empty() || version.contains('$') { None } else { Some(version) }, ecosystem: "maven".into(), purl, direct: true, found_by: Some("pom.xml parser".into()), edges: vec![] });
+        out.push(ParsedPackage { name, version: if version.is_empty() || version.contains('$') { None } else { Some(version) }, ecosystem: "maven".into(), purl, direct: true, found_by: Some("pom.xml parser".into()), license: None, edges: vec![] });
     }
     out
 }
@@ -700,7 +773,7 @@ fn parse_csproj(content: &str) -> Vec<ParsedPackage> {
         let (n, v) = (caps[1].to_string(), caps[2].trim_start_matches('[').trim_end_matches(']').to_string());
         let v = v.split(',').next().unwrap_or("").trim().to_string();
         if v.is_empty() || v.contains('*') { continue; }
-        out.push(ParsedPackage { name: n.clone(), version: Some(v.clone()), ecosystem: "nuget".into(), purl: Some(format!("pkg:nuget/{n}@{v}")), direct: true, found_by: Some(".csproj parser".into()), edges: vec![] });
+        out.push(ParsedPackage { name: n.clone(), version: Some(v.clone()), ecosystem: "nuget".into(), purl: Some(format!("pkg:nuget/{n}@{v}")), direct: true, found_by: Some(".csproj parser".into()), license: None, edges: vec![] });
     }
     out
 }
@@ -717,7 +790,7 @@ fn parse_nuget_lock(content: &str) -> Vec<ParsedPackage> {
                     if let Some(ver) = ver {
                         let purl = format!("pkg:nuget/{name}@{ver}");
                         if out.iter().any(|x: &ParsedPackage| x.purl.as_deref() == Some(purl.as_str())) { continue; }
-                        out.push(ParsedPackage { name: name.clone(), version: Some(ver.to_string()), ecosystem: "nuget".into(), purl: Some(purl), direct: ty == "Direct", found_by: Some("packages.lock.json parser".into()), edges: vec![] });
+                        out.push(ParsedPackage { name: name.clone(), version: Some(ver.to_string()), ecosystem: "nuget".into(), purl: Some(purl), direct: ty == "Direct", found_by: Some("packages.lock.json parser".into()), license: None, edges: vec![] });
                     }
                 }
             }
@@ -732,7 +805,7 @@ fn parse_gradle(content: &str) -> Vec<ParsedPackage> {
     for c in re.captures_iter(content) {
         let (g, a, v) = (c[1].to_string(), c[2].to_string(), c[3].to_string());
         if v.contains('$') || v.contains('+') { continue; }
-        out.push(ParsedPackage { name: format!("{g}:{a}"), version: Some(v.clone()), ecosystem: "maven".into(), purl: Some(format!("pkg:maven/{g}/{a}@{v}")), direct: true, found_by: Some("Gradle build file parser".into()), edges: vec![] });
+        out.push(ParsedPackage { name: format!("{g}:{a}"), version: Some(v.clone()), ecosystem: "maven".into(), purl: Some(format!("pkg:maven/{g}/{a}@{v}")), direct: true, found_by: Some("Gradle build file parser".into()), license: None, edges: vec![] });
     }
     out
 }
@@ -752,7 +825,7 @@ fn parse_gemfile_lock(content: &str) -> Vec<ParsedPackage> {
                 let ver = ver.split_whitespace().next().unwrap_or(ver);
                 let purl = format!("pkg:gem/{name}@{ver}");
                 if !out.iter().any(|x: &ParsedPackage| x.purl.as_deref() == Some(purl.as_str())) {
-                    out.push(ParsedPackage { name: name.to_string(), version: Some(ver.to_string()), ecosystem: "gem".into(), purl: Some(purl), direct: true, found_by: Some("Gemfile.lock parser".into()), edges: vec![] });
+                    out.push(ParsedPackage { name: name.to_string(), version: Some(ver.to_string()), ecosystem: "gem".into(), purl: Some(purl), direct: true, found_by: Some("Gemfile.lock parser".into()), license: None, edges: vec![] });
                 }
             }
         }
@@ -768,7 +841,7 @@ fn parse_composer_lock(content: &str) -> Vec<ParsedPackage> {
             for p in pkgs {
                 let (Some(n), Some(ver)) = (p.get("name").and_then(|x| x.as_str()), p.get("version").and_then(|x| x.as_str())) else { continue };
                 let ver = ver.trim_start_matches('v');
-                out.push(ParsedPackage { name: n.to_string(), version: Some(ver.to_string()), ecosystem: "composer".into(), purl: Some(format!("pkg:composer/{n}@{ver}")), direct: key == "packages", found_by: Some("composer.lock parser".into()), edges: vec![] });
+                out.push(ParsedPackage { name: n.to_string(), version: Some(ver.to_string()), ecosystem: "composer".into(), purl: Some(format!("pkg:composer/{n}@{ver}")), direct: key == "packages", found_by: Some("composer.lock parser".into()), license: None, edges: vec![] });
             }
         }
     }
@@ -944,6 +1017,57 @@ mod tests {
         assert_eq!(pkgs.len(), 3);
         assert!(pkgs.iter().find(|p| p.name == "express").unwrap().direct);
         assert!(pkgs.iter().any(|p| p.purl.as_deref() == Some("pkg:npm/ms@2.1.3")));
+    }
+    /// S16: npm package-lock v2/v3 entries carry the license npm recorded at
+    /// install time. String values are taken over as-is; null, object forms
+    /// and missing fields stay None — no license is ever invented.
+    #[test]
+    fn package_lock_carries_license_fields() {
+        let lock = r#"{"name":"demo","lockfileVersion":3,"packages":{
+            "":{"name":"demo","dependencies":{"express":"^4.17.0"}},
+            "node_modules/express":{"version":"4.17.1","license":"MIT"},
+            "node_modules/ms":{"version":"2.1.3","license":null},
+            "node_modules/lodash":{"version":"4.17.15"},
+            "node_modules/weird":{"version":"1.0.0","license":{"type":"MIT"}}}}"#;
+        let pkgs = parse_package_lock(lock);
+        let by = |n: &str| pkgs.iter().find(|p| p.name == n).unwrap();
+        assert_eq!(by("express").license.as_deref(), Some("MIT"));
+        assert_eq!(by("ms").license, None, "null license is not a license");
+        assert_eq!(by("lodash").license, None, "missing license stays None");
+        assert_eq!(by("weird").license, None, "object-shaped license is not coerced");
+        // v1 lockfiles carry licenses in the nested dependency entries
+        let v1 = r#"{"name":"old","lockfileVersion":1,"dependencies":{"express":{"version":"4.17.1","license":"MIT"},"ms":{"version":"2.0.0"}}}"#;
+        let pkgs = parse_package_lock(v1);
+        assert_eq!(pkgs.iter().find(|p| p.name == "express").unwrap().license.as_deref(), Some("MIT"));
+        assert_eq!(pkgs.iter().find(|p| p.name == "ms").unwrap().license, None);
+    }
+    /// S16: the Cargo.toml license map covers crates whose manifest is in the
+    /// tree (workspace members) with their `license` expression; `license-file`
+    /// alone, workspace inheritance and excluded or skipped directories
+    /// contribute nothing.
+    #[test]
+    fn cargo_license_map_reads_package_license_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: &str, content: &str| {
+            let p = dir.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, content).unwrap();
+        };
+        write("Cargo.toml", "[workspace]\nmembers = [\"m1\", \"m2\", \"skipped-m\", \"excluded-m\"]\n");
+        write("m1/Cargo.toml", "[package]\nname = \"m1\"\nversion = \"0.1.0\"\nlicense = \"MIT OR Apache-2.0\"\n");
+        write("m2/Cargo.toml", "[package]\nname = \"m2\"\nversion = \"0.1.0\"\nlicense-file = \"LICENSE.md\"\n");
+        // inherited + object forms and a virtual root must not invent values
+        write("skipped-m/Cargo.toml", "[package]\nname = \"skipped-m\"\nlicense.workspace = true\n");
+        // under a skipped walk directory (node_modules) and under an excluded path
+        write("node_modules/hidden/Cargo.toml", "[package]\nname = \"hidden\"\nlicense = \"Hidden\"\n");
+        write("excluded-m/Cargo.toml", "[package]\nname = \"excluded-m\"\nlicense = \"Secret\"\n");
+        let e = crate::exclude::Excludes::from_raw(&["excluded-m".to_string()]);
+        let map = cargo_license_map_excluding(dir.path(), &e);
+        assert_eq!(map.get("m1").map(|s| s.as_str()), Some("MIT OR Apache-2.0"), "SPDX expression taken over as written");
+        assert!(!map.contains_key("m2"), "license-file alone is not a license expression");
+        assert!(!map.contains_key("skipped-m"), "workspace inheritance is not a license");
+        assert!(!map.contains_key("hidden"), "node_modules is never walked");
+        assert!(!map.contains_key("excluded-m"), "excluded manifests contribute nothing (WP4)");
     }
     #[test]
     fn package_lock_keeps_npm_scopes() {

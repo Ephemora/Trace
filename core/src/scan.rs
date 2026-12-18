@@ -596,6 +596,13 @@ fn apply_cargo_direct_flags(comps: &mut [Component], root: &Path, excl: &crate::
 /// Build a CycloneDX document from our own manifest parsers.
 fn build_manual_sbom(db: &Db, project: &Project, root: &Path, manifests: &[PathBuf]) -> Result<(String, i64, Vec<String>, Vec<String>)> {
     let ts = now();
+    // S16: licenses reach the inventory through the manifest path — from the
+    // parsed manifest entry itself (npm package-lock carries a `license`
+    // field) and, for cargo, from the [package] license of every Cargo.toml
+    // in the tree (Cargo.lock records no licenses). Same exclude rules as the
+    // discovery walk, so an excluded manifest contributes no license either.
+    let excl = crate::exclude::Excludes::from_normalized(&project.exclude_patterns);
+    let cargo_licenses = crate::manifests::cargo_license_map_excluding(root, &excl);
     let mut comps: Vec<Component> = Vec::new();
     let mut edges: Vec<(String, String)> = Vec::new();
     let mut blocked: Vec<String> = Vec::new();
@@ -615,7 +622,7 @@ fn build_manual_sbom(db: &Db, project: &Project, root: &Path, manifests: &[PathB
                     local.insert(purl.clone(), id.clone());
                     // dedupe across manifests
                     if comps.iter().any(|c| c.purl.as_deref() == Some(purl.as_str())) { continue; }
-                    comps.push(Component { id, project_id: project.id.clone(), name: p.name.clone(), version: p.version.clone(), ecosystem: p.ecosystem.clone(), purl: Some(purl), found_by: p.found_by.clone(), direct: p.direct, created_at: ts.clone(), updated_at: ts.clone(), ..Default::default() });
+                    comps.push(Component { id, project_id: project.id.clone(), name: p.name.clone(), version: p.version.clone(), ecosystem: p.ecosystem.clone(), purl: Some(purl), found_by: p.found_by.clone(), license: p.license.clone().or_else(|| cargo_licenses.get(p.name.as_str()).cloned()), direct: p.direct, created_at: ts.clone(), updated_at: ts.clone(), ..Default::default() });
                 }
                 for p in &pkgs {
                     let from = p.purl.clone().unwrap_or_default();
@@ -1213,6 +1220,45 @@ mod tests {
     fn project(db: &Db, req: &NewProject) -> Project {
         disable_engines(db);
         create_project(db, req).unwrap()
+    }
+
+    /// S16: the manifest fallback carries licenses into the built SBOM — npm
+    /// from the package-lock `license` fields, cargo from the tree's Cargo.toml
+    /// `[package] license`. A package without any license source stays without
+    /// one. This is the only path the repo project's scans take (syft loses
+    /// the coverage check), so it decides whether the license column fills.
+    #[test]
+    fn build_manual_sbom_carries_licenses_from_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: &str, content: &str| {
+            let p = dir.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, content).unwrap();
+        };
+        write("Cargo.toml", "[workspace]\nmembers = [\"app\"]\n");
+        write("Cargo.lock", "[[package]]\nname = \"libc\"\nversion = \"0.2.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n");
+        write("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nlicense = \"MIT OR Apache-2.0\"\n");
+        write("package-lock.json", r#"{"name":"demo","lockfileVersion":3,"packages":{
+            "":{"name":"demo"},
+            "node_modules/express":{"version":"4.17.1","license":"MIT"},
+            "node_modules/left-pad":{"version":"1.3.0"}}}"#);
+        let db = Db::open_in_memory().unwrap();
+        let p = project(&db, &NewProject {
+            name: "lic".into(), source_type: "local".into(),
+            local_path: Some(dir.path().to_string_lossy().to_string()), ..Default::default()
+        });
+        let manifests = find_manifests(dir.path());
+        assert!(manifests.len() >= 2, "lockfiles are the manifests here");
+        let (doc, _count, _e, blocked) = build_manual_sbom(&db, &p, dir.path(), &manifests).unwrap();
+        // app/Cargo.toml pins no dependency versions — reported as skipped,
+        // exactly like the recorded "skipped: core/Cargo.toml" engine detail.
+        assert_eq!(blocked, vec!["app/Cargo.toml".to_string()]);
+        let parsed = sbom::parse_sbom(&doc, &p.id).unwrap();
+        let by = |n: &str| parsed.components.iter().find(|c| c.name == n).unwrap();
+        assert_eq!(by("express").license.as_deref(), Some("MIT"), "npm lockfile license flows through");
+        assert_eq!(by("libc").license, None, "Cargo.lock crate without in-tree license source has no license — not invented");
+        assert_eq!(by("left-pad").license, None, "npm package without license field stays unknown");
+        assert!(!parsed.components.iter().any(|c| c.name == "app"), "the skipped member itself is not inventoried");
     }
 
     async fn run_status(db: &Db, project_id: &str) -> (String, Option<String>) {

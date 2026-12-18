@@ -416,6 +416,20 @@ fn migrate(c: &Connection) {
             }
         }
     }
+    // S16: license storage on components (TEXT, SPDX expression or license id
+    // as reported by the inventory source; NULL = unknown). The column has been
+    // part of SCHEMA since the first commit, so this migration is defensive
+    // only: it covers a components table created by a build that predates the
+    // column (or a hand-copied database), where CREATE TABLE IF NOT EXISTS
+    // would silently keep the old table shape. No DEFAULT: an absent license
+    // must stay distinguishable from an empty string.
+    if !has_column("components", "license") {
+        if let Err(e) = c.execute("ALTER TABLE components ADD COLUMN license TEXT", []) {
+            if !e.to_string().contains("duplicate column name") {
+                let _ = c.execute("INSERT INTO engine_log (ts, level, message) VALUES (?1, ?2, ?3)", params![now(), "error", &format!("migration components.license column failed: {e}")]);
+            }
+        }
+    }
 }
 
 impl Db {
@@ -1062,6 +1076,57 @@ mod tests {
         let c2 = db2.lock();
         let count: i64 = c2.query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 1, "migration must not duplicate or lose rows");
+    }
+
+    /// A components table from before the `license` column (S16) must migrate
+    /// forward in place: existing rows keep every value, the new column is
+    /// NULL for legacy rows (unknown ≠ empty license) and reopening is a
+    /// no-op. The column is part of SCHEMA, so this covers defensively-old
+    /// databases only — the test builds exactly that shape.
+    #[test]
+    fn components_license_column_migrates_legacy_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE projects (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'repo',
+                    source_type TEXT NOT NULL DEFAULT 'local', source_uri TEXT, local_path TEXT,
+                    description TEXT, tags TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 CREATE TABLE components (
+                    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL, version TEXT, ecosystem TEXT NOT NULL DEFAULT 'generic',
+                    purl TEXT, cpe TEXT, found_by TEXT,
+                    direct INTEGER NOT NULL DEFAULT 0, is_container INTEGER NOT NULL DEFAULT 0,
+                    latest_version TEXT, latest_check_at TEXT,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 INSERT INTO projects VALUES ('p1', 'Legacy', 'repo', 'local', NULL, NULL, NULL, '[]', '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z');
+                 INSERT INTO components VALUES ('c1', 'p1', 'path-to-regexp', '0.1.7', 'npm', NULL, NULL, NULL, 0, 0, NULL, NULL, '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        {
+            let c = db.lock();
+            // legacy row intact, new column present and NULL (unknown license)
+            let (name, version): (String, String) = c.query_row("SELECT name, version FROM components WHERE id = 'c1'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert_eq!((name.as_str(), version.as_str()), ("path-to-regexp", "0.1.7"));
+            let lic: Option<String> = c.query_row("SELECT license FROM components WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
+            assert_eq!(lic, None, "legacy row has no license — unknown, not empty");
+            // the column is writable immediately
+            c.execute("UPDATE components SET license = 'MIT' WHERE id = 'c1'", []).unwrap();
+            let lic: Option<String> = c.query_row("SELECT license FROM components WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
+            assert_eq!(lic.as_deref(), Some("MIT"));
+        }
+        // opening the same file again is a no-op (idempotent migration)
+        let db2 = Db::open(&path).unwrap();
+        let c2 = db2.lock();
+        let count: i64 = c2.query_row("SELECT COUNT(*) FROM components", [], |r| r.get(0)).unwrap();
+        let lic: String = c2.query_row("SELECT license FROM components WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1, "migration must not duplicate or lose rows");
+        assert_eq!(lic, "MIT", "reopening must not reset migrated data");
     }
 
     /// The database file (and its directory) must be restricted to the owner:

@@ -296,7 +296,11 @@ pub fn store_inventory(db: &Db, project_id: &str, sbom_text: Option<&str>, comps
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14)
                  ON CONFLICT(id) DO UPDATE SET
                    name = excluded.name, version = excluded.version, ecosystem = excluded.ecosystem,
-                   purl = excluded.purl, cpe = excluded.cpe, license = excluded.license, found_by = excluded.found_by,
+                   purl = excluded.purl, cpe = excluded.cpe,
+                   -- S16: a source that reports no license for a component must
+                   -- not wipe the license an earlier scan recorded — NULL means
+                   -- unknown to this source, never license removed.
+                   license = COALESCE(excluded.license, components.license), found_by = excluded.found_by,
                    direct = excluded.direct, is_container = excluded.is_container,
                    latest_version = CASE WHEN ?15 = 1 THEN NULL ELSE components.latest_version END,
                    latest_check_at = CASE WHEN ?15 = 1 THEN NULL ELSE components.latest_check_at END,
@@ -658,5 +662,35 @@ mod tests {
         let (next, last, enabled) = next_run(&db, &p.id);
         assert_eq!(enabled, 1);
         assert!(next.is_some() && last.is_some(), "enabled schedule records last_run_at and next_run_at");
+    }
+
+    /// S16: store_inventory keeps a recorded license when a later inventory
+    /// has none for the component (NULL = unknown to that source, never
+    /// "license removed"), and updates it when a source reports one.
+    #[test]
+    fn store_inventory_preserves_license_when_source_reports_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("trace.db")).unwrap();
+        let p = create_project(&db, &NewProject { name: "lic".into(), ..Default::default() }).unwrap();
+        let ts = crate::db::now();
+        let mk = |lic: Option<&str>| Component {
+            id: "c1".into(), project_id: p.id.clone(), name: "express".into(),
+            version: Some("4.17.1".into()), ecosystem: "npm".into(),
+            purl: Some("pkg:npm/express@4.17.1".into()),
+            license: lic.map(|s| s.to_string()),
+            created_at: ts.clone(), updated_at: ts.clone(), ..Default::default()
+        };
+        // first scan records MIT …
+        store_inventory(&db, &p.id, None, &[mk(Some("MIT"))], &[], Some("test")).unwrap();
+        let lic: Option<String> = { let c = db.lock(); c.query_row("SELECT license FROM components WHERE id = 'c1'", [], |r| r.get(0)).unwrap() };
+        assert_eq!(lic.as_deref(), Some("MIT"));
+        // … a source-less rescan (manifest without license data) must not wipe it …
+        store_inventory(&db, &p.id, None, &[mk(None)], &[], Some("test")).unwrap();
+        let lic: Option<String> = { let c = db.lock(); c.query_row("SELECT license FROM components WHERE id = 'c1'", [], |r| r.get(0)).unwrap() };
+        assert_eq!(lic.as_deref(), Some("MIT"), "NULL from the source must not overwrite a recorded license");
+        // … and a source that reports a value updates it.
+        store_inventory(&db, &p.id, None, &[mk(Some("Apache-2.0"))], &[], Some("test")).unwrap();
+        let lic: Option<String> = { let c = db.lock(); c.query_row("SELECT license FROM components WHERE id = 'c1'", [], |r| r.get(0)).unwrap() };
+        assert_eq!(lic.as_deref(), Some("Apache-2.0"));
     }
 }
