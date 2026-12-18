@@ -784,7 +784,15 @@ async fn run(cli: Cli) -> Result<()> {
                     println!("  first seen   {}", f.first_seen);
                     if let Some(t) = &f.task_id { println!("  task         {t}"); }
                     if let Some(e) = &ev {
-                        println!("\nVerification evidence");
+                        // S10: evidence exists from the first touch / a rescan even
+                        // when the finding was never verified — say so instead of
+                        // printing a verification section without context.
+                        if f.verified_at.is_none() {
+                            let why = if f.status == "open" || f.status == "in_progress" { "not verified yet (fix still present)" } else { "not verified yet" };
+                            println!("\nVerification evidence — {why}");
+                        } else {
+                            println!("\nVerification evidence");
+                        }
                         println!("  version      {:?} → {:?}", e.before_version.clone().unwrap_or("?".into()), e.after_version.clone().unwrap_or("?".into()));
                         println!("  fix satisfied before: {}  after: {}", e.before_fix_ok, e.after_fix_ok);
                         println!("  open ids before: {:?}", e.before_ids);
@@ -807,7 +815,10 @@ async fn run(cli: Cli) -> Result<()> {
                 if json { println!("{}", serde_json::to_string_pretty(&serde_json::json!({"finding": after, "evidence": ev, "run": run}))?); } else {
                     println!("Rescan done: {} components, {} new, {} resolved, {} verified", run.components, run.findings_new, run.resolved_now, run.verified_now);
                     println!("{} is now: {}{}", f.cve_id.clone().unwrap_or(f.vuln_id.clone()), after.status.to_uppercase(), if after.verified_at.is_some() { " (verified)" } else { "" });
-                    if let Some(e) = &ev { println!("  evidence: version {:?} → {:?}, fix satisfied: {} → {}", e.before_version, e.after_version, e.before_fix_ok, e.after_fix_ok); }
+                    if let Some(e) = &ev {
+                        let unverified = if after.verified_at.is_none() { " — not verified yet (fix still present)" } else { "" };
+                        println!("  evidence: version {:?} → {:?}, fix satisfied: {} → {}{}", e.before_version, e.after_version, e.before_fix_ok, e.after_fix_ok, unverified);
+                    }
                 }
             }
             FindingCmd::Evidence { id, json } => {
