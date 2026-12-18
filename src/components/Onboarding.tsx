@@ -5,7 +5,8 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { cls } from "../lib/format";
-import { navigate } from "../lib/router";
+import { navigate, useRoute } from "../lib/router";
+import { pickTourLang, shouldAutoOpenTour } from "../lib/tour";
 import { authRequiredHint, isShell, shellOrNull } from "../lib/api";
 import { useStore } from "../lib/store";
 import { Button } from "./ui";
@@ -438,18 +439,18 @@ function StepIn({ children }: { children: ReactNode }) {  const [on, setOn] = us
   );
 }
 
+/** Initial tour language: stored app language (ephemora.lang) first, then the browser — pure helper in lib/tour.ts. */
 function detectLang(): Lang {
-  try {
-    const stored = localStorage.getItem(LANG_KEY);
-    if (stored === "en" || stored === "de" || stored === "ja") return stored;
-  } catch { /* private mode */ }
-  try { if (navigator.language?.toLowerCase().startsWith("de")) return "de"; } catch { /* no navigator */ }
-  try { if (navigator.language?.toLowerCase().startsWith("ja")) return "ja"; } catch { /* no navigator */ }
-  return "en";
+  let stored: string | null = null;
+  try { stored = localStorage.getItem(LANG_KEY); } catch { /* private mode */ }
+  let nav: string | undefined;
+  try { nav = navigator.language; } catch { /* no navigator */ }
+  return pickTourLang(stored, nav);
 }
 
 export function Onboarding() {
   const { boot, connected } = useStore();
+  const route = useRoute();
   const [lang, setLangState] = useState<Lang>(detectLang);
   const [open, setOpen] = useState(false);
   const [step, setStep] = useState(0);
@@ -483,14 +484,17 @@ export function Onboarding() {
 
   // First start: open automatically once the first bootstrap attempt has settled.
   // The auth hint wins: with a token-protected API and no token, the tour stays closed.
+  // Lena#7/8: the tour never auto-opens over a deep link (project/finding/CVE link
+  // in a fresh tab) — it only opens on the root route, and only while the
+  // localStorage "seen" flag (once per installation) is unset.
   useEffect(() => {
     if (settled.current) return;
     if (connected && !boot) return; // first bootstrap still in flight
     if (!connected && authRequiredHint()) return; // auth hint has priority
     settled.current = true;
-    try {
-      if (localStorage.getItem(ONBOARDING_KEY) !== "done") openAt(0);
-    } catch { openAt(0); }
+    let seen = false;
+    try { seen = localStorage.getItem(ONBOARDING_KEY) === "done"; } catch { /* private mode: treat as unseen */ }
+    if (shouldAutoOpenTour(seen, route.path)) openAt(0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connected, boot]);
 

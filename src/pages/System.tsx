@@ -77,7 +77,7 @@ function EngineTab() {
                   {s.timers.map((timer: EngineTimer) => (
                     <tr key={timer.name}>
                       <td><div className="t-title">{timerLabel(timer.name)}</div><div className="t-sub mono" style={{ fontSize: 11 }}>{timer.name}</div></td>
-                      <td className="mono" style={{ fontSize: 12 }}>{timer.interval_minutes >= 60 ? t("sys.intervalHours", { n: Math.round(timer.interval_minutes / 60) }) : t("sys.intervalMinutes", { n: timer.interval_minutes })}</td>
+                      <td className="mono" style={{ fontSize: 12 }}>{timer.interval_minutes >= 60 && timer.interval_minutes % 60 === 0 ? t("sys.intervalHours", { n: Math.round(timer.interval_minutes / 60) }) : t("sys.intervalMinutes", { n: timer.interval_minutes })}</td>
                       <td className="muted" title={timer.last_run_at ?? ""}>{timer.last_run_at ? relativeTime(timer.last_run_at) : t("rt.never")}</td>
                       <td className="mono muted" style={{ fontSize: 12 }}>{timer.last_duration_ms != null ? duration(timer.last_duration_ms) : "—"}</td>
                       <td>{timer.last_error ? <span className="red" style={{ fontSize: 12.5 }}>{timer.last_error}</span> : <span className="muted" style={{ fontSize: 12.5 }}>{timer.last_result ?? "—"}</span>}</td>
@@ -114,13 +114,21 @@ function EngineTab() {
 }
 
 /** Plain (non-hook) helper: reads the language via translate()'s module-level mirror, like relativeTime(). */
+// Core timer names whose sys.t.* key differs from the raw name (Jäger-1 gaps):
+// the engine writes "retention" / "resources", the dictionary keys are
+// "housekeeping" / "resource_sample". Mapping only — no new keys needed.
+const TIMER_KEY_ALIASES: Record<string, MessageKey> = {
+  retention: "sys.t.housekeeping",
+  resources: "sys.t.resource_sample",
+};
+
 function timerLabel(n: string) {
   if (n.startsWith("source:")) {
     const key = `sys.t.${n.slice(7)}` as MessageKey;
     const out = translate(key);
     return out === key ? n.slice(7) : out;
   }
-  const key = `sys.t.${n}` as MessageKey;
+  const key = TIMER_KEY_ALIASES[n] ?? (`sys.t.${n}` as MessageKey);
   const out = translate(key);
   return out === key ? n.replace(/_/g, " ") : out;
 }

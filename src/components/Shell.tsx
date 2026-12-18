@@ -9,6 +9,7 @@ import { cls, dayStamp, relativeTime } from "../lib/format";
 import { Link, matchRoute, navigate, useRoute } from "../lib/router";
 import { useAsync, useStore } from "../lib/store";
 import { getAppVersion } from "./UpdateNotice";
+import { notifKindLabel, renderNotification } from "../lib/notifications";
 import type { Cve, Finding, Notification, Project } from "../lib/types";
 
 interface NavDef { group: MessageKey; items: { to: string; label: MessageKey; icon: React.ReactNode; match: string[]; countKey?: "feed" | "findings" | "critical" }[] }
@@ -265,15 +266,12 @@ function SearchBox() {
 }
 
 /**
- * Notification-kind label for the tray. "asset_hit" = an intelligence item that
- * matched an asset (neutral); "asset_critical" = critical/KEV hit (kept red).
- * Mirrors the engine's notification kinds in core/src/feed.rs.
+ * Notification-kind label for the tray meta line — delegated to the pure
+ * helper in lib/notifications.ts (K2: adds the previously raw "scan" kind;
+ * asset/watchlist labels unchanged).
  */
 function kindLabel(kind: string, t: (k: MessageKey, vars?: Record<string, string | number>) => string): string {
-  if (kind === "asset_critical") return t("top.kindAssetCritical");
-  if (kind === "asset_hit") return t("top.trayKindAssetHit");
-  if (kind === "watchlist") return t("top.kindWatchlist");
-  return kind;
+  return notifKindLabel(kind, t);
 }
 
 function NotificationsTray() {
@@ -326,19 +324,25 @@ function NotificationsTray() {
               <div className="pop-empty">
                 {t("top.notifEmpty")}
               </div>
-            ) : items.map((n: Notification) => (
+            ) : items.map((n: Notification) => {
+              // K2: the engine stores pre-composed English strings; known
+              // patterns are re-rendered through i18n templates (notif.*),
+              // everything else passes through untouched (lib/notifications.ts).
+              const rendered = renderNotification(n, t);
+              return (
               <button key={n.id} className={cls("pop-item", !n.read_at && "unread")} onClick={() => {
                 if (!n.read_at) act(() => api.notificationRead(n.id));
                 if (n.link) { setOpen(false); navigate(n.link); }
               }}>
                 <span className="n-dot" style={n.kind === "asset_hit" ? { background: "var(--ink-3)" } : undefined} />
                 <span className="grow">
-                  <span className="n-title" style={{ display: "block" }}>{n.title}</span>
-                  <span className="n-body" style={{ display: "block" }}>{n.body}</span>
+                  <span className="n-title" style={{ display: "block" }}>{rendered.title}</span>
+                  <span className="n-body" style={{ display: "block" }}>{rendered.body}</span>
                   <span className="n-meta">{kindLabel(n.kind, t)} · {relativeTime(n.created_at)}</span>
                 </span>
               </button>
-            ))}
+              );
+            })}
           </div>
           <div className="pop-foot">
             <span className="faint" style={{ fontSize: 12 }}>{t("top.unreadCount", { n: status?.unread_notifications ?? 0 })}</span>

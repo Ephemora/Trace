@@ -1444,6 +1444,14 @@ const en = {
   "ui2.feedSearchPh": "Search CVE IDs and headlines",
   "ui2.feedSearchHint": "Text search covers CVE IDs and headlines of the selected period — package names are not searched yet.",
   "ui2.pinWarning": "{file} was not changed — if it pins the old version, the next `npm install` reverts this fix. Raise the version there too.",
+  /* ---- S5 (Welle 6 follow-up): notification templates (K2, notif.*) ---- */
+  "notif.kindScan": "Scan",
+  "notif.scanFinished": "Scan finished · {name}",
+  "notif.scanIncomplete": "Scan incomplete · {name}",
+  "notif.scanStats": "{c} components · {f} findings ({n} new, {r} resolved, {v} verified)",
+  "notif.scanDegraded": "{n} engine(s) degraded: {list}",
+  "notif.assetHitTitle": "{id} — {sev} in {project}",
+  "notif.affectsFoundBy": "Affects {comp} · found by {engine}",
 } as const;
 
 /** Every key of the English dictionary is a valid message key. */
@@ -2849,6 +2857,14 @@ const de: Dict = {
   "ui2.feedSearchPh": "CVE-IDs und Überschriften suchen",
   "ui2.feedSearchHint": "Die Textsuche durchsucht CVE-IDs und Überschriften im gewählten Zeitraum — Paketnamen werden (noch) nicht durchsucht.",
   "ui2.pinWarning": "{file} wurde nicht geändert — pinnt das Manifest die alte Version, revertiert ein nächstes `npm install` den Fix. Version auch dort heben.",
+  /* ---- S5 (Welle 6 Follow-up): Benachrichtigungs-Templates (K2, notif.*) ---- */
+  "notif.kindScan": "Scan",
+  "notif.scanFinished": "Scan abgeschlossen · {name}",
+  "notif.scanIncomplete": "Scan unvollständig · {name}",
+  "notif.scanStats": "{c} Komponenten · {f} Findings ({n} neu, {r} behoben, {v} verifiziert)",
+  "notif.scanDegraded": "{n} Engine(s) eingeschränkt: {list}",
+  "notif.assetHitTitle": "{id} — {sev} in {project}",
+  "notif.affectsFoundBy": "Betroffen: {comp} · erkannt von {engine}",
 };
 
 /**
@@ -4271,6 +4287,14 @@ const ja: Dict = {
   "ui2.feedSearchPh": "CVE IDと見出しを検索",
   "ui2.feedSearchHint": "テキスト検索は選択期間内の CVE IDと見出しを対象にします — パッケージ名は（まだ）検索されません。",
   "ui2.pinWarning": "{file} は変更されていません — 旧バージョンをピン留めしている場合、次回の `npm install` でこの修正が元に戻ります。マニフェストでもバージョンを上げてください。",
+  /* ---- S5 (Welle 6 フォローアップ): 通知テンプレート (K2, notif.*) ---- */
+  "notif.kindScan": "スキャン",
+  "notif.scanFinished": "スキャン完了 · {name}",
+  "notif.scanIncomplete": "スキャン未完了 · {name}",
+  "notif.scanStats": "{c}コンポーネント · {f}件の検出 ({n}件新規、{r}件解決済み、{v}件検証済み)",
+  "notif.scanDegraded": "{n} のエンジンが劣化: {list}",
+  "notif.assetHitTitle": "{id} — {sev} ({project})",
+  "notif.affectsFoundBy": "{comp} に影響 · {engine} が検出",
 };
 
 const DICTS: Record<Lang, Dict> = { en, de, ja };
