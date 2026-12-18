@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { ArrowRight, CheckCircle2, Filter, Flame, ListFilter, Loader2, Plus, RefreshCw, Search, ShieldCheck, Wrench, X } from "lucide-react";
 import { api } from "../lib/api";
-import { findingsCountBases, hasFixAvailable, sortFindings, suggestedPriority, type FindingsSort } from "../lib/findings";
+import { epssMissing, findingsCountBases, hasFixAvailable, sortFindings, suggestedPriority, type FindingsSort } from "../lib/findings";
 import type { Finding } from "../lib/types";
 import { cls, ecosystemLabel, pct, PRIORITY_LABEL, priorityLabel, relativeTime, trunc } from "../lib/format";
 import { useI18n } from "../lib/i18n";
@@ -153,10 +153,12 @@ export function FindingsPage() {
                   {/* P2.12: clickable sort toggles — click sorts, click again resets to the
                       default order (severity → score → KEV). "EPSS" is a controlled glossary
                       term and stays untranslated, like "SBOM". */}
-                  <button type="button" onClick={() => setQ({ sort: sort === "score" ? undefined : "score" })} title={t("find.sortTitle")} style={TH_SORT_BTN}>{t("find.thScore")}{sort === "score" ? " ↓" : ""}</button>
+                  <button type="button" onClick={() => setQ({ sort: sort === "score" ? undefined : "score" })} title={t("ui2.sortScoreTitle")} style={TH_SORT_BTN}>{t("find.thScore")}{sort === "score" ? " ↓" : ""}</button>
                 </th>
                 <th style={{ width: 66 }}>
-                  <button type="button" onClick={() => setQ({ sort: sort === "epss" ? undefined : "epss" })} title={t("feed.epssTitle")} style={TH_SORT_BTN}>EPSS{sort === "epss" ? " ↓" : ""}</button>
+                  {/* Diana#8: the tooltip now says WHAT the column means (exploitation
+                      likelihood vs. severity), not only how to click it. */}
+                  <button type="button" onClick={() => setQ({ sort: sort === "epss" ? undefined : "epss" })} title={t("ui2.sortEpssTitle")} style={TH_SORT_BTN}>EPSS{sort === "epss" ? " ↓" : ""}</button>
                 </th>
                 <th style={{ width: 80 }}>{t("find.thPriority")}</th>
               </tr>
@@ -174,9 +176,10 @@ export function FindingsPage() {
                   <td><StatusPill status={f.status} /></td>
                   <td>{f.fix_versions[0] && f.fix_versions[0] !== "*" ? <span className="mono green" style={{ fontSize: 12, fontWeight: 500 }}>→ {f.fix_versions[0]}</span> : <span className="faint" style={{ fontSize: 12 }}>{f.fix_state === "fixed" ? t("find.fixUpgrade") : f.fix_state === "not-fixed" ? t("find.noFix") : "—"}</span>}</td>
                   <td><Score score={f.score} /></td>
-                  {/* P2.12: EPSS as a percent; 0 and unknown stay empty (no invented precision).
-                      Same tooltip as the feed's EPSS chip. */}
-                  <td className="mono" style={{ fontSize: 12 }} title={t("feed.epssTitle")}>{f.epss ? pct(f.epss, 1) : ""}</td>
+                  {/* Diana#8: EPSS as a percent; a stored 0.0 is real data and shows
+                      "0.0%", a missing/non-finite EPSS shows "—" instead of an
+                      unexplained empty cell. Same tooltip as the feed's EPSS chip. */}
+                  <td className="mono" style={{ fontSize: 12 }} title={t("feed.epssTitle")}>{epssMissing(f.epss) ? <span className="faint">—</span> : pct(f.epss as number, 1)}</td>
                   <td><PriorityCell f={f} /></td>
                 </tr>
               ))}

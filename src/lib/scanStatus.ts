@@ -63,6 +63,18 @@ export function degradedEngines(run?: ScanRun | null): EngineOutcome[] {
 }
 
 /**
+ * Sandra#3: coverage gaps of an `ok` run. The backend deliberately does NOT
+ * degrade the run for a missing optional tool (core/src/scan.rs
+ * `aggregate_scan_status`: `not-installed` keeps the run "ok"), so the project
+ * card chip stays green and silent although e.g. trivy never ran. These engines
+ * are named in the chip tooltip instead. `skipped`/`disabled` are justified
+ * states (not applicable / switched off on purpose) and are NOT named here.
+ */
+export function okRunGaps(run?: ScanRun | null): EngineOutcome[] {
+  return (run?.engines ?? []).filter((e) => e.status === "not-installed");
+}
+
+/**
  * Scan-trigger labels (Sandra#5): the scan history translated every known trigger
  * except "api" (started through the engine HTTP API), which showed the raw value.
  * Same passthrough philosophy as the status maps above: an unknown future trigger
@@ -83,21 +95,32 @@ export function triggerLabel(t: (k: MessageKey, vars?: Record<string, string | n
 }
 
 /**
- * Tooltip text for the project-card status chip (P3.24):
+ * Tooltip text for the project-card status chip (P3.24, Sandra#3):
  *
  * - `partial`  → names the degraded engines of the last run ("Degraded engines: osv-scanner · Error, grype · Skipped")
  * - `error`/`failed` → the run's recorded error line, plus the degraded engines when present
- * - `ok`/`running` and "not scanned" → no tooltip (a healthy scan needs no explanation)
+ * - `ok` with `not-installed` engines → names the coverage gap ("ok — gaps: trivy · Not installed …")
+ *   so a green chip is never silently incomplete (Sandra#3)
+ * - `ok`/`running` without gaps and "not scanned" → no tooltip (a healthy scan needs no explanation)
  * - no run data (the /scans lookup has not delivered yet) → no tooltip — never claim engines we cannot name
  */
 export function runChipTooltip(t: (k: MessageKey, vars?: Record<string, string | number>) => string, st: string, run?: ScanRun | null): string | undefined {
-  if (!isDegradedRunStatus(st) || !run) return undefined;
-  const parts: string[] = [];
-  const err = run.error?.trim();
-  if (err) parts.push(err);
-  const degraded = degradedEngines(run);
-  if (degraded.length) {
-    parts.push(t("assets.partial.degradedEngines", { list: degraded.map((e) => `${e.engine} · ${engineStatusLabel(t, e.status)}`).join(", ") }));
+  if (!run) return undefined;
+  if (isDegradedRunStatus(st)) {
+    const parts: string[] = [];
+    const err = run.error?.trim();
+    if (err) parts.push(err);
+    const degraded = degradedEngines(run);
+    if (degraded.length) {
+      parts.push(t("assets.partial.degradedEngines", { list: degraded.map((e) => `${e.engine} · ${engineStatusLabel(t, e.status)}`).join(", ") }));
+    }
+    return parts.length ? parts.join(" — ") : undefined;
   }
-  return parts.length ? parts.join(" — ") : undefined;
+  if (st === "ok") {
+    const gaps = okRunGaps(run);
+    if (gaps.length) {
+      return t("ui2.chipOkGaps", { list: gaps.map((e) => `${e.engine} · ${engineStatusLabel(t, e.status)}`).join(", ") });
+    }
+  }
+  return undefined;
 }

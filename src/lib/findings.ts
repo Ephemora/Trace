@@ -172,3 +172,14 @@ export function sortFindings<T extends SortableFinding>(rows: readonly T[], sort
   });
   return out;
 }
+
+/**
+ * Diana#8: the EPSS table cell must never be an unexplained empty cell.
+ * A stored value — including 0.0, which is real measured data — renders as a
+ * percent; only a missing/non-finite EPSS renders as "—" (no invented precision).
+ * The previous `f.epss ? pct(...) : ""` hid 0.0 as well and left missing values
+ * blank, which read as "no data loaded" instead of "no EPSS exists".
+ */
+export function epssMissing(epss: number | null | undefined): boolean {
+  return typeof epss !== "number" || !Number.isFinite(epss);
+}

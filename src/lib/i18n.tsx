@@ -1414,6 +1414,15 @@ const en = {
   "verify.afterPending": "Not yet measured — run a rescan.",
   "verify.evidencePendingChip": "Before-state only — no later scan yet",
   "verify.scanOrdinal": "Scan {n}",
+  /* ---- Bug-Jäger 2 (Welle 6): UI-Darstellung & Interaktion ---- */
+  "ui2.pathNotExists": "Folder does not exist: {p}",
+  "ui2.dropNoPath": "Dropped files provide only a file name here — please use “Choose…” to pick the full path.",
+  "ui2.chipOkGaps": "ok — gaps: {list} · missing tools: check System → Scanners or run `trace doctor`",
+  "ui2.sortScoreTitle": "CVSS base score — impact of the vulnerability. Click to sort; click again to reset.",
+  "ui2.sortEpssTitle": "EPSS — exploitation probability within 30 days; prioritizes by exploitation likelihood vs. severity. Click to sort; click again to reset.",
+  "ui2.feedSearchPh": "Search CVE IDs and headlines",
+  "ui2.feedSearchHint": "Text search covers CVE IDs and headlines of the selected period — package names are not searched yet.",
+  "ui2.pinWarning": "{file} was not changed — if it pins the old version, the next `npm install` reverts this fix. Raise the version there too.",
 } as const;
 
 /** Every key of the English dictionary is a valid message key. */
@@ -2793,6 +2802,15 @@ const de: Dict = {
   "verify.afterPending": "Noch nicht gemessen — Rescan ausführen.",
   "verify.evidencePendingChip": "Nur Vor-Zustand — noch kein späterer Scan",
   "verify.scanOrdinal": "Scan {n}",
+  /* ---- Bug-Jäger 2 (Welle 6): UI-Darstellung & Interaktion ---- */
+  "ui2.pathNotExists": "Ordner existiert nicht: {p}",
+  "ui2.dropNoPath": "Heruntergezogene Dateien liefern hier nur den Dateinamen — bitte über „Auswählen…“ den vollständigen Pfad auswählen.",
+  "ui2.chipOkGaps": "ok — Lücken: {list} · fehlende Tools: System → Scanner prüfen oder `trace doctor` ausführen",
+  "ui2.sortScoreTitle": "CVSS-Basis-Score — Auswirkung der Schwachstelle. Klick sortiert; erneuter Klick setzt zurück.",
+  "ui2.sortEpssTitle": "EPSS — Ausnutzungswahrscheinlichkeit innerhalb von 30 Tagen; priorisiert nach Ausnutzungswahrscheinlichkeit vs. Schwere. Klick sortiert; erneuter Klick setzt zurück.",
+  "ui2.feedSearchPh": "CVE-IDs und Überschriften suchen",
+  "ui2.feedSearchHint": "Die Textsuche durchsucht CVE-IDs und Überschriften im gewählten Zeitraum — Paketnamen werden (noch) nicht durchsucht.",
+  "ui2.pinWarning": "{file} wurde nicht geändert — pinnt das Manifest die alte Version, revertiert ein nächstes `npm install` den Fix. Version auch dort heben.",
 };
 
 /**
@@ -4189,6 +4207,15 @@ const ja: Dict = {
   "verify.afterPending": "まだ測定されていません — レスキャンを実行してください。",
   "verify.evidencePendingChip": "前の状態のみ — 後のスキャンなし",
   "verify.scanOrdinal": "スキャン {n}",
+  /* ---- Bug-Jäger 2 (Welle 6): UI-Darstellung & Interaktion ---- */
+  "ui2.pathNotExists": "フォルダが存在しません: {p}",
+  "ui2.dropNoPath": "ドロップしたファイルはここではファイル名のみを提供します —「選択…」から完全なパスを指定してください。",
+  "ui2.chipOkGaps": "ok — ギャップ: {list} · 未インストールのツール:「システム → スキャナー」を確認するか `trace doctor` を実行",
+  "ui2.sortScoreTitle": "CVSSベーススコア — 脆弱性の影響度。クリックで並べ替え、再度クリックで解除。",
+  "ui2.sortEpssTitle": "EPSS — 30日以内の悪用確率。悪用の可能性と深刻度で優先付け。クリックで並べ替え、再度クリックで解除。",
+  "ui2.feedSearchPh": "CVE IDと見出しを検索",
+  "ui2.feedSearchHint": "テキスト検索は選択期間内の CVE IDと見出しを対象にします — パッケージ名は（まだ）検索されません。",
+  "ui2.pinWarning": "{file} は変更されていません — 旧バージョンをピン留めしている場合、次回の `npm install` でこの修正が元に戻ります。マニフェストでもバージョンを上げてください。",
 };
 
 const DICTS: Record<Lang, Dict> = { en, de, ja };

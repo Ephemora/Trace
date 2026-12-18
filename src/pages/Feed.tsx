@@ -195,7 +195,7 @@ export function FeedPage() {
             {(sources ?? []).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
           </select>
           <div className="searchbox" style={{ width: 190 }}>
-            <input ref={searchRef} style={{ height: 26, fontSize: 12.5, paddingLeft: 28, paddingRight: search ? 26 : 9 }} value={search} onChange={(e) => setSearch(e.target.value)} placeholder={t("feed.searchPh")} aria-label={t("feed.searchAria")} />
+            <input ref={searchRef} style={{ height: 26, fontSize: 12.5, paddingLeft: 28, paddingRight: search ? 26 : 9 }} value={search} onChange={(e) => setSearch(e.target.value)} placeholder={t("ui2.feedSearchPh")} aria-label={t("feed.searchAria")} />
             <Filter className="sb-ic" style={{ top: 6, width: 13, height: 13 }} aria-hidden />
             {search ? <button type="button" className="icon-btn" style={{ position: "absolute", right: 1, top: 1, width: 24, height: 24 }} onClick={() => { setSearch(""); searchRef.current?.focus(); }} aria-label={t("feed.searchClear")} title={t("feed.searchClear")}><X /></button> : null}
           </div>
@@ -222,6 +222,11 @@ export function FeedPage() {
           <Empty icon={<Radio />} title={activeFilters ? t("feed.noMatchFilters") : t("feed.noIntel")} actions={activeFilters ? <Button size="sm" onClick={() => { setSearch(""); setQ({ kind: undefined, severity: undefined, source: undefined, unread: undefined, affected: undefined, q: undefined, range: undefined }); }}>{t("feed.clearFiltersBtn")}</Button> : <Button size="sm" icon={<RefreshCw />} onClick={() => sync("all")}>{t("feed.fetchFirst")}</Button>}>
             {activeFilters ? t("feed.emptyFilters") : status?.paused ? t("feed.emptyPaused") : t("feed.emptyNone")}
           </Empty>
+          {/* Ravi#10: honest scope of the text search — it matches CVE IDs and
+              headlines (of the selected period), not package names. A package
+              search like "lodash" needs a backend change (core feed query),
+              tracked as follow-up. */}
+          {text ? <div className="muted" style={{ fontSize: 12.5, padding: "0 14px 12px", textAlign: "center" }}>{t("ui2.feedSearchHint")}</div> : null}
         </div>
       ) : (
         <div className="paper" style={{ overflow: "hidden" }}>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { findingsCountBases, hasFixAvailable, sortFindings, suggestedPriority, totalOpenFindings, unknownOpenCount } from "./findings";
+import { epssMissing, findingsCountBases, hasFixAvailable, sortFindings, suggestedPriority, totalOpenFindings, unknownOpenCount } from "./findings";
 
 describe("unknownOpenCount", () => {
   it("returns the RUSTSEC-style unknown findings hidden between open total and named buckets", () => {
@@ -163,5 +163,20 @@ describe("suggestedPriority (display-only, Petra#1/Marcus#2)", () => {
     const f = { kev: true, score: 9.1, epss: 0.7 };
     suggestedPriority(f);
     expect(f).toEqual({ kev: true, score: 9.1, epss: 0.7 });
+  });
+});
+
+describe("epssMissing (Diana#8)", () => {
+  it("a stored value — including 0.0, which is real data — is NOT missing", () => {
+    expect(epssMissing(0.42)).toBe(false);
+    expect(epssMissing(0)).toBe(false);
+    expect(epssMissing(1)).toBe(false);
+  });
+
+  it("missing and non-finite values are missing — the cell shows \"—\" instead of staying empty", () => {
+    expect(epssMissing(null)).toBe(true);
+    expect(epssMissing(undefined)).toBe(true);
+    expect(epssMissing(NaN)).toBe(true);
+    expect(epssMissing(Infinity)).toBe(true);
   });
 });

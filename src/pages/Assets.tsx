@@ -7,7 +7,7 @@ import { useI18n, type MessageKey } from "../lib/i18n";
 import { navigate, useQueryState } from "../lib/router";
 // P3.24: scan-run status vocabulary + the status-chip tooltip live in ./scanStatus
 // (moved out of this file so vitest can test them without the page's component tree).
-import { engineStatusLabel, isDegradedRunStatus, runChipTooltip, runStatusLabel, runStatusTone, triggerLabel } from "../lib/scanStatus";
+import { engineStatusLabel, runChipTooltip, runStatusLabel, runStatusTone, triggerLabel } from "../lib/scanStatus";
 import { useAsync, useStore } from "../lib/store";
 import type { Component, Finding, Project, ScanRun } from "../lib/types";
 import { Button, Chip, CodeLine, ConfirmDialog, EcoChip, Empty, ErrorState, Modal, PageHead, PageLoading, Score, SectionHead, Segmented, SeverityBadge, Skeleton, StatusPill, Switch, Tabs } from "../components/ui";
@@ -24,14 +24,15 @@ export function AssetsPage() {
   const [addOpen, setAddOpen] = useState(q.add === "1");
   useEffect(() => { if (q.add === "1") { setAddOpen(true); setQ({ add: undefined }); } }, [q.add]); // eslint-disable-line
 
-  // P3.24: the project list carries only `last_scan_status` — the engine outcomes a degraded
-  // chip must name in its tooltip live on the scan runs (GET /scans, newest first). One call
-  // covers every card, and it is fetched ONLY when at least one project is partial/error/failed:
-  // a healthy board stays at zero extra requests. The status signature in the deps re-fetches
-  // after a scan finishes (status flips → new runs exist).
-  const degraded = (projects ?? []).some((p) => isDegradedRunStatus(p.last_scan_status));
+  // P3.24 + Sandra#3: the project list carries only `last_scan_status` — the engine outcomes a
+  // chip tooltip must name live on the scan runs (GET /scans, newest first). One call covers
+  // every card. It is fetched when at least one project has been scanned at all: not only
+  // degraded runs need run data — an "ok" chip can also carry a coverage-gap tooltip
+  // (ui2.chipOkGaps names not-installed engines, Sandra#3). The status signature in the deps
+  // re-fetches after a scan finishes (status flips → new runs exist).
+  const scanned = (projects ?? []).some((p) => p.last_scan_status);
   const statusSignature = (projects ?? []).map((p) => p.last_scan_status ?? "").join("|");
-  const { data: runs } = useAsync(async () => (degraded ? api.scans() : null), [degraded, statusSignature], { tick: false });
+  const { data: runs } = useAsync(async () => (scanned ? api.scans() : null), [scanned, statusSignature], { tick: false });
   // Rows arrive newest-first (core/src/api.rs scans): the first row seen per project is its latest run.
   const lastRunOf = useMemo(() => {
     const m = new Map<string, ScanRun>();
@@ -84,10 +85,11 @@ function ProjectCard({ p, run }: { p: Project; run?: ScanRun | null }) {
             <span className="pc-path ellipsis" title={p.local_path ?? p.source_uri ?? ""}>{p.local_path ?? p.source_uri ?? t(srcKey(p.source_type))}</span>
           </span>
         </span>
-        {/* P3.24: the degraded states explain themselves — partial names the engines that
+        {/* P3.24 + Sandra#3: the degraded states explain themselves — partial names the engines that
             did not finish ok (from the last run), error/failed carry the run's error line.
-            ok/running stay quiet (no tooltip). Without run data no tooltip is shown at all:
-            never claim engines we cannot name. */}
+            An "ok" run names not-installed engines as coverage gaps (ui2.chipOkGaps) instead of
+            staying silently green. running stays quiet. Without run data no tooltip is shown at
+            all: never claim engines we cannot name. */}
         {p.last_scan_status ? <Chip tone={runStatusTone(p.last_scan_status)} title={runChipTooltip(t, p.last_scan_status, run)}>{runStatusLabel(t, p.last_scan_status)}</Chip> : <Chip outline>{t("assets.notScanned")}</Chip>}
       </div>
       <div className="pc-stats">
@@ -114,6 +116,17 @@ function ProjectCard({ p, run }: { p: Project; run?: ScanRun | null }) {
       </div>
     </button>
   );
+}
+
+/** Lena#1: the backend rejects a missing local path with "Path does not exist: {p}"
+ *  (core/src/projects.rs create_project). Surface it as a clear localized message
+ *  ("Ordner existiert nicht") instead of a raw English technical line. Any other
+ *  error passes through unchanged. The path INPUT itself is never rewritten — the
+ *  value stays exactly as typed so the user can correct it (no silent normalization). */
+export function pathSubmitError(t: (k: MessageKey, vars?: Record<string, string | number>) => string, err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  const m = msg.match(/path does not exist:\s*(.+)$/i);
+  return m ? t("ui2.pathNotExists", { p: m[1].trim() }) : msg;
 }
 
 export function AddProjectModal({ onClose, onCreated, projects }: { onClose: () => void; onCreated: (id: string) => void; projects: Project[] }) {
@@ -174,7 +187,7 @@ export function AddProjectModal({ onClose, onCreated, projects }: { onClose: () 
       else toast(`${t("assets.toastAdded", { n: p.name })}${scan ? t("assets.toastScanning") : ""}`, "ok");
       onCreated(p.id);
       onClose();
-    } catch (e: any) { setErr(e.message ?? String(e)); }
+    } catch (e: any) { setErr(pathSubmitError(t, e)); }
     finally { setBusy(false); }
   };
 
@@ -200,7 +213,7 @@ export function AddProjectModal({ onClose, onCreated, projects }: { onClose: () 
 
         {type === "local" ? (
           <div className="field full"><label htmlFor="ap-path">{t("assets.fPath")}</label>
-            <div className="row gap-6"><input id="ap-path" className="input mono grow" style={{ fontSize: 12.5 }} value={path} onChange={(e) => { setPath(e.target.value); suggestName(e.target.value); }} placeholder="/Users/you/code/my-app" /><Button type="button" icon={<FolderOpen />} onClick={pickFolder}>{t("assets.browse")}</Button></div>
+            <div className="row gap-6"><input id="ap-path" className="input mono grow" style={{ fontSize: 12.5 }} value={path} onChange={(e) => { setPath(e.target.value); suggestName(e.target.value); }} placeholder="/Users/you/code/my-app" title={path || undefined} /><Button type="button" icon={<FolderOpen />} onClick={pickFolder}>{t("assets.browse")}</Button></div>
             {!path.trim() ? <span className="hint" style={{ fontWeight: 550 }}>{t("assets.hintChooseFolder")}</span> : null}
             <span className="hint">{t("assets.hintLocal")}</span>
           </div>
@@ -213,9 +226,15 @@ export function AddProjectModal({ onClose, onCreated, projects }: { onClose: () 
         ) : null}
         {type === "sbom" ? (
           <div className="field full"><label htmlFor="ap-sbom">{t("assets.fSbom")}</label>
-            <div className={`dropzone ${over ? "over" : ""}`} style={{ padding: 12 }} onDragOver={(e) => { e.preventDefault(); setOver(true); }} onDragLeave={() => setOver(false)} onDrop={(e) => { e.preventDefault(); setOver(false); const f = e.dataTransfer.files?.[0]; if (f) { const p = (f as any).path ?? f.name; setPath(p); if (!nameTouched) setName((basename(p) || f.name).replace(/\.[a-z0-9]+$/i, "")); } }}>
+            <div className={`dropzone ${over ? "over" : ""}`} style={{ padding: 12 }} onDragOver={(e) => { e.preventDefault(); setOver(true); }} onDragLeave={() => setOver(false)} onDrop={(e) => { e.preventDefault(); setOver(false); const f = e.dataTransfer.files?.[0]; if (!f) return; const p = (f as any).path as string | undefined;
+              // Own hunt (same bug class as Lena#1): a dropped file may only carry a
+              // file NAME (browser webviews expose no full path) — silently storing
+              // "file.json" would point the scan at the wrong (relative) directory.
+              // Never guess: ask for the full path via the picker instead.
+              if (!p) { setErr(t("ui2.dropNoPath")); return; }
+              setErr(null); setPath(p); if (!nameTouched) setName((basename(p) || f.name).replace(/\.[a-z0-9]+$/i, "")); }}>
               <div className="row gap-8" style={{ justifyContent: "center" }}>
-                <input id="ap-sbom" className="input mono grow" style={{ fontSize: 12.5 }} value={path} onChange={(e) => setPath(e.target.value)} placeholder="CycloneDX JSON/XML or SPDX JSON" />
+                <input id="ap-sbom" className="input mono grow" style={{ fontSize: 12.5 }} value={path} onChange={(e) => setPath(e.target.value)} placeholder="CycloneDX JSON/XML or SPDX JSON" title={path || undefined} />
                 <Button type="button" icon={<Upload />} onClick={pickFile}>{t("assets.choose")}</Button>
               </div>
               <div style={{ marginTop: 6, fontSize: 12 }}>{t("assets.dropHere")}</div>
@@ -445,21 +464,24 @@ function ScheduleControl({ p, onDone }: { p: Project; onDone: () => void }) {
 
 function ProjectFindings({ project, findings, verif, loading, onScan, scanning }: { project: Project; findings: Finding[]; verif: { items: { finding: Finding; evidence: any }[] } | null; loading: boolean; onScan: () => void; scanning: boolean }) {
   const { t } = useI18n();
-  const [filter, setFilter] = useState<"active" | "resolved" | "verified" | "ignored" | "all">("active");
+  // Ana#8: the internal filter value is "open" (open/in_progress) — NOT the CLI's
+  // "active", which means open/in_progress/resolved (core FINDING_STATUS_FILTER).
+  // Same label ("Open"), no API involvement: this is component state only.
+  const [filter, setFilter] = useState<"open" | "resolved" | "verified" | "ignored" | "all">("open");
   // P3.26: the open/awaiting segment counts come from the DB-backed counting bases
   // (findingsCountBases — same vocabulary as the project cards and the Findings page),
   // not from summing the loaded rows. verified/ignored/all have no API base field, so
   // they keep counting the loaded rows — no invented numbers there.
   const bases = findingsCountBases(project.open_findings, project.resolved_findings);
   const rowCount = (s: string[]) => findings.filter((f) => s.includes(f.status)).length;
-  const shown = findings.filter((f) => filter === "all" ? true : filter === "active" ? f.status === "open" || f.status === "in_progress" : f.status === filter);
+  const shown = findings.filter((f) => filter === "all" ? true : filter === "open" ? f.status === "open" || f.status === "in_progress" : f.status === filter);
   const evMap = new Map((verif?.items ?? []).map((i) => [i.finding.id, i.evidence]));
 
   return (
     <div>
       <div className="row gap-8" style={{ marginBottom: 10, flexWrap: "wrap" }}>
         <Segmented value={filter} onChange={setFilter} options={[
-          { value: "active", label: t("st.open"), count: bases.open }, { value: "resolved", label: t("find.awaiting"), count: bases.awaiting }, { value: "verified", label: t("st.verified"), count: rowCount(["verified"]) }, { value: "ignored", label: t("st.ignored"), count: rowCount(["ignored"]) }, { value: "all", label: t("feed.everything"), count: findings.length },
+          { value: "open", label: t("st.open"), count: bases.open }, { value: "resolved", label: t("find.awaiting"), count: bases.awaiting }, { value: "verified", label: t("st.verified"), count: rowCount(["verified"]) }, { value: "ignored", label: t("st.ignored"), count: rowCount(["ignored"]) }, { value: "all", label: t("feed.everything"), count: findings.length },
         ]} />
         <div className="grow" />
         <Button size="sm" icon={<ShieldAlert />} onClick={() => navigate(`/findings?project=${project.id}`)}>{t("assets.openInFindings")}</Button>
@@ -768,7 +790,7 @@ function EditProjectModal({ p, onClose, onSaved }: { p: Project; onClose: () => 
         <div className="field"><label htmlFor="ep-name">{t("wl.name")}</label><input id="ep-name" className="input" value={name} onChange={(e) => setName(e.target.value)} /></div>
         <div className="field"><label htmlFor="ep-tags">{t("assets.fTags")}</label><input id="ep-tags" className="input" value={tags} onChange={(e) => setTags(e.target.value)} placeholder="production, api" /></div>
         {p.source_type === "local" || p.source_type === "sbom" ? (
-          <div className="field full"><label htmlFor="ep-path">{t("assets.fPathFile")}</label><div className="row gap-6"><input id="ep-path" className="input mono grow" style={{ fontSize: 12.5 }} value={path} onChange={(e) => setPath(e.target.value)} /><Button icon={<FolderOpen />} onClick={async () => { const r = await pickPath({ directory: p.source_type === "local", title: t("assets.chooseShort") }); if (r) setPath(r); }}>{t("assets.browse")}</Button></div></div>
+          <div className="field full"><label htmlFor="ep-path">{t("assets.fPathFile")}</label><div className="row gap-6"><input id="ep-path" className="input mono grow" style={{ fontSize: 12.5 }} value={path} onChange={(e) => setPath(e.target.value)} title={path || undefined} /><Button icon={<FolderOpen />} onClick={async () => { const r = await pickPath({ directory: p.source_type === "local", title: t("assets.chooseShort") }); if (r) setPath(r); }}>{t("assets.browse")}</Button></div></div>
         ) : p.source_type === "machine" ? null : (
           <div className="field full"><label htmlFor="ep-uri">{p.source_type === "image" ? t("assets.fImage") : t("assets.fUri")}</label><input id="ep-uri" className="input mono" style={{ fontSize: 12.5 }} value={uri} onChange={(e) => setUri(e.target.value)} /></div>
         )}
@@ -798,7 +820,7 @@ function ImportSbomModal({ projectId, onClose, onDone }: { projectId: string; on
   };
   return (
     <Modal title={t("assets.replaceModal")} onClose={onClose} footer={<><Button onClick={onClose}>{t("w.cancel")}</Button><Button variant="primary" busy={busy} disabled={!path.trim()} onClick={go}>{t("assets.importAndScan")}</Button></>}>
-      <div className="field"><label htmlFor="isb">{t("assets.fSbomPath")}</label><div className="row gap-6"><input id="isb" className="input mono grow" value={path} onChange={(e) => setPath(e.target.value)} placeholder="/path/to/sbom.cdx.json" /><Button icon={<FolderOpen />} onClick={async () => { const r = await pickPath({ directory: false, title: t("assets.pickSbom") }); if (r) setPath(r); }}>{t("assets.browse")}</Button></div></div>
+      <div className="field"><label htmlFor="isb">{t("assets.fSbomPath")}</label><div className="row gap-6"><input id="isb" className="input mono grow" value={path} onChange={(e) => setPath(e.target.value)} placeholder="/path/to/sbom.cdx.json" title={path || undefined} /><Button icon={<FolderOpen />} onClick={async () => { const r = await pickPath({ directory: false, title: t("assets.pickSbom") }); if (r) setPath(r); }}>{t("assets.browse")}</Button></div></div>
     </Modal>
   );
 }
