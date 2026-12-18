@@ -605,6 +605,22 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .graph-legend i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
 .graph-tip { position: absolute; pointer-events: none; background: var(--ink); color: var(--paper); padding: 6px 9px; border-radius: 3px; font-size: 12px; max-width: 280px; z-index: 3; line-height: 1.35; box-shadow: var(--shadow-float); }
 
+/* ---------- Graph view (sigma.js) ---------- */
+/* Label layer sits above the WebGL stage, never intercepts the pointer. */
+.graph-wrap .gv-labels { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
+.gv-filters { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.gv-flabel { font-size: 12px; color: var(--ink-3); font-weight: 550; margin-right: 2px; }
+.gv-chip { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px; border: 1px solid var(--rule-2); border-radius: 12px; background: var(--surface); color: var(--ink-3); font-size: 12px; font-weight: 500; cursor: pointer; flex: none; }
+.gv-chip:hover { color: var(--ink); border-color: var(--ink-4); }
+.gv-chip.on { background: var(--ink); border-color: var(--ink); color: var(--paper); }
+.gv-chip .n { font-family: var(--font-mono); font-size: 10px; opacity: 0.75; }
+.gv-chip.sev-critical.on { background: var(--red); border-color: var(--red); color: #fff; }
+.gv-chip.sev-high.on { background: var(--red); border-color: var(--red); color: #fff; }
+.gv-empty { position: absolute; inset: 0; display: grid; place-items: center; background: color-mix(in srgb, var(--surface) 55%, transparent); z-index: 4; }
+.gv-empty .empty { background: var(--surface); border: 1px solid var(--rule); border-radius: 4px; padding: 18px 26px; }
+.gv-panel .gv-hop.on { background: var(--ink); color: var(--paper); }
+.gv-kev-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--red); box-shadow: inset 0 0 0 1.5px var(--surface); display: inline-block; }
+
 /* ---------- Misc ---------- */
 .kv { display: grid; grid-template-columns: 120px 1fr; gap: 7px 14px; font-size: 13px; align-items: baseline; }
 .kv dt { color: var(--ink-3); font-size: 12.5px; }

@@ -12,12 +12,18 @@
     "preview": "vite preview",
     "api": "cargo run -p ephemora-core -- serve --addr 127.0.0.1:47820",
     "tauri": "tauri",
+    "test": "vitest run",
     "test:e2e": "bash tests/e2e/run.sh"
   },
   "dependencies": {
+    "@sigma/node-border": "^3.0.0",
+    "graphology": "^0.26.0",
+    "graphology-layout": "^0.6.1",
+    "graphology-layout-forceatlas2": "^0.10.1",
     "lucide-react": "^0.460.0",
     "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "react-dom": "^18.3.1",
+    "sigma": "^3.0.3"
   },
   "devDependencies": {
     "@tauri-apps/api": "^2.1.1",
@@ -28,6 +34,7 @@
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.4",
     "typescript": "^5.6.3",
-    "vite": "^6.4.6"
+    "vite": "^6.4.6",
+    "vitest": "^5.1.2"
   }
 }

@@ -318,7 +318,20 @@ export function ProjectPage({ id }: { id: string }) {
 
       {tab === "findings" ? <ProjectFindings project={p} findings={findings} verif={verif} loading={loading} onScan={startScan} scanning={scanning || scanActive} /> : null}
       {tab === "components" ? <ProjectComponents projectId={id} components={components} /> : null}
-      {tab === "graph" ? <GraphView graph={graph ?? null} projectId={id} /> : null}
+      {tab === "graph" ? (
+        <GraphView
+          graph={graph ?? null}
+          projectId={id}
+          // Same source of truth as the tab label + stat cards above (ProjectDetail).
+          stats={{
+            components: components.length,
+            direct: components.filter((c) => c.direct).length,
+            affected: components.filter((c) => c.open_findings > 0).length,
+            outdated: components.filter((c) => isOutdated(c)).length,
+            openFindings: open.length,
+          }}
+        />
+      ) : null}
       {tab === "scans" ? <ScanHistory runs={runs} /> : null}
       {tab === "sbom" ? (
         <div className="col gap-16">
