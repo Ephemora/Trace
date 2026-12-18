@@ -103,7 +103,9 @@ export function FindingsPage() {
           { value: "open,in_progress", label: t("st.open") }, { value: "resolved", label: t("find.awaiting") }, { value: "verified", label: t("st.verified") }, { value: "ignored", label: t("st.ignored") }, { value: "all", label: t("find.segAll") },
         ]} />
         <div className="grow" />
-        <div className="searchbox" style={{ width: 230 }}><input style={{ height: 28, paddingLeft: 28 }} value={search} onChange={(e) => setSearch(e.target.value)} placeholder={t("find.searchPh")} aria-label={t("find.searchAria")} /><Search className="sb-ic" style={{ top: 7 }} aria-hidden /></div>
+        {/* Yuki#5: 290px — the JA placeholder "CVE、コンポーネント、プロジェクト" needs
+            ~220px of usable width; 230px cut it off (JA chars are full-width). */}
+        <div className="searchbox" style={{ width: 290 }}><input style={{ height: 28, paddingLeft: 28 }} value={search} onChange={(e) => setSearch(e.target.value)} placeholder={t("find.searchPh")} aria-label={t("find.searchAria")} /><Search className="sb-ic" style={{ top: 7 }} aria-hidden /></div>
         <select className="select sm" value={severity} onChange={(e) => setQ({ severity: e.target.value || undefined })} aria-label={t("feed.ariaSeverity")}><option value="">{t("feed.anySeverity")}</option><option value="critical">{t("sev.critical")}</option><option value="high">{t("sev.high")}</option><option value="medium">{t("sev.medium")}</option><option value="low">{t("sev.low")}</option><option value="unknown">{t("sev.unknown")}</option></select>
         <select className="select sm" value={project} onChange={(e) => setQ({ project: e.target.value || undefined })} aria-label={t("find.ariaProject")}><option value="">{t("find.allProjects")}</option>{(projects ?? []).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</select>
         <select className="select sm" value={prio} onChange={(e) => setQ({ priority: e.target.value || undefined })} aria-label={t("find.ariaPriority")}><option value="">{t("find.anyPriority")}</option>{Object.keys(PRIORITY_LABEL).map((k) => <option key={k} value={k}>{priorityLabel(k)}</option>)}</select>
@@ -172,7 +174,9 @@ export function FindingsPage() {
                   </td>
                   <td><div className="mono" style={{ fontSize: 12.5 }}>{trunc(f.component_name, 22)} <span className="muted">{f.component_version ?? ""}</span></div><div className="t-sub">{trunc(f.project_name, 22)} · {ecosystemLabel(f.ecosystem)}</div></td>
                   <td><StatusPill status={f.status} /></td>
-                  <td>{f.fix_versions[0] && f.fix_versions[0] !== "*" ? <span className="mono green" style={{ fontSize: 12, fontWeight: 500 }}>→ {f.fix_versions[0]}</span> : <span className="faint" style={{ fontSize: 12 }}>{f.fix_state === "fixed" ? t("find.fixUpgrade") : f.fix_state === "not-fixed" ? t("find.noFix") : "—"}</span>}</td>
+                  {/* Yuki#12: fix versions can be 40-char git hashes — nowrap + ellipsis
+                      inside the 90px column, full value in the tooltip. */}
+                  <td>{f.fix_versions[0] && f.fix_versions[0] !== "*" ? <span className="mono green" style={{ fontSize: 12, fontWeight: 500, display: "inline-block", maxWidth: 66, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", verticalAlign: "bottom" }} title={f.fix_versions[0]}>→ {f.fix_versions[0]}</span> : <span className="faint" style={{ fontSize: 12 }}>{f.fix_state === "fixed" ? t("find.fixUpgrade") : f.fix_state === "not-fixed" ? t("find.noFix") : "—"}</span>}</td>
                   <td><Score score={f.score} /></td>
                   {/* P2.12: EPSS as a percent; 0 and unknown stay empty (no invented precision).
                       Same tooltip as the feed's EPSS chip. */}

@@ -46,7 +46,7 @@ function EngineTab() {
           <div>
             <div style={{ fontSize: 18, fontWeight: 640, letterSpacing: "-0.02em" }}>{stateLabel}</div>
             <div className="muted" style={{ fontSize: 12.5 }}>
-              {s ? <>PID {s.pid} · up {uptime(s.uptime_seconds)} · v{boot?.version ?? "0.0.0"}{s.online ? "" : " · offline"}</> : t("sys.notReachable")}
+              {s ? <>{t("sys.engineMeta", { pid: s.pid, up: uptime(s.uptime_seconds), v: boot?.version ?? "0.0.0" })}{s.online ? "" : t("sys.offlineSuffix")}</> : t("sys.notReachable")}
             </div>
           </div>
         </div>
@@ -77,7 +77,7 @@ function EngineTab() {
                   {s.timers.map((timer: EngineTimer) => (
                     <tr key={timer.name}>
                       <td><div className="t-title">{timerLabel(timer.name)}</div><div className="t-sub mono" style={{ fontSize: 11 }}>{timer.name}</div></td>
-                      <td className="mono" style={{ fontSize: 12 }}>{timer.interval_minutes >= 60 ? `${Math.round(timer.interval_minutes / 60)} h` : `${timer.interval_minutes} min`}</td>
+                      <td className="mono" style={{ fontSize: 12 }}>{timer.interval_minutes >= 60 ? t("sys.intervalHours", { n: Math.round(timer.interval_minutes / 60) }) : t("sys.intervalMinutes", { n: timer.interval_minutes })}</td>
                       <td className="muted" title={timer.last_run_at ?? ""}>{timer.last_run_at ? relativeTime(timer.last_run_at) : t("rt.never")}</td>
                       <td className="mono muted" style={{ fontSize: 12 }}>{timer.last_duration_ms != null ? duration(timer.last_duration_ms) : "—"}</td>
                       <td>{timer.last_error ? <span className="red" style={{ fontSize: 12.5 }}>{timer.last_error}</span> : <span className="muted" style={{ fontSize: 12.5 }}>{timer.last_result ?? "—"}</span>}</td>

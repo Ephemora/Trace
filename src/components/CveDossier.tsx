@@ -2,7 +2,7 @@
 import { useState } from "react";
 import { AlertTriangle, Bug, Check, ChevronRight, CircleAlert, ClipboardList, Clock, ExternalLink, Eye, Flame, Globe, Package, ShieldCheck, ShieldOff, Sparkles, Terminal, X } from "lucide-react";
 import { openExternal } from "../lib/api";
-import { absTime, cls, dayStamp, eventLabel, pct, relativeTime, sev, shortDate, statusLabel, trunc } from "../lib/format";
+import { absTime, cls, dayStamp, eventLabel, pct, relativeTime, sev, shortDate, signalKey, signalValue, statusLabel, trunc } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { navigate } from "../lib/router";
 import type { AssetHit, Cve, Explanation, FeedItem } from "../lib/types";
@@ -51,7 +51,7 @@ export function RiskStrip({ cve }: { cve: Cve }) {
   if (cve.epss_score != null) items.push({ k: "EPSS", v: <span title={t("cd.epssTitle")}>{pct(cve.epss_score)}{cve.epss_percentile != null ? <span className="faint"> · {t("cd.nthPct", { n: Math.round(cve.epss_percentile * 100) })}</span> : null}</span> });
   items.push({ k: "CISA KEV", v: cve.kev ? <span className="red">{cve.kev_date_added ? t("cd.listedDate", { d: shortDate(cve.kev_date_added) }) : t("cd.listed")}</span> : <span className="muted">{t("cd.notListed")}</span> });
   if (cve.has_exploit) items.push({ k: t("cd.exploitation"), v: <span className="red">{cve.exploit_maturity || t("cd.publiclyReported")}</span> });
-  if (cve.cwes.length) items.push({ k: t("cd.weakness"), v: cve.cwes.slice(0, 2).join(", ") });
+  if (cve.cwes.length) items.push({ k: t("cd.weakness"), v: <span title={`${t("cd.weakness")}: ${cve.cwes.join(", ")}`}>{cve.cwes.slice(0, 2).join(", ")}{cve.cwes.length > 2 ? <span className="faint"> +{cve.cwes.length - 2}</span> : null}</span> });
   return (
     <div className="risk-strip">
       {items.map((i) => (
@@ -87,7 +87,10 @@ export function ExplainBox({ ex, compact }: { ex: Explanation; compact?: boolean
       </ul>
       {!compact && ex.signals.length ? (
         <div className="kv" style={{ marginTop: 10, gridTemplateColumns: "110px 1fr", fontSize: 12.5 }}>
-          {ex.signals.map(([k, v]) => (<div key={k} style={{ display: "contents" }}><dt>{k}</dt><dd>{v}</dd></div>))}
+          {/* Yuki#1: the backend composes the signal labels/values in English;
+              fixed vocabulary is translated UI-side (format.ts signalKey/
+              signalValue), composed strings (project lists, versions) pass raw. */}
+          {ex.signals.map(([k, v]) => (<div key={k} style={{ display: "contents" }}><dt>{signalKey(k)}</dt><dd>{signalValue(v)}</dd></div>))}
         </div>
       ) : null}
       <div className="explain-reco"><b>{t("cd.whatToDo")}</b>{ex.recommendation}</div>

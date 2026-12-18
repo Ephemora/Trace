@@ -53,8 +53,8 @@ export function ExposurePage() {
           <h2 className="exposure-big">{e.open_findings}<small>{t("exp.openFindingsWord")}</small></h2>
           <p className="exposure-say">
             {e.open_findings === 0
-              ? <>{t("exp.sayNonePreSg")} <b>{e.projects_total}</b>{t(e.projects_total === 1 ? "exp.sayNoneSg" : "exp.sayNonePl")} {(e.verified_findings > 0 || e.resolved_unverified > 0) ? <>{t("exp.sayPrev")}: <b>{e.resolved_unverified}</b> {t(e.resolved_unverified === 1 ? "exp.sayAwaitingSg" : "exp.sayAwaitingPl")}, <b>{e.verified_findings}</b> {t("exp.sayVerified")}</> : null}</>
-              : <><b>{e.critical_findings}</b> {t("exp.sayAnd")} <b>{e.high_findings}</b> {t("exp.sayOpenMid")} <b>{e.affected_assets} {t(e.affected_assets === 1 ? "w.project" : "w.projects")}</b>{t("exp.sayOpenTail", { n: e.components_total })} {e.kev_findings > 0 ? <><b className="red">{e.kev_findings}</b> {t("exp.sayKevPost")}</> : null}</>}
+              ? <>{t("exp.sayNoneLine", { p: e.projects_total, projWord: t(e.projects_total === 1 ? "w.project" : "w.projects") })} {(e.verified_findings > 0 || e.resolved_unverified > 0) ? t("exp.sayPrevLine", { a: e.resolved_unverified, v: e.verified_findings }) : null}</>
+              : <>{t("exp.sayOpenLine", { c: e.critical_findings, h: e.high_findings, p: e.affected_assets, projWord: t(e.affected_assets === 1 ? "w.project" : "w.projects"), n: e.components_total })} {e.kev_findings > 0 ? t("exp.sayKevLine", { k: e.kev_findings }) : null}</>}
           </p>
         </div>
         <div>
