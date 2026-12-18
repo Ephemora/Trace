@@ -103,6 +103,14 @@ pub async fn sync_with_url(db: &Db, client: &reqwest::Client, url: &str) -> Resu
                 crate::cve::upsert_cve(db, &cve)?;
                 if changed && old.is_some() {
                     let label = format!("EPSS {} → {:.4}", old.map(|x| format!("{x:.4}")).unwrap_or_else(|| "–".into()), epss);
+                    // S2 (B-Follow-up): same convention as the merged exposure
+                    // fix (F1, exposure.rs) — the percentile clause is only
+                    // printed when the dump row actually carried a percentile;
+                    // otherwise it is left out, never guessed as 0.
+                    let summary = match percentile {
+                        Some(p) => format!("EPSS is now {epss:.4} (percentile {p:.4})."),
+                        None => format!("EPSS is now {epss:.4}."),
+                    };
                     events.push(NewFeedItem {
                         event_type: "epss".into(),
                         source: "EPSS".into(),
@@ -111,7 +119,7 @@ pub async fn sync_with_url(db: &Db, client: &reqwest::Client, url: &str) -> Resu
                         cve_id: Some(id.clone()),
                         other_id: None,
                         title: format!("{id} — Exploit Prediction {label}"),
-                        summary: format!("EPSS is now {epss:.4} (percentile {:.4}).", percentile.unwrap_or(0.0)),
+                        summary,
                         severity: None,
                         cvss_score: None,
                         epss_score: Some(*epss),
@@ -222,6 +230,27 @@ mod tests {
         let url = spawn_dump(&["CVE-2026-1111,0.504000000,0.900000000"], "2026-12-17").await;
         let (_, inserted, _) = sync_with_url(&db, &reqwest::Client::new(), &url).await.unwrap();
         assert_eq!(inserted, 0, "0.004 delta is below the event threshold");
+    }
+
+    /// S2 (B-Follow-up): a dump row WITHOUT a percentile column must not
+    /// produce a feed text claiming "percentile 0.0000" — the clause is
+    /// omitted, same convention as the merged exposure fix (F1).
+    #[tokio::test]
+    async fn feed_event_omits_percentile_clause_when_dump_row_has_none() {
+        let db = Db::open_in_memory().unwrap();
+        seed(&db, "CVE-2026-1111", Some(0.10));
+        // two-field row: no percentile column at all
+        let url = spawn_dump(&["CVE-2026-1111,0.500000000"], "2026-12-17").await;
+        let (_, inserted, _) = sync_with_url(&db, &reqwest::Client::new(), &url).await.unwrap();
+        assert_eq!(inserted, 1, "0.10 → 0.50 is a material change");
+        let summary: String = {
+            let c = db.lock();
+            c.query_row("SELECT summary FROM feed_items WHERE cve_id = 'CVE-2026-1111'", [], |r| r.get(0)).unwrap()
+        };
+        assert!(summary.contains("EPSS is now 0.5000"), "the score must be printed, got: {summary}");
+        assert!(!summary.contains("percentile"), "no percentile clause when the dump row has none, got: {summary}");
+        let cve = crate::cve::get_cve(&db, "CVE-2026-1111").unwrap().unwrap();
+        assert_eq!(cve.epss_percentile, None, "the missing percentile stays missing");
     }
 
     #[tokio::test]

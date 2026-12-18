@@ -331,6 +331,72 @@ pub fn explain(db: &Db, cve_id: &str) -> Result<Explanation> {
     Ok(Explanation { headline: format!("{} · {}", cve.id, title), sentences: s, signals, recommendation, risk_level })
 }
 
+/// Structured, language-neutral parts of the risk explanation (Yuki#1-Rest):
+/// the finding-detail API carries them next to the finished English sentences
+/// of [`explain`] (which stay unchanged for the CLI), so the UI can compose
+/// the "Why it matters" text itself in the user's language.
+/// `recommendation_kind` names which recommendation branch of [`explain`]
+/// applies: `update`, `no_fix_urgent`, `check_advisory`, `no_action_verified`,
+/// `no_action_ignored` or `no_action`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ExplainParts {
+    /// Component the explanation names (first active hit, else the still-matching ignored one).
+    pub affected_component: Option<String>,
+    /// Installed version of that component.
+    pub installed_version: Option<String>,
+    /// Smallest applicable upgrade target the recommendation names (None when
+    /// no active hit or no known fix) — mirrors the `fix_target` of [`explain`].
+    pub fix_version: Option<String>,
+    pub kev_added_at: Option<String>,
+    pub epss_score: Option<f64>,
+    /// Only true when the EPSS percentile field is actually present — the UI
+    /// must not render a percentile that was never recorded (F1 convention).
+    pub epss_percentile_present: bool,
+    pub recommendation_kind: String,
+}
+
+/// Structured counterpart of [`explain`] for language-composing UIs. Reads the
+/// same local evidence; never invents values the database does not hold.
+pub fn explain_parts(db: &Db, cve_id: &str) -> Result<ExplainParts> {
+    let cve = crate::cve::cve_detail(db, cve_id)?;
+    let (hits, ignored) = {
+        let c = db.lock();
+        let hits = crate::feed::asset_hits_for_cve(&c, cve_id)?;
+        let ignored = ignored_hits_for_cve(&c, cve_id)?;
+        (hits, ignored)
+    };
+    let cve = cve.unwrap_or_default();
+    let active: Vec<&AssetHit> = hits.iter().filter(|h| h.status == "open" || h.status == "in_progress" || h.status == "resolved").collect();
+    let verified_only = !hits.is_empty() && active.is_empty();
+    let ignored_only = hits.is_empty() && !ignored.is_empty();
+    // the component the explanation text names: first active hit, else the
+    // still-matching ignored one
+    let named = active.first().copied().or_else(|| ignored.first());
+    let installed_version = named.and_then(|h| h.component_version.clone());
+    let applicable_fix = if active.is_empty() { None } else { pick_applicable_fix(active[0].component_version.as_deref(), &active[0].fix_versions, &cve.fix_versions) };
+    // the upgrade target the recommendation branch names (mirrors explain)
+    let fix_target = applicable_fix.or_else(|| active.first().and_then(|h| h.fix_versions.first().filter(|f| *f != "*").cloned()));
+    let recommendation_kind = if !active.is_empty() && active.iter().any(|h| h.status != "resolved") {
+        if fix_target.is_some() { "update" } else if cve.kev { "no_fix_urgent" } else { "check_advisory" }
+    } else if verified_only {
+        "no_action_verified"
+    } else if ignored_only {
+        "no_action_ignored"
+    } else {
+        "no_action"
+    };
+    Ok(ExplainParts {
+        affected_component: named.map(|h| h.component_name.clone()),
+        installed_version,
+        fix_version: fix_target,
+        kev_added_at: cve.kev_date_added.clone(),
+        epss_score: cve.epss_score,
+        epss_percentile_present: cve.epss_percentile.is_some(),
+        recommendation_kind: recommendation_kind.into(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,6 +544,48 @@ fn epss_sentence_omits_percentile_when_field_is_null() {
 
 /// B5 guard: ignored findings must not override an active one — the open
     /// form stays authoritative when both exist.
+    /// Yuki#1-Rest: the structured explanation parts mirror the evidence the
+    /// finished sentences are built from — and never invent a percentile.
+    #[test]
+    fn explain_parts_carry_structured_fields_not_invented_values() {
+        let db = Db::open_in_memory().unwrap();
+        seed_asset(&db, "zbus_names", "4.3.5");
+        seed_finding(&db, "f1", "CVE-2026-0201", "open", "[\"6.4.6\"]", None);
+        let ts = crate::db::now();
+        {
+            let c = db.lock();
+            // scanner-shaped CVE row: epss_score set, epss_percentile NULL, KEV dated
+            c.execute("INSERT INTO cves (id, severity, epss_score, epss_percentile, kev, kev_date_added, fix_versions, created_at, updated_at) VALUES ('CVE-2026-0201','high',0.56,NULL,1,'2026-09-01','[\"6.4.6\"]',?1,?1)", params![ts]).unwrap();
+        }
+        let p = explain_parts(&db, "CVE-2026-0201").unwrap();
+        assert_eq!(p.affected_component.as_deref(), Some("zbus_names"));
+        assert_eq!(p.installed_version.as_deref(), Some("4.3.5"));
+        assert_eq!(p.fix_version.as_deref(), Some("6.4.6"), "the smallest applicable upgrade target");
+        assert_eq!(p.kev_added_at.as_deref(), Some("2026-09-01"));
+        assert_eq!(p.epss_score, Some(0.56));
+        assert!(!p.epss_percentile_present, "a NULL percentile must stay absent, not read as 0");
+        assert_eq!(p.recommendation_kind, "update");
+
+        // once the daily dump writes the percentile, the flag flips
+        {
+            let c = db.lock();
+            c.execute("UPDATE cves SET epss_percentile = 0.93 WHERE id = 'CVE-2026-0201'", []).unwrap();
+        }
+        assert!(explain_parts(&db, "CVE-2026-0201").unwrap().epss_percentile_present);
+
+        // ignored-only advisory: the parts name the ignored component and the branch
+        seed_finding(&db, "f2", "RUSTSEC-2026-0543", "ignored", "[]", None);
+        let p = explain_parts(&db, "RUSTSEC-2026-0543").unwrap();
+        assert_eq!(p.recommendation_kind, "no_action_ignored");
+        assert_eq!(p.affected_component.as_deref(), Some("zbus_names"));
+
+        // no findings at all
+        let p = explain_parts(&db, "CVE-2026-9999").unwrap();
+        assert_eq!(p.recommendation_kind, "no_action");
+        assert_eq!(p.affected_component, None);
+        assert_eq!(p.fix_version, None);
+    }
+
     #[test]
     fn ignored_findings_do_not_override_active_ones() {
         let db = Db::open_in_memory().unwrap();
