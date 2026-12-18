@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { ArrowRight, CheckCircle2, Filter, Flame, ListFilter, Loader2, Plus, RefreshCw, Search, ShieldCheck, Wrench, X } from "lucide-react";
 import { api } from "../lib/api";
-import { findingsCountBases, hasFixAvailable, sortFindings, type FindingsSort } from "../lib/findings";
+import { findingsCountBases, hasFixAvailable, sortFindings, suggestedPriority, type FindingsSort } from "../lib/findings";
+import type { Finding } from "../lib/types";
 import { cls, ecosystemLabel, pct, PRIORITY_LABEL, priorityLabel, relativeTime, trunc } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { Link, navigate, useQueryState } from "../lib/router";
@@ -10,6 +11,21 @@ import { Button, Chip, EcoChip, Empty, ErrorState, KevTag, Modal, PageHead, Scor
 
 /** Header button of a sortable column (P2.12) — visually a table header, focusable button. */
 const TH_SORT_BTN: React.CSSProperties = { background: "none", border: 0, padding: 0, font: "inherit", color: "inherit", cursor: "pointer", textAlign: "inherit" };
+
+/**
+ * Priority column cell (Petra#1/Marcus#2): a stored priority renders as before;
+ * when none is stored, a clearly labelled "suggested" chip may appear (display-only
+ * — filter and sort still key on the stored `f.priority`, never on the suggestion).
+ */
+function PriorityCell({ f }: { f: Finding }) {
+  const { t } = useI18n();
+  if (f.priority && f.priority !== "none") {
+    return <Chip tone={f.priority === "urgent" ? "red" : f.priority === "high" ? "amber" : undefined}>{priorityLabel(f.priority)}</Chip>;
+  }
+  const sp = suggestedPriority(f);
+  if (!sp) return <span className="faint">—</span>;
+  return <Chip tone={sp === "urgent" ? "red" : "amber"} title={t("prio.suggestedTitle")}>{t(sp === "urgent" ? "prio.suggestedUrgent" : "prio.suggestedHigh")}</Chip>;
+}
 
 export function FindingsPage() {
   const { t } = useI18n();
@@ -161,7 +177,7 @@ export function FindingsPage() {
                   {/* P2.12: EPSS as a percent; 0 and unknown stay empty (no invented precision).
                       Same tooltip as the feed's EPSS chip. */}
                   <td className="mono" style={{ fontSize: 12 }} title={t("feed.epssTitle")}>{f.epss ? pct(f.epss, 1) : ""}</td>
-                  <td>{f.priority && f.priority !== "none" ? <Chip tone={f.priority === "urgent" ? "red" : f.priority === "high" ? "amber" : undefined}>{priorityLabel(f.priority)}</Chip> : <span className="faint">—</span>}</td>
+                  <td><PriorityCell f={f} /></td>
                 </tr>
               ))}
             </tbody>

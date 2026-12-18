@@ -76,6 +76,35 @@ export function findingsCountBases(openFindings: number, resolvedFindings: numbe
 }
 
 /**
+ * Display-only priority suggestion (Petra#1/Marcus#2): when a finding carries NO
+ * stored priority, the priority column may still show a clearly labelled
+ * "suggested" chip derived from existing signals. It never writes a priority,
+ * never pretends one is stored, and is NOT fed into filter or sort — the
+ * priority filter keys on `f.priority` only (Findings.tsx).
+ *
+ * - KEV + (EPSS ≥ 50 % or CVSS score ≥ 9) → "urgent"
+ * - KEV or CVSS score ≥ 7 → "high"
+ * - otherwise no suggestion
+ * Missing/non-finite scores and EPSS count as absent (no invented precision).
+ */
+export type SuggestedPriority = "urgent" | "high";
+
+/** The fields `suggestedPriority` needs — findings carry all of them. */
+export interface SuggestableFinding {
+  kev: boolean;
+  score?: number | null;
+  epss?: number | null;
+}
+
+export function suggestedPriority(f: SuggestableFinding): SuggestedPriority | null {
+  const score = typeof f.score === "number" && Number.isFinite(f.score) ? f.score : null;
+  const epss = typeof f.epss === "number" && Number.isFinite(f.epss) ? f.epss : null;
+  if (f.kev && ((epss != null && epss >= 0.5) || (score != null && score >= 9))) return "urgent";
+  if (f.kev || (score != null && score >= 7)) return "high";
+  return null;
+}
+
+/**
  * True when a fix version is available for this finding — the same condition the
  * findings table renders as a green "→ version" (Fix column): at least one entry
  * in `fix_versions` that is non-empty and not the "*" wildcard (a bare "*" means

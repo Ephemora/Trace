@@ -50,8 +50,16 @@ const KIND_BADGE: Record<string, { icon: ReactNode; tone: KindTone }> = {
 };
 const KIND_FALLBACK: { icon: ReactNode; tone: KindTone } = { icon: <Radio />, tone: "" };
 
+/** Shared label for a feed event type: the feed's own kind keys first (the engine's
+ *  type names predate format.ts's ev.* map — "new_cve" would render raw otherwise),
+ *  then the shared ev.* block. Exported for the Overview feed preview (Yuki#2). */
+export function feedKindLabel(t: (k: MessageKey, vars?: Record<string, string | number>) => string, k: string): string {
+  const key = KIND_KEY[k];
+  return key ? t(key) : eventLabel(k);
+}
+
 export function FeedPage() {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [q, setQ] = useQueryState();
   const { toast, bump, refreshStatus, status } = useStore();
   const itemParam = q.item;
@@ -79,6 +87,7 @@ export function FeedPage() {
     try { localStorage.setItem("eph_feed_hide_patches", v ? "1" : "0"); } catch { /* private mode */ }
   };
   const sentinel = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => { setSearch(text); }, [text]);
   useEffect(() => { const t = window.setTimeout(() => { if (search !== text) setQ({ q: search || undefined }); }, 250); return () => clearTimeout(t); }, [search]); // eslint-disable-line
@@ -111,15 +120,23 @@ export function FeedPage() {
   const hidePatchesActive = hidePatches && kind !== "patch" && kind !== "patch_update";
   const visibleItems = hidePatchesActive ? items.filter((it) => !isPatch(it.event_type)) : items;
   const todayWord = t("dt.today");
+  // Yuki#1: day-group headers follow the APP language (ephemora.lang), not the OS
+  // locale — a Japanese UI must not show "Do., 17. Dez. 2026". Japanese reads
+  // naturally as "12月17日(木)" (month/day + weekday in parentheses).
+  const dayLocale = lang === "de" ? "de-DE" : lang === "ja" ? "ja-JP" : "en-US";
   const grouped = useMemo(() => {
     const out: { day: string; items: FeedItem[] }[] = [];
     for (const it of visibleItems) {
-      const day = dayStamp(it.detected_at).split(" ")[0] === todayWord ? todayWord : new Date(it.detected_at).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" });
+      const d = new Date(it.detected_at);
+      const day = dayStamp(it.detected_at).split(" ")[0] === todayWord ? todayWord
+        : lang === "ja"
+          ? d.toLocaleDateString("ja-JP", { month: "long", day: "numeric", weekday: "short" })
+          : d.toLocaleDateString(dayLocale, { weekday: "short", month: "short", day: "numeric", year: "numeric" });
       const last = out[out.length - 1];
       if (last && last.day === day) last.items.push(it); else out.push({ day, items: [it] });
     }
     return out;
-  }, [visibleItems, todayWord]);
+  }, [visibleItems, todayWord, lang, dayLocale]);
 
   const activeFilters = [kind, severity, source, unread ? "unread" : "", affected ? "affects me" : "", text].filter(Boolean).length;
 
@@ -178,9 +195,9 @@ export function FeedPage() {
             {(sources ?? []).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
           </select>
           <div className="searchbox" style={{ width: 190 }}>
-            <input style={{ height: 26, fontSize: 12.5, paddingLeft: 28, paddingRight: search ? 26 : 9 }} value={search} onChange={(e) => setSearch(e.target.value)} placeholder={t("feed.searchPh")} aria-label={t("feed.searchAria")} />
+            <input ref={searchRef} style={{ height: 26, fontSize: 12.5, paddingLeft: 28, paddingRight: search ? 26 : 9 }} value={search} onChange={(e) => setSearch(e.target.value)} placeholder={t("feed.searchPh")} aria-label={t("feed.searchAria")} />
             <Filter className="sb-ic" style={{ top: 6, width: 13, height: 13 }} aria-hidden />
-            {search ? <button type="button" className="icon-btn" style={{ position: "absolute", right: 1, top: 1, width: 24, height: 24 }} onClick={() => setSearch("")} aria-label={t("feed.searchClear")} title={t("feed.searchClear")}><X /></button> : null}
+            {search ? <button type="button" className="icon-btn" style={{ position: "absolute", right: 1, top: 1, width: 24, height: 24 }} onClick={() => { setSearch(""); searchRef.current?.focus(); }} aria-label={t("feed.searchClear")} title={t("feed.searchClear")}><X /></button> : null}
           </div>
           {activeFilters > 0 ? <button className="btn xs ghost" onClick={() => { setSearch(""); setQ({ kind: undefined, severity: undefined, source: undefined, unread: undefined, affected: undefined, q: undefined, range: undefined }); }}><X />{t("feed.clearFilters", { n: activeFilters, s: activeFilters === 1 ? "" : "s" })}</button> : null}
         </div>
@@ -238,7 +255,7 @@ function SourceBar({ sources, onSync, syncing }: { sources: SourceStatus[]; onSy
       <div className="row gap-8 wrap" style={{ fontSize: 12.5 }}>
         <button className="btn xs ghost" onClick={() => setOpen(!open)} aria-expanded={open}><ChevronDown size={13} style={{ transform: open ? undefined : "rotate(-90deg)" }} />{t("feed.sources", { n: enabled.length })}</button>
         {sources.map((s) => (
-          <button key={s.id} className="row gap-6" style={{ background: "none", border: "1px solid var(--rule)", borderRadius: 3, padding: "2px 8px", cursor: "pointer", height: 24 }} onClick={() => onSync(s.id)} title={`${s.description}${s.last_error ? `\n${t("feed.lastError")}${s.last_error}` : ""}\n${t("feed.clickSync")}`}>
+          <button key={s.id} className="row gap-6" style={{ background: "none", border: "1px solid var(--rule)", borderRadius: 3, padding: "2px 8px", cursor: "pointer", height: 24 }} onClick={() => onSync(s.id)} aria-label={s.last_run_at ? t("a11y.syncSourceNow", { name: s.name, when: relativeTime(s.last_run_at) }) : t("a11y.syncSourceNever", { name: s.name })} title={`${s.description}${s.last_error ? `\n${t("feed.lastError")}${s.last_error}` : ""}\n${t("feed.clickSync")}`}>
             <span className={cls("health-dot", !s.enabled ? "idle" : s.last_error ? "err" : s.last_run_at ? "ok" : "idle")} />
             <span style={{ fontWeight: 550, fontSize: 12 }}>{s.name}</span>
             <span className="faint" style={{ fontSize: 11.5 }}>{syncing === s.id ? t("feed.syncing") : s.last_run_at ? relativeTime(s.last_run_at) : t("feed.notSynced")}</span>
@@ -267,7 +284,7 @@ function FeedRow({ item, onOpen }: { item: FeedItem; onOpen: () => void }) {
   const { t } = useI18n();
   const unread = !item.read_at;
   const sevKey = sev(item.severity);
-  const kind = KIND_KEY[item.event_type] ? t(KIND_KEY[item.event_type]) : eventLabel(item.event_type);
+  const kind = feedKindLabel(t, item.event_type);
   const badge = KIND_BADGE[item.event_type] ?? KIND_FALLBACK;
   return (
     // data-event-type / data-severity: stable hooks for e2e checks (row selector is .feed-row).

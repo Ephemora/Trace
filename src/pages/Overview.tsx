@@ -1,10 +1,12 @@
 import { useState } from "react";
 import { ArrowRight, BellRing, CircleSlash, Clock, Flame, Loader2, Pause, Play, Radio, RefreshCw } from "lucide-react";
-import { api } from "../lib/api";
+import { api, originRejectedMessage } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { cls, eventLabel, pct, relativeTime, sev, trunc } from "../lib/format";
 import { Link, navigate } from "../lib/router";
 import { useAsync, useStore } from "../lib/store";
+import { useOriginBlocked } from "../components/Shell";
+import { feedKindLabel } from "./Feed";
 import type { FeedItem, Finding, Notification, TopRisk } from "../lib/types";
 import { AssetTag, Banner, Button, ChartSpark, Empty, KevTag, PageHead, Score, SectionHead, SeverityBadge, Skeleton } from "../components/ui";
 
@@ -97,8 +99,13 @@ export function OverviewPage() {
     finally { setChecking(false); }
   };
 
+  // Lena#3/Diana#11: "engine not reachable" is only true when nothing answers — a
+  // reachable engine that rejects this UI's origin gets its own message.
+  const originBlocked = useOriginBlocked(!connected && !boot);
+  const originMsg = originRejectedMessage();
+  const originProblem = originBlocked || !!originMsg;
   if (!connected && !boot) {
-    return <div className="page"><Empty icon={<CircleSlash />} title={t("ov.engineNotReachable")} actions={<Button onClick={() => location.reload()}>{t("ov.retry")}</Button>}>{t("ov.engineNotReachableBody")}</Empty></div>;
+    return <div className="page"><Empty icon={<CircleSlash />} title={originProblem ? t("side.originRejected") : t("ov.engineNotReachable")} actions={<Button onClick={() => location.reload()}>{t("ov.retry")}</Button>}>{originProblem ? (originMsg ?? t("side.originRejectedBody")) : t("ov.engineNotReachableBody")}</Empty></div>;
   }
 
   return (
@@ -138,12 +145,14 @@ export function OverviewPage() {
 
       {/* Ledger */}
       <div className="ledger" role="navigation" aria-label={t("ov.ledgerAria")}>
-        <button className={cls("cell", (exposure?.open_findings ?? 0) > 0 && "alert")} onClick={() => navigate("/findings?status=open")}>
+        {/* Ana#6: the card counts the open basis (open + in_progress) — the link must
+            request the same basis the Findings page shows as "Open". */}
+        <button className={cls("cell", (exposure?.open_findings ?? 0) > 0 && "alert")} onClick={() => navigate("/findings?status=open,in_progress")}>
           <span className="n">{exposure?.open_findings ?? "—"}</span>
           <span className="lbl">{t("ov.openFindings")}</span>
           <span className="sub">{t("ov.inYourProjects")}</span>
         </button>
-        <button className={cls("cell", (exposure?.critical_findings ?? 0) > 0 && "alert")} onClick={() => navigate("/findings?status=open&severity=critical")}>
+        <button className={cls("cell", (exposure?.critical_findings ?? 0) > 0 && "alert")} onClick={() => navigate("/findings?status=open,in_progress&severity=critical")}>
           <span className="n">{exposure?.critical_findings ?? "—"}</span>
           <span className="lbl">{t("ov.criticalExposure")}</span>
           <span className="sub">{t("ov.highSeverityCount", { n: exposure?.high_findings ?? 0 })}</span>
@@ -270,12 +279,13 @@ export function OverviewPage() {
 }
 
 function PreviewRow({ item }: { item: FeedItem }) {
+  const { t } = useI18n();
   const sevKey = sev(item.severity);
   return (
     <div role="button" tabIndex={0} className={cls("feed-row", !item.read_at && "unread", item.read_at && "read")} style={{ width: "100%", textAlign: "left" }} onClick={() => navigate(`/feed?item=${item.id}`)} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); navigate(`/feed?item=${item.id}`); } }}>
       <div className="fr-gutter">
         <div className="fr-time" title={item.detected_at}>{relativeTime(item.detected_at)}</div>
-        <div className="fr-enga">{eventLabel(item.event_type)}</div>
+        <div className="fr-enga">{feedKindLabel(t, item.event_type)}</div>
       </div>
       <div className="fr-main">
         <div className="fr-kicker">

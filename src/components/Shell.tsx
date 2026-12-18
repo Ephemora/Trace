@@ -3,7 +3,7 @@ import {
   Activity, AlertTriangle, Bell, Check, CheckCheck, Cpu, FileText, FolderKanban, Gauge, Github, Info, LayoutDashboard, Loader2,
   Moon, Radar, RefreshCw, Search, Settings, ShieldAlert, Sun, SunMoon, Wrench, X,
 } from "lucide-react";
-import { api, isShell } from "../lib/api";
+import { api, authRequiredHint, isShell, originRejectedMessage } from "../lib/api";
 import { useI18n, type MessageKey } from "../lib/i18n";
 import { cls, dayStamp, relativeTime } from "../lib/format";
 import { Link, matchRoute, navigate, useRoute } from "../lib/router";
@@ -42,11 +42,74 @@ function isActive(path: string, item: NavDef["items"][number]): boolean {
   return path === item.to || path.startsWith(item.to + "/") || (path === "/system" && item.to === "/system");
 }
 
+/**
+ * Ravi#6: "Skip to content" as the first tab stop. Rendered as the first child of
+ * the sidebar so it precedes every other focusable in DOM order. The app already
+ * provides <main id="content"> (App.tsx) — the link moves focus there; tabindex
+ * "-1" is set on demand so the non-interactive main can receive focus.
+ */
+function SkipLink() {
+  const { t } = useI18n();
+  const [visible, setVisible] = useState(false);
+  const skip = () => {
+    const el = document.getElementById("content");
+    if (!el) return;
+    el.setAttribute("tabindex", "-1");
+    el.focus();
+  };
+  return (
+    <button
+      type="button"
+      className="skip-link"
+      style={{
+        position: "absolute", zIndex: 60, top: 8, left: visible ? 8 : -9999,
+        padding: "6px 12px", borderRadius: 4, border: "1px solid var(--rule-strong)",
+        background: "var(--surface)", color: "var(--ink)", fontWeight: 600, fontSize: 13,
+        boxShadow: "var(--shadow-float)", cursor: "pointer",
+      }}
+      onFocus={() => setVisible(true)}
+      onBlur={() => setVisible(false)}
+      onClick={skip}
+    >
+      {t("a11y.skipToContent")}
+    </button>
+  );
+}
+
+/**
+ * Lena#3/Diana#11: when the engine "looks offline" but a no-cors probe still reaches
+ * it, the real problem is this UI's origin — the engine's CORS gate rejects it and
+ * the browser hides the 403 body from JavaScript. The probe resolves on ANY HTTP
+ * answer (even an opaque one) and rejects only when nothing listens. Skipped while
+ * the 401 latch is set, so a missing token is never mislabeled as an origin problem.
+ */
+export function useOriginBlocked(active: boolean): boolean {
+  const [blocked, setBlocked] = useState(false);
+  useEffect(() => {
+    if (!active || authRequiredHint()) { setBlocked(false); return; }
+    let alive = true;
+    const probe = () => {
+      fetch(`${api.base()}/api/status`, { mode: "no-cors", cache: "no-store" })
+        .then(() => { if (alive) setBlocked(true); })
+        .catch(() => { if (alive) setBlocked(false); });
+    };
+    probe();
+    const iv = window.setInterval(probe, 8000);
+    return () => { alive = false; window.clearInterval(iv); };
+  }, [active]);
+  return blocked;
+}
+
 export function Sidebar() {
   const route = useRoute();
   const { status, connected } = useStore();
   const { t } = useI18n();
   const [paused, setPaused] = useState(false);
+  // Lena#3/Diana#11: a 403 from the engine's origin gate (readable via api.ts latch)
+  // or a browser-blocked response the no-cors probe can still reach is NOT "offline".
+  const originBlocked = useOriginBlocked(!connected);
+  const originMsg = originRejectedMessage();
+  const originProblem = !connected && (originBlocked || !!originMsg);
   // UX-11: real app version (Tauri shell_meta → CARGO_PKG_VERSION; Vite define in the
   // browser build). "0.1.0" only until the async lookup lands — the documented fallback.
   const [version, setVersion] = useState<string | null>(null);
@@ -64,6 +127,7 @@ export function Sidebar() {
   };
   return (
     <aside className="sidebar">
+      <SkipLink />
       <div className="side-top">
         <a className="brand" href="#/" title="Trace by Ephemora — beta">
           <span className={cls("brand-mark", o)}><span>O</span><i /></span>
@@ -101,9 +165,9 @@ export function Sidebar() {
         ))}
       </nav>
       <div className="side-foot">
-        <button className="engine-line" onClick={togglePause} title={status?.paused ? t("side.tipPaused") : t("side.tipRunning")} disabled={paused || !connected}>
+        <button className="engine-line" onClick={togglePause} title={originProblem ? (originMsg ?? t("side.originRejectedBody")) : status?.paused ? t("side.tipPaused") : t("side.tipRunning")} disabled={paused || !connected}>
           <span className={cls("engine-dot", !connected ? "offline" : status?.paused ? "paused" : "")} />
-          <span>{!connected ? t("side.engineOffline") : status?.paused ? t("side.monitoringPaused") : t("side.monitoringLive")}</span>
+          <span>{originProblem ? t("side.originRejected") : !connected ? t("side.engineOffline") : status?.paused ? t("side.monitoringPaused") : t("side.monitoringLive")}</span>
           <span className="mono">{connected && !status?.paused ? `PID ${status?.pid ?? "—"}` : "—"}</span>
         </button>
         <div className="side-version">v{version ?? "0.1.0"} · {t("side.localOnly")}{status?.rss_mb ? ` · ${Math.round(status.rss_mb)} MB` : ""}</div>
@@ -119,6 +183,10 @@ function SearchBox() {
   const { t } = useI18n();
   const boxRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  // Ravi#8: the window-level Esc handler needs the current popup state without
+  // re-subscribing — same ref-mirror pattern as Modal's onCloseRef in ui.tsx.
+  const openRef = useRef(false);
+  openRef.current = open;
 
   const { data } = useAsync(async (signal) => {
     const s = q.trim();
@@ -148,7 +216,8 @@ function SearchBox() {
       const mod = (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k";
       const slash = e.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes((e.target as HTMLElement)?.tagName) && !(e.target as HTMLElement)?.isContentEditable;
       if (mod || slash) { e.preventDefault(); inputRef.current?.focus(); inputRef.current?.select(); setOpen(true); }
-      if (e.key === "Escape") { setOpen(false); inputRef.current?.blur(); }
+      // Ravi#8: Esc closes the popup but keeps focus in the field (no blur).
+      if (e.key === "Escape") { if (openRef.current) e.stopPropagation(); setOpen(false); }
     };
     window.addEventListener("mousedown", onDoc);
     window.addEventListener("keydown", onKey);
@@ -304,6 +373,10 @@ function StatusPillTop() {
     : active.length ? (allSync ? t("top.statusTasks", { n: active.length }) : t("top.statusBusy", { n: active.length }))
     : t("top.statusMonitoring");
   // Tooltip lists the running tasks by name (max 3, then "+n more") above the link hint.
+  // Yuki#4: a next_run in the past is due/overdue, not "next" — "next OSV · 6 hours
+  // ago" described a past moment as the future.
+  const nextSrc = status?.next_source;
+  const nextDue = !!nextSrc && Date.parse(nextSrc[1]) < Date.now();
   const taskNames = active.map((k) => {
     if (k.startsWith("source:")) {
       const id = k.slice("source:".length);
@@ -323,7 +396,7 @@ function StatusPillTop() {
     <Link to="/system" className="tb-state" title={title}>
       {active.length ? <Loader2 size={13} className="spin" style={{ color: "var(--red)" }} /> : <span className={cls("engine-dot", !connected ? "offline" : status?.paused ? "paused" : "")} />}
       <span>{label}</span>
-      {status?.next_source && connected ? <span className="faint nowrap">{t("top.statusNext", { source: status.next_source[0], when: relativeTime(status.next_source[1]) })}</span> : null}
+      {nextSrc && connected ? <span className="faint nowrap">{nextDue ? t("top.statusDue", { source: nextSrc[0], when: relativeTime(nextSrc[1]) }) : t("top.statusNext", { source: nextSrc[0], when: relativeTime(nextSrc[1]) })}</span> : null}
     </Link>
   );
 }

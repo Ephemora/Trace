@@ -63,6 +63,26 @@ export function degradedEngines(run?: ScanRun | null): EngineOutcome[] {
 }
 
 /**
+ * Scan-trigger labels (Sandra#5): the scan history translated every known trigger
+ * except "api" (started through the engine HTTP API), which showed the raw value.
+ * Same passthrough philosophy as the status maps above: an unknown future trigger
+ * stays untranslated rather than being relabeled.
+ */
+export const TRIGGER_KEYS: Record<string, MessageKey> = {
+  manual: "assets.trigManual",
+  verify: "assets.trigVerify",
+  schedule: "assets.trigSchedule",
+  initial: "assets.trigInitial",
+  cli: "assets.trigCli",
+  api: "assets.trigApi",
+};
+
+/** Label for a scan trigger; unknown values pass through untranslated. */
+export function triggerLabel(t: (k: MessageKey, vars?: Record<string, string | number>) => string, trigger: string): string {
+  return TRIGGER_KEYS[trigger] ? t(TRIGGER_KEYS[trigger]) : trigger;
+}
+
+/**
  * Tooltip text for the project-card status chip (P3.24):
  *
  * - `partial`  → names the degraded engines of the last run ("Degraded engines: osv-scanner · Error, grype · Skipped")

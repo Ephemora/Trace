@@ -416,6 +416,11 @@ function UpdateUrlField() {
   const commit = () => {
     const val = v.trim();
     if (val === updateUrl()) return;
+    // Ravi#3: same confirm mechanism as the AI endpoint (P3.23) — a plain-http
+    // manifest URL on a non-loopback host travels unencrypted and a network
+    // attacker could feed a fake update manifest. Relative URLs (the default
+    // "/update-check") stay on the engine's own origin and never warn.
+    if (val && !val.startsWith("/") && aiEndpointNeedsWarning(val) && !window.confirm(t("set.up.insecureConfirm"))) return;
     try {
       if (val) localStorage.setItem(UPDATE_URL_KEY, val);
       else localStorage.removeItem(UPDATE_URL_KEY);

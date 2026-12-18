@@ -3,6 +3,7 @@ import { cls, relativeTime, trunc } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { Link, navigate } from "../lib/router";
 import { useStore } from "../lib/store";
+import { unknownOpenCount } from "../lib/findings";
 import { Button, Empty, PageHead, Score, SectionHead, SeverityBadge, Skeleton } from "../components/ui";
 
 export function ExposurePage() {
@@ -35,6 +36,9 @@ export function ExposurePage() {
   if (!e) return <div className="page"><Skeleton h={40} w={300} /><div style={{ height: 20 }} /><Skeleton h={120} /></div>;
 
   const worst = e.critical_findings > 0 ? "critical" : e.high_findings > 0 ? "high" : e.open_findings > 0 ? "moderate" : "clear";
+  // Ana#3: findings with severity "unknown" (RUSTSEC-style) count in open_findings
+  // but in none of the four named severity buckets — derive them (B3 helper).
+  const unknownOpen = unknownOpenCount(e.open_findings, e.critical_findings, e.high_findings, e.medium_findings, e.low_findings);
 
   return (
     <div className="page">
@@ -59,7 +63,9 @@ export function ExposurePage() {
             <div className="box quiet muted" style={{ fontSize: 13 }}>{t("exp.noProjectsBars")}</div>
           ) : (
             <div className="proj-bars">
-              {e.projects.map((p) => (
+              {e.projects.map((p) => {
+                const pUnknown = Math.max(0, p.open_total - (p.critical + p.high + p.medium + p.low));
+                return (
                 <button key={p.project_id} className="pb-row" onClick={() => navigate(`/assets/${p.project_id}`)}>
                   <span className="pb-name">{p.name}<small>{t("exp.cardMeta", { n: p.components, t: relativeTime(p.last_scan_at) })}</small></span>
                   <span className="pb-bar" style={{ width: `${Math.max(6, (p.open_total / maxTotal) * 100)}%` }}>
@@ -67,11 +73,15 @@ export function ExposurePage() {
                     {p.high > 0 ? <span className="b-high" style={{ flex: p.high }} title={t("exp.barHigh", { n: p.high })} /> : null}
                     {p.medium > 0 ? <span className="b-medium" style={{ flex: p.medium }} title={t("exp.barMedium", { n: p.medium })} /> : null}
                     {p.low > 0 ? <span className="b-low" style={{ flex: p.low }} title={t("exp.barLow", { n: p.low })} /> : null}
+                    {/* Ana#3: the unknown bucket of this project (open_total minus the
+                        four named buckets) — same basis as the stat strip below. */}
+                    {pUnknown > 0 ? <span style={{ flex: pUnknown, background: "var(--ink-4)" }} title={t("exp.barUnknown", { n: pUnknown })} /> : null}
                     {p.open_total === 0 ? <span style={{ flex: 1, background: "var(--rule-2)" }} title={t("exp.barNone")} /> : null}
                   </span>
                   <span className="pb-n">{p.open_total}</span>
                 </button>
-              ))}
+                );
+              })}
             </div>
           )}
           <div className="legend">
@@ -79,6 +89,7 @@ export function ExposurePage() {
             <span><i style={{ background: "color-mix(in srgb, var(--red) 60%, var(--paper))" }} />{t("sev.high")}</span>
             <span><i style={{ background: "color-mix(in srgb, var(--ink) 42%, var(--paper))" }} />{t("sev.medium")}</span>
             <span><i style={{ background: "color-mix(in srgb, var(--ink) 22%, var(--paper))" }} />{t("sev.low")}</span>
+            <span><i style={{ background: "var(--ink-4)" }} />{t("sev.unknown")}</span>
           </div>
         </div>
       </div>
@@ -90,6 +101,7 @@ export function ExposurePage() {
         <div className="s"><div className="v">{e.high_findings}</div><div className="k">{t("exp.statHigh")}</div></div>
         <div className="s"><div className="v">{e.medium_findings}</div><div className="k">{t("exp.statMedium")}</div></div>
         <div className="s"><div className="v">{e.low_findings}</div><div className="k">{t("exp.statLow")}</div></div>
+        <div className="s"><div className="v">{unknownOpen}</div><div className="k">{t("expU.statUnknown")}</div></div>
         <div className="s"><div className="v">{e.kev_findings}</div><div className="k">{t("exp.statKev")}</div></div>
         <div className="s"><div className="v">{e.outdated_components}</div><div className="k">{t("exp.statOutdated")}</div></div>
       </div>
