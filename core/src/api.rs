@@ -684,6 +684,29 @@ mod tests {
         assert_eq!(body["broken_at"], Value::Null);
     }
 
+    /// Yuki#1-Rest (S2): GET /api/findings/{id} carries the structured
+    /// `explain_parts` next to the finished `explanation` sentences, so the
+    /// UI can compose the "Why it matters" text in its own language.
+    #[tokio::test]
+    async fn finding_detail_carries_structured_explain_parts() {
+        let st = test_state(None);
+        let fid = seed_finding(&st.db); // left-pad 1.3.0 / CVE-2026-31337, fix 1.3.17, epss 0.31, KEV
+        let app = router(st.clone());
+        let res = app.oneshot(HttpRequest::builder().uri(format!("/api/findings/{fid}")).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        // the finished text stays unchanged for the CLI
+        assert!(body["explanation"]["sentences"].is_array(), "the sentence text remains");
+        let parts = &body["explain_parts"];
+        assert_eq!(parts["affected_component"], "left-pad");
+        assert_eq!(parts["installed_version"], "1.3.0");
+        assert_eq!(parts["fix_version"], "1.3.17", "the smallest applicable upgrade target");
+        assert_eq!(parts["epss_score"], 0.31);
+        assert_eq!(parts["epss_percentile_present"], false, "no percentile recorded → absent, never 0");
+        assert_eq!(parts["recommendation_kind"], "update");
+        assert!(parts["kev_added_at"].is_null(), "KEV listed without a date → null");
+    }
+
     /// P1.7-B: GET /api/findings/{id} carries the structured ignore info from
     /// the finding's `ignored_vulns` row (reason, review_by, expires_at,
     /// ignored_at) or `ignore: null`; the vuln_id-keyed row wins over the
@@ -1916,10 +1939,14 @@ async fn finding_detail(State(st): State<AppState>, Path(id): Path<String>) -> A
     let evidence = crate::evidence::load(&st.db, &id);
     let cve = match &f.cve_id { Some(c) => crate::cve::cve_detail(&st.db, c)?, None => crate::cve::get_cve(&st.db, &f.vuln_id)? };
     let explain = crate::exposure::explain(&st.db, f.cve_id.as_deref().unwrap_or(&f.vuln_id))?;
+    // Yuki#1-Rest (S2): structured, language-neutral explanation parts so the
+    // UI can compose the "Why it matters" text itself; `explanation` (the
+    // finished English sentences) stays unchanged for the CLI.
+    let explain_parts = crate::exposure::explain_parts(&st.db, f.cve_id.as_deref().unwrap_or(&f.vuln_id))?;
     // P1.7-B: the ignore decision's governance data, straight from the
     // `ignored_vulns` row (`null` when the advisory is not ignored).
     let ignore = crate::findings::ignore_info(&st.db, &f.project_id, &f.vuln_id, f.cve_id.as_deref())?;
-    ok(json!({"finding": f, "events": events, "evidence": evidence, "cve": cve, "explanation": explain, "suggested_fix": crate::findings::suggested_fix(&f), "ignore": ignore}))
+    ok(json!({"finding": f, "events": events, "evidence": evidence, "cve": cve, "explanation": explain, "explain_parts": explain_parts, "suggested_fix": crate::findings::suggested_fix(&f), "ignore": ignore}))
 }
 
 async fn finding_update(State(st): State<AppState>, Path(id): Path<String>, Json(patch): Json<crate::findings::FindingPatch>) -> ApiResult {

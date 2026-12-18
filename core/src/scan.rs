@@ -716,21 +716,43 @@ fn aggregate_scan_status(engines: &[EngineOutcome]) -> String {
     if degraded { "partial".into() } else { "ok".into() }
 }
 
-/// F9 (Sandra#2): the engine-agnostic scope note for a run whose inventory
-/// shrank while exclude patterns were active — "N components excluded by
-/// project patterns". It rides on the run row as one extra (non-degrading,
-/// `status: "ok"`) outcome entry, because the run record cannot grow a new
-/// struct field without touching the CLI's ScanRun literals (trace.rs).
-/// A per-finding audit event cannot survive here either: the findings
-/// cascade-delete with their component (ON DELETE CASCADE), so the run row
-/// is the only durable trace. `None` when nothing was dropped or no patterns
-/// are compiled — such runs read exactly as before.
-fn excluded_scope_outcome(dropped: i64, excl: &crate::exclude::Excludes) -> Option<EngineOutcome> {
-    if dropped <= 0 || excl.is_empty() { return None; }
+/// F9 (Sandra#2) + S2 (Sandra#2-Rest): the engine-agnostic scope note for a run
+/// whose inventory shrank — "N components excluded by project patterns" — now
+/// also NAMES the findings that cascade-deleted with the dropped components
+/// (their `finding_events` die with the finding, so the run row is the only
+/// durable trace of WHY they vanished). It rides on the run row as one extra
+/// (non-degrading, `status: "ok"`) outcome entry, because the run record cannot
+/// grow a new struct field without touching the CLI's ScanRun literals
+/// (trace.rs); the scan reference is the run row itself (`scan_runs.engines`).
+/// `removed` lists (advisory id, component label, severity) of the findings
+/// that existed before the inventory replace and no longer exist after it.
+/// Fires when exclude patterns scoped the inventory (F9) or when findings were
+/// lost to the inventory replace at all — such runs previously left no trace.
+/// `None` when neither applies, so such runs read exactly as before.
+fn excluded_scope_outcome(dropped: i64, excl: &crate::exclude::Excludes, removed: &[(String, String, String)], run_id: &str) -> Option<EngineOutcome> {
+    let scoped = dropped > 0 && !excl.is_empty();
+    if !scoped && removed.is_empty() { return None; }
+    const NAMED: usize = 5;
+    let mut named: Vec<&(String, String, String)> = removed.iter().collect();
+    named.sort_by_key(|(_, _, sev)| std::cmp::Reverse(severity_rank(sev)));
+    let names = named.iter().take(NAMED)
+        .map(|(adv, comp, sev)| format!("{adv} ({comp}, {sev})"))
+        .collect::<Vec<_>>().join(", ");
+    let more = removed.len().saturating_sub(NAMED);
+    let more_clause = if more > 0 { format!(" … +{more} further") } else { String::new() };
+    let detail = if scoped {
+        let removed_clause = if removed.is_empty() {
+            String::new()
+        } else {
+            format!("; {} finding(s) removed by this scan: {names}{more_clause}", removed.len())
+        };
+        format!("{} component(s) excluded by project patterns ({}) — their findings left the inventory with the components{removed_clause} · scan {run_id}", dropped, excl.as_list().join(", "))
+    } else {
+        format!("{} finding(s) removed because their components left the inventory: {names}{more_clause} · scan {run_id}", removed.len())
+    };
     Some(EngineOutcome {
         engine: "scope".into(), status: "ok".into(), version: None,
-        detail: format!("{} component(s) excluded by project patterns ({}) — their findings left the inventory with the components", dropped, excl.as_list().join(", ")),
-        findings: 0, duration_ms: 0,
+        detail, findings: 0, duration_ms: 0,
     })
 }
 
@@ -893,9 +915,35 @@ async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRe
         let c = db.lock();
         c.query_row("SELECT COUNT(*) FROM components WHERE project_id = ?1", params![project.id], |r| r.get(0)).unwrap_or(0)
     };
+    // S2 (Sandra#2-Rest): snapshot the project's findings before the replace.
+    // Findings whose component is dropped cascade-delete (with their
+    // finding_events), so they can only be named on the run row afterwards
+    // from this snapshot. Best-effort: a snapshot failure never aborts a scan.
+    let findings_before: Vec<(String, String, String, String)> = {
+        let c = db.lock();
+        c.prepare("SELECT f.id, COALESCE(f.cve_id, f.vuln_id), comp.name || ' ' || COALESCE(comp.version, ''), f.severity FROM findings f JOIN components comp ON comp.id = f.component_id WHERE f.project_id = ?1")
+            .ok()
+            .and_then(|mut stmt| stmt.query_map(params![project.id], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).ok()
+                .map(|rows| rows.filter_map(|r| r.ok()).collect()))
+            .unwrap_or_default()
+    };
     let (ncomp, _ne) = crate::projects::store_inventory(db, &project.id, Some(&prepared.sbom_text), &comps, &edge_ids, Some(&prepared.generated_by)).map_err(|e| (run.clone(), e))?;
     run.components = ncomp as i64;
     let dropped = (comps_before - ncomp as i64).max(0);
+    // S2: the findings that existed before the replace but no longer exist
+    // were cascade-deleted with their components — name them on the run row.
+    let removed_findings: Vec<(String, String, String)> = {
+        let c = db.lock();
+        let still: std::collections::HashSet<String> = c.prepare("SELECT id FROM findings WHERE project_id = ?1")
+            .ok()
+            .and_then(|mut stmt| stmt.query_map(params![project.id], |r| r.get::<_, String>(0)).ok()
+                .map(|rows| rows.filter_map(|r| r.ok()).collect()))
+            .unwrap_or_default();
+        findings_before.iter()
+            .filter(|(id, _, _, _)| !still.contains(id))
+            .map(|(_, adv, comp, sev)| (adv.clone(), comp.clone(), sev.clone()))
+            .collect()
+    };
 
     // --- Correlate raw findings with components ---
     set_step(db, &project.id, &run.id, "correlate", "correlating findings with components");
@@ -932,9 +980,9 @@ async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRe
         if let Some(n) = per_engine.get(&e.engine) { e.findings = *n; }
         if e.status == "ok" && e.findings == 0 { e.detail = format!("{} · no findings linked to recorded components", e.detail); }
     }
-    // F9: the scope note goes in AFTER the per-engine marking loop, so it does
-    // not collect the "no findings linked" suffix (it is not an engine).
-    if let Some(note) = excluded_scope_outcome(dropped, &prepared.excl) {
+    // F9/S2: the scope note goes in AFTER the per-engine marking loop, so it
+    // does not collect the "no findings linked" suffix (it is not an engine).
+    if let Some(note) = excluded_scope_outcome(dropped, &prepared.excl, &removed_findings, &run.id) {
         run.engines.push(note);
     }
     let _ = crate::projects::schedule_ran(db, &project.id);
@@ -2416,17 +2464,100 @@ mod tests {
         assert!(!detail.contains("Detected"), "no Doppler with the UI title, got: {detail}");
     }
 
-    /// F9: the scope note appears only when the inventory actually shrank
-    /// while exclude patterns are active — and it never degrades the run.
+    /// F9/S2: the scope note appears only when the inventory actually shrank
+    /// while exclude patterns are active, or when findings were lost to the
+    /// inventory replace — and it never degrades the run. Removed findings are
+    /// named by advisory, component and severity (most severe first, capped).
     #[test]
     fn excluded_scope_outcome_marks_only_real_drops_with_patterns() {
         let ex = |patterns: &[&str]| crate::exclude::Excludes::from_normalized(&patterns.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        let note = excluded_scope_outcome(2, &ex(&["excluded"])).expect("a drop with patterns yields a note");
+        let note = excluded_scope_outcome(2, &ex(&["excluded"]), &[], "run-1").expect("a drop with patterns yields a note");
         assert_eq!(note.engine, "scope");
         assert_eq!(note.status, "ok", "the note must never degrade the run");
         assert!(note.detail.contains("2 component(s) excluded by project patterns"), "got: {}", note.detail);
         assert!(note.detail.contains("excluded"), "the patterns are named, got: {}", note.detail);
-        assert!(excluded_scope_outcome(0, &ex(&["excluded"])).is_none(), "no drop → no note");
-        assert!(excluded_scope_outcome(2, &crate::exclude::Excludes::default()).is_none(), "no patterns → no note");
+        assert!(note.detail.contains("scan run-1"), "the scan reference is named, got: {}", note.detail);
+        assert!(!note.detail.contains("finding(s) removed"), "no findings lost → no removal clause, got: {}", note.detail);
+        assert!(excluded_scope_outcome(0, &ex(&["excluded"]), &[], "run-1").is_none(), "no drop, no findings lost → no note");
+        assert!(excluded_scope_outcome(2, &crate::exclude::Excludes::default(), &[], "run-1").is_none(), "no patterns, no findings lost → no note");
+    }
+
+    /// S2: findings cascade-deleted with dropped components are named on the
+    /// scope outcome — most severe first, capped at five names plus a count.
+    #[test]
+    fn excluded_scope_outcome_names_removed_findings_by_severity() {
+        let ex = |patterns: &[&str]| crate::exclude::Excludes::from_normalized(&patterns.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let removed = vec![
+            ("CVE-2026-0001".to_string(), "lodash 4.17.20".to_string(), "low".to_string()),
+            ("CVE-2026-0002".to_string(), "vite 5.4.21".to_string(), "critical".to_string()),
+            ("CVE-2026-0003".to_string(), "elliptic 6.5.4".to_string(), "high".to_string()),
+        ];
+        let note = excluded_scope_outcome(3, &ex(&["examples"]), &removed, "run-2").expect("a drop with patterns and lost findings yields a note");
+        assert!(note.detail.contains("3 finding(s) removed by this scan"), "got: {}", note.detail);
+        let crit = note.detail.find("CVE-2026-0002 (vite 5.4.21, critical)").expect("the critical finding is named");
+        let high = note.detail.find("CVE-2026-0003 (elliptic 6.5.4, high)").expect("the high finding is named");
+        let low = note.detail.find("CVE-2026-0001 (lodash 4.17.20, low)").expect("the low finding is named");
+        assert!(crit < high && high < low, "most severe first, got: {}", note.detail);
+        // without exclude patterns the same loss is still audited, with its own reason
+        let note = excluded_scope_outcome(0, &crate::exclude::Excludes::default(), &removed[..1], "run-3").expect("lost findings alone yield a note");
+        assert!(note.detail.contains("1 finding(s) removed because their components left the inventory"), "got: {}", note.detail);
+        assert!(note.detail.contains("CVE-2026-0001 (lodash 4.17.20, low)"), "got: {}", note.detail);
+        // cap: six removed findings → five named + "+1 further"
+        let many: Vec<(String, String, String)> = (0..6).map(|i| (format!("CVE-2026-100{i}"), format!("pkg{i} 1.0.0"), "high".to_string())).collect();
+        let note = excluded_scope_outcome(6, &ex(&["examples"]), &many, "run-4").unwrap();
+        assert!(note.detail.contains("+1 further"), "got: {}", note.detail);
+        assert!(!note.detail.contains("CVE-2026-1005"), "only five names, got: {}", note.detail);
+    }
+
+    /// S2 (Sandra#2-Rest) end-to-end: when exclude patterns drop the
+    /// components, their findings cascade-delete (with the finding_events) —
+    /// the run row's scope outcome must still name them, and the persisted
+    /// run record (scan_runs.engines) must survive the deletion.
+    #[tokio::test]
+    async fn exclude_dropped_findings_are_named_on_the_persisted_run_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let root = dir.path().join("app");
+        std::fs::create_dir_all(root.join("examples")).unwrap();
+        std::fs::write(root.join("package-lock.json"), r#"{"name":"app","lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/lodash":{"version":"4.17.20"}}}"#).unwrap();
+        std::fs::write(root.join("examples/package-lock.json"), r#"{"name":"vuln-app","lockfileVersion":3,"packages":{"":{"name":"vuln-app"},"node_modules/elliptic":{"version":"6.5.4"}}}"#).unwrap();
+        let p = project(&db, &NewProject {
+            name: "audit".into(), source_type: "local".into(),
+            local_path: Some(root.to_string_lossy().to_string()),
+            ..Default::default()
+        });
+        let req = ScanRequest { trigger: "test".into(), use_network: false };
+        run_scan(&db, &p.id, &req).await.unwrap();
+        // a finding on the examples component, as a scanner run would have left it
+        let ts = crate::db::now();
+        {
+            let c = db.lock();
+            let cid: String = c.query_row("SELECT id FROM components WHERE project_id = ?1 AND name = 'elliptic'", params![p.id], |r| r.get(0)).unwrap();
+            c.execute(
+                "INSERT INTO findings (id, project_id, component_id, vuln_id, cve_id, engine, severity, status, fix_versions, first_seen, last_seen, status_changed_at) VALUES ('f-audit',?1,?2,'CVE-2026-7777','CVE-2026-7777','test','high','open','[]',?3,?3,?3)",
+                params![p.id, cid, ts],
+            ).unwrap();
+            c.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES ('f-audit', 'detected', 'test · severity high', 'engine', ?1)", params![ts]).unwrap();
+        }
+        // exclude the examples tree → the component and its finding cascade away
+        crate::projects::update_project(&db, &p.id, None, None, None, None, None, Some(vec!["examples".into()])).unwrap();
+        let run = run_scan(&db, &p.id, &req).await.unwrap();
+        let scope = run.engines.iter().find(|e| e.engine == "scope").expect("the scope outcome names the removed findings");
+        assert!(scope.detail.contains("1 finding(s) removed by this scan"), "got: {}", scope.detail);
+        assert!(scope.detail.contains("CVE-2026-7777 (elliptic 6.5.4, high)"), "got: {}", scope.detail);
+        // the finding (and its events) are really gone — the run row is the only trace
+        {
+            let c = db.lock();
+            let n: i64 = c.query_row("SELECT COUNT(*) FROM findings WHERE id = 'f-audit'", [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 0, "the finding cascade-deleted with its component");
+            let ev: i64 = c.query_row("SELECT COUNT(*) FROM finding_events WHERE finding_id = 'f-audit'", [], |r| r.get(0)).unwrap();
+            assert_eq!(ev, 0, "the finding_events cascade-deleted too");
+        }
+        // …and the persisted run record still carries the audit text
+        let engines_json: String = {
+            let c = db.lock();
+            c.query_row("SELECT engines FROM scan_runs WHERE id = ?1", params![run.id], |r| r.get(0)).unwrap()
+        };
+        assert!(engines_json.contains("CVE-2026-7777 (elliptic 6.5.4, high)"), "the run record survives the deletion: {engines_json}");
     }
 }
