@@ -531,6 +531,12 @@ const en = {
   // ── Wave 2: Findings page ─────────────────────────────────────────────────
   "find.sub": "Vulnerabilities matched to components in your projects. A finding is resolved only when a rescan confirms the fix — until then it stays in “awaiting verification”.",
   "find.awaiting": "Awaiting verification",
+  // Counting bases (P3.21/S12): one labeled vocabulary for the three findings numbers.
+  // open = open_findings (status open/in_progress, incl. unknown severity),
+  // awaiting = resolved_findings / exposure.resolved_unverified, total = open + awaiting.
+  "find.basesOpen": "{n} open",
+  "find.basesAwaiting": "{n} awaiting",
+  "find.basesTotalLine": "{total} total ({open} open, {awaiting} awaiting verification)",
   "find.segAll": "All",
   "find.searchPh": "CVE, component, project",
   "find.searchAria": "Filter findings",
@@ -540,6 +546,9 @@ const en = {
   "find.ariaPriority": "Priority",
   "find.kevOnly": "KEV only",
   "find.kevTitle": "Only findings known to be exploited in the wild",
+  "find.fixAvail": "Fix available",
+  "find.fixAvailTitle": "Only findings with an available fix version",
+  "find.sortTitle": "Click to sort by this column; click again to reset",
   "find.noTask": "No task",
   "find.noTaskTitle": "Only findings not yet in a remediation task",
   "find.clear": "Clear",
@@ -824,6 +833,20 @@ const en = {
   "assets.scanning": "Scanning…",
   "assets.scanTitle": "Re-read dependencies and re-run the scanners",
   "assets.scanRunning": "Scan running",
+  // Scan-run status vocabulary (S13) — values the engine writes (core/src/scan.rs:
+  // running | ok | partial | error | failed). "partial" = completed but degraded,
+  // "failed" = pipeline abort — both must not read as "running"/"error".
+  "scanSt.partial": "Partial",
+  "scanSt.failed": "Failed",
+  // Engine-outcome status vocabulary (S13) — values EngineOutcome.status carries
+  // (ok | partial | error | unavailable | not-installed | skipped | disabled).
+  "engSt.ok": "Ok",
+  "engSt.partial": "Partial",
+  "engSt.error": "Error",
+  "engSt.unavailable": "Unavailable",
+  "engSt.not-installed": "Not installed",
+  "engSt.skipped": "Skipped",
+  "engSt.disabled": "Disabled",
   "assets.kComponents": "Components",
   "assets.kCriticalOpen": "Critical open",
   "assets.kHighOpen": "High open",
@@ -1838,6 +1861,10 @@ const de: Dict = {
   "wl.toastCreated": "Watchlist „{n}“ angelegt",
   "find.sub": "Schwachstellen, die Komponenten in deinen Projekten zugeordnet sind. Ein Finding gilt erst als behoben, wenn ein Rescan den Fix bestätigt — bis dahin bleibt es in „wartet auf Bestätigung“.",
   "find.awaiting": "Wartet auf Bestätigung",
+  // Zählbasen (P3.21/S12): ein beschriftetes Vokabular für die drei Findings-Zahlen.
+  "find.basesOpen": "{n} offen",
+  "find.basesAwaiting": "{n} wartend",
+  "find.basesTotalLine": "{total} gesamt ({open} offen, {awaiting} wartend auf Bestätigung)",
   "find.segAll": "Alle",
   "find.searchPh": "CVE, Komponente, Projekt",
   "find.searchAria": "Findings filtern",
@@ -1847,6 +1874,9 @@ const de: Dict = {
   "find.ariaPriority": "Priorität",
   "find.kevOnly": "Nur KEV",
   "find.kevTitle": "Nur Findings, die nachweislich in freier Wildbahn ausgenutzt werden",
+  "find.fixAvail": "Fix verfügbar",
+  "find.fixAvailTitle": "Nur Findings mit verfügbarer Fix-Version",
+  "find.sortTitle": "Klicken sortiert nach dieser Spalte; erneutes Klicken setzt zurück",
   "find.noTask": "Ohne Aufgabe",
   "find.noTaskTitle": "Nur Findings, die noch keiner Remediation-Aufgabe zugeordnet sind",
   "find.clear": "Zurücksetzen",
@@ -2125,6 +2155,18 @@ const de: Dict = {
   "assets.scanning": "Scannt…",
   "assets.scanTitle": "Abhängigkeiten neu lesen und Scanner erneut ausführen",
   "assets.scanRunning": "Scan läuft",
+  // Scan-Run-Status (S13) — Werte der Engine (running | ok | partial | error | failed).
+  // "partial" = abgeschlossen, aber unvollständig; "failed" = Pipeline-Abbruch.
+  "scanSt.partial": "Teilweise",
+  "scanSt.failed": "Abgebrochen",
+  // Engine-Status (S13) — Werte von EngineOutcome.status.
+  "engSt.ok": "Ok",
+  "engSt.partial": "Teilweise",
+  "engSt.error": "Fehler",
+  "engSt.unavailable": "Nicht verfügbar",
+  "engSt.not-installed": "Nicht installiert",
+  "engSt.skipped": "Übersprungen",
+  "engSt.disabled": "Deaktiviert",
   "assets.kComponents": "Komponenten",
   "assets.kCriticalOpen": "Kritisch offen",
   "assets.kHighOpen": "Hoch offen",
@@ -3151,6 +3193,10 @@ const ja: Dict = {
   // ── Wave 2: Findings page ─────────────────────────────────────────────────
   "find.sub": "プロジェクトのコンポーネントに紐付いた脆弱性。検出結果は再スキャンで修正が確認されて初めて解決になります — それまでは「検証待ち」に留まります。",
   "find.awaiting": "検証待ち",
+  // 集計の基準（P3.21/S12）: 3つの検出結果の数値に共通するラベル語彙。
+  "find.basesOpen": "未対応 {n}件",
+  "find.basesAwaiting": "検証待ち {n}件",
+  "find.basesTotalLine": "計{total}件（未対応 {open}件、検証待ち {awaiting}件）",
   "find.segAll": "すべて",
   "find.searchPh": "CVE、コンポーネント、プロジェクト",
   "find.searchAria": "検出結果を絞り込み",
@@ -3160,6 +3206,9 @@ const ja: Dict = {
   "find.ariaPriority": "優先度",
   "find.kevOnly": "KEVのみ",
   "find.kevTitle": "実際に悪用が確認されている検出結果のみ",
+  "find.fixAvail": "修正あり",
+  "find.fixAvailTitle": "修正バージョンが利用可能な検出結果のみ",
+  "find.sortTitle": "クリックでこの列で並べ替え、再度クリックで解除",
   "find.noTask": "タスク未割当",
   "find.noTaskTitle": "まだ修復タスクに割り当てられていない検出結果のみ",
   "find.clear": "クリア",
@@ -3444,6 +3493,18 @@ const ja: Dict = {
   "assets.scanning": "スキャン中…",
   "assets.scanTitle": "依存関係を再読み込みし、スキャナーを再実行",
   "assets.scanRunning": "スキャン実行中",
+  // スキャン実行ステータス（S13）— エンジンが書き込む値（running | ok | partial | error | failed）。
+  // "partial" = 完了したが不完全、"failed" = パイプライン異常終了。
+  "scanSt.partial": "一部完了",
+  "scanSt.failed": "失敗",
+  // エンジンステータス（S13）— EngineOutcome.status の値。
+  "engSt.ok": "OK",
+  "engSt.partial": "一部完了",
+  "engSt.error": "エラー",
+  "engSt.unavailable": "利用不可",
+  "engSt.not-installed": "未インストール",
+  "engSt.skipped": "スキップ",
+  "engSt.disabled": "無効",
   "assets.kComponents": "コンポーネント",
   "assets.kCriticalOpen": "重大の未対応",
   "assets.kHighOpen": "高の未対応",
