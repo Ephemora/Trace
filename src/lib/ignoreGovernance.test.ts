@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { translate, type MessageKey } from "./i18n";
 import { shortDate } from "./format";
-import { findingIgnoreFrom, ignoreGovernanceText, type FindingIgnore } from "./ignoreGovernance";
+import { findingIgnoreFrom, ignoreGovernanceText, toIgnoreBody, validateIgnoreInput, type FindingIgnore } from "./ignoreGovernance";
 
 const t = (k: MessageKey, vars?: Record<string, string | number>) => translate(k, vars);
 
@@ -68,5 +68,39 @@ describe("ignoreGovernanceText (the review/expiry line under the reason)", () =>
   it("never crashes on a malformed date — the raw value passes through like in every date helper", () => {
     const s = ignoreGovernanceText(t, { expires_at: "not-a-date" });
     expect(s).toContain("not-a-date");
+  });
+});
+
+describe("validateIgnoreInput (F2 — mirrors the backend rules of POST /projects/{id}/ignore)", () => {
+  const TODAY = new Date("2026-07-01T12:00:00Z");
+
+  it("requires a non-empty reason (stricter than the backend, by design)", () => {
+    expect(validateIgnoreInput({ reason: "   ", review_by: "", expires_at: "" }, TODAY)).toEqual({ reason: "required" });
+    expect(validateIgnoreInput({ reason: "accepted risk", review_by: "", expires_at: "" }, TODAY)).toEqual({});
+  });
+
+  it("accepts real ISO dates and rejects malformed or impossible ones", () => {
+    expect(validateIgnoreInput({ reason: "x", review_by: "2026-12-20", expires_at: "" }, TODAY)).toEqual({});
+    expect(validateIgnoreInput({ reason: "x", review_by: "20.12.2026", expires_at: "" }, TODAY).review_by).toBe("date");
+    expect(validateIgnoreInput({ reason: "x", review_by: "2026-02-30", expires_at: "" }, TODAY).review_by).toBe("date"); // impossible calendar date
+  });
+
+  it("requires expires_at to lie in the future (the backend rejects today/past)", () => {
+    expect(validateIgnoreInput({ reason: "x", review_by: "", expires_at: "2026-07-01" }, TODAY).expires_at).toBe("future");
+    expect(validateIgnoreInput({ reason: "x", review_by: "", expires_at: "2026-06-30" }, TODAY).expires_at).toBe("future");
+    expect(validateIgnoreInput({ reason: "x", review_by: "", expires_at: "2026-07-02" }, TODAY)).toEqual({});
+  });
+
+  it("compares 'today' in UTC, like the backend (Utc::now().date_naive())", () => {
+    // This instant is 2026-06-30 in UTC but already 2026-07-01 at +14:00 — the
+    // UTC date (June 30) must decide, so a July 1 expiry is still in the future.
+    expect(validateIgnoreInput({ reason: "x", review_by: "", expires_at: "2026-07-01" }, new Date("2026-07-01T00:30:00+14:00"))).toEqual({});
+  });
+});
+
+describe("toIgnoreBody (F2 — form to endpoint body)", () => {
+  it("trims the reason and maps empty optional dates to null", () => {
+    expect(toIgnoreBody({ reason: "  duplicate  ", review_by: "", expires_at: "  " })).toEqual({ reason: "duplicate", review_by: null, expires_at: null });
+    expect(toIgnoreBody({ reason: "r", review_by: "2026-12-20", expires_at: "2027-01-31" })).toEqual({ reason: "r", review_by: "2026-12-20", expires_at: "2027-01-31" });
   });
 });
