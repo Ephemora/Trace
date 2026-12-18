@@ -23,7 +23,11 @@ A project scan combines a **built-in inventory/advisory engine** (always availab
 
 ## Engine outcomes
 
-Every scan stores one `EngineOutcome` per engine: `engine`, `status` (`ok`, `partial`, `error`, `unavailable`, `skipped`), `version`, `detail`, `findings`, `duration_ms`. They are shown on the project's **Scan history** tab and returned by `GET /api/scans/{id}`.
+Every scan stores one `EngineOutcome` per engine: `engine`, `status` (`ok`, `partial`, `error`, `unavailable`, `not-installed`, `skipped`), `version`, `detail`, `findings`, `duration_ms`. They are shown on the project's **Scan history** tab and returned by `GET /api/scans/{id}`.
+
+Engine status meanings: `ok` — the engine ran and reported; `partial` — the engine produced a degraded result and names the gap in `detail` (e.g. files it could not parse); `error` — the engine failed (`detail` is one condensed line from the engine output, never raw multi-line text); `unavailable` — a needed engine combination is missing (e.g. container image scan without Grype/Trivy); `not-installed` — the binary is not on the PATH, **not an error**: an optional tool that is simply absent never degrades the scan; `skipped` — justified, the engine does not apply to this source (e.g. Trivy on SBOM imports).
+
+**Overall scan status** (`scan_runs.status`): `ok` only when every engine ended `ok`, `not-installed` or a justified `skipped`. One engine on `error`, `unavailable` or `partial` degrades the run to `partial` — the scan completed and recorded everything it found, but its result is incomplete. `failed` stays reserved for a pipeline abort. A `partial` scan prints `Scan partial …` plus a warning naming the degraded engines (CLI: on stderr, exit code stays 0) instead of `Scan ok`.
 
 ## Scan progress (live)
 

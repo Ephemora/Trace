@@ -314,6 +314,19 @@ fn trunc(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n - 1).collect::<String>()) }
 }
 
+/// Bug B1: a degraded scan (run status `partial`, set by the engine when one
+/// engine ended on `error`, `unavailable` or `partial`) must never read as
+/// "Scan ok". Prints the responsible engines with their condensed details as
+/// a warning on stderr — stdout stays machine-readable.
+fn warn_degraded_scan(run: &ScanRun) {
+    if run.status != "partial" { return; }
+    let degraded: Vec<String> = run.engines.iter()
+        .filter(|e| e.status == "error" || e.status == "unavailable" || e.status == "partial")
+        .map(|e| format!("{} [{}] {}", e.engine, e.status, trunc(&e.detail, 80)))
+        .collect();
+    if !degraded.is_empty() { eprintln!("warning: scan incomplete — {} engine(s) degraded: {}", degraded.len(), degraded.join(" · ")); }
+}
+
 fn paint(code: &str, s: &str, color: bool) -> String {
     if color { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_string() }
 }
@@ -560,6 +573,7 @@ async fn run(cli: Cli) -> Result<()> {
                     if scan {
                         let engine = Engine::new(Arc::new(db))?;
                         let run = engine.run_scan_now(&p.id, "cli", None).await?;
+                        warn_degraded_scan(&run);
                         println!("Scan {} · {} components · {} open findings ({} new, {} resolved, {} verified)", run.status, run.components, run.findings_total, run.findings_new, run.resolved_now, run.verified_now);
                         for e in &run.engines { println!("  {:<16} {:<14} {}", e.engine, e.status, e.detail); }
                     }
@@ -578,6 +592,7 @@ async fn run(cli: Cli) -> Result<()> {
                 if scan {
                     let engine = Engine::new(Arc::new(db))?;
                     let run = engine.run_scan_now(&p.id, "cli", None).await?;
+                    warn_degraded_scan(&run);
                     println!("Scan {} · {} components · {} open findings ({} new, {} resolved, {} verified)", run.status, run.components, run.findings_total, run.findings_new, run.resolved_now, run.verified_now);
                     for e in &run.engines { println!("  {:<16} {:<14} {}", e.engine, e.status, e.detail); }
                 }
@@ -585,6 +600,7 @@ async fn run(cli: Cli) -> Result<()> {
             ProjectCmd::Scan { id, trigger, json } => {
                 let engine = Engine::new(Arc::new(db))?;
                 let run = engine.run_scan_now(&id, &trigger, None).await?;
+                warn_degraded_scan(&run);
                 if json { println!("{}", serde_json::to_string_pretty(&run)?); } else {
                     println!("Scan {} · {} components · open findings {} · new {} · resolved {} · verified {} · reopened {}", run.status, run.components, run.findings_total, run.findings_new, run.resolved_now, run.verified_now, run.reopened);
                     for e in &run.engines { println!("  {:<18} {:<14} {:>4}  {}", e.engine, e.status, e.findings, trunc(&e.detail, 100)); }
@@ -785,6 +801,7 @@ async fn run(cli: Cli) -> Result<()> {
                 let f = findings::get_finding(&db, &id)?.ok_or_else(|| anyhow!("finding not found"))?;
                 let engine = Engine::new(Arc::new(Db::open(&db_path(&cli))?))?;
                 let run = engine.run_scan_now(&f.project_id, "verify", None).await?;
+                warn_degraded_scan(&run);
                 let after = findings::get_finding(&db, &f.id)?.ok_or_else(|| anyhow!("finding not found"))?;
                 let ev = evidence::load(&db, &f.id);
                 if json { println!("{}", serde_json::to_string_pretty(&serde_json::json!({"finding": after, "evidence": ev, "run": run}))?); } else {

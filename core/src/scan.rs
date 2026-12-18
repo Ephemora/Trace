@@ -647,6 +647,31 @@ fn dir_has_lock(manifest: &Path) -> bool {
     }
 }
 
+/// Overall scan status derived from the per-engine outcomes (bug B1): the
+/// pipeline finished, so the run is never "failed" here — but it only reads
+/// as "ok" when every engine ended `ok`, `not-installed` (a missing optional
+/// tool is not a failure) or a justified `skipped`. One engine on `error`
+/// (it failed), `unavailable` (a needed combination is missing) or `partial`
+/// (it degraded the result and named the gap in its detail) degrades the
+/// run to `partial`: completed, but incomplete. The CLI prints a warning
+/// for it instead of "Scan ok"; `failed` stays reserved for a pipeline
+/// abort (the `Err` path of `run_scan`).
+fn aggregate_scan_status(engines: &[EngineOutcome]) -> String {
+    let degraded = engines.iter().any(|e| e.status == "error" || e.status == "unavailable" || e.status == "partial");
+    if degraded { "partial".into() } else { "ok".into() }
+}
+
+/// Distill a scanner's raw, possibly multi-line stderr into one concise,
+/// single-line detail for the EngineOutcome (bug B1): the decisive message
+/// is usually the last line; progress chatter above it is dropped,
+/// whitespace is collapsed and the length is bounded. The structured
+/// `status` field carries the verdict — `detail` stays one readable line.
+fn condense_stderr(stderr: &str) -> String {
+    let last = stderr.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let line = last.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() > 200 { format!("{}…", line.chars().take(199).collect::<String>()) } else { line }
+}
+
 async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRequest) -> Result<ScanRun, (ScanRun, anyhow::Error)> {
     let mut run = ScanRun { id: run_id, project_id: project.id.clone(), project_name: project.name.clone(), status: "running".into(), trigger: if req.trigger.is_empty() { "manual".into() } else { req.trigger.clone() }, started_at: now(), ..Default::default() };
     scanners::clear_cancel();
@@ -691,7 +716,7 @@ async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRe
                             let n = ingest_osv_output(db, &v, &mut raw_items);
                             run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: "ok".into(), version: scanners::tool_version(ENGINE_OSV), detail: format!("{n} package vulnerabilities matched (source scan, {})", if res.success {"complete"} else {"partial"}), findings: n, duration_ms: t0.elapsed().as_millis() as i64 });
                         }
-                        Err(_) => run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: if res.success { "ok".into() } else { "error".into() }, version: scanners::tool_version(ENGINE_OSV), detail: if res.stderr.trim().is_empty() { "No OSV output (no supported lockfiles found)".into() } else { format!("OSV-Scanner: {}", res.stderr.trim().chars().take(300).collect::<String>()) }, findings: 0, duration_ms: t0.elapsed().as_millis() as i64 }),
+                        Err(_) => run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: if res.success { "ok".into() } else { "error".into() }, version: scanners::tool_version(ENGINE_OSV), detail: if res.stderr.trim().is_empty() { "No OSV output (no supported lockfiles found)".into() } else { format!("OSV-Scanner: {}", condense_stderr(&res.stderr)) }, findings: 0, duration_ms: t0.elapsed().as_millis() as i64 }),
                     }
                 }
                 Err(e) => run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: "error".into(), version: scanners::tool_version(ENGINE_OSV), detail: format!("{e:#}"), findings: 0, duration_ms: t0.elapsed().as_millis() as i64 }),
@@ -703,9 +728,15 @@ async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRe
             match scanners::run_cmd(ENGINE_OSV, &args, timeout, &[]).await {
                 Ok(res) => {
                     let text = std::fs::read_to_string(&osv_out).unwrap_or_default();
-                    if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                        let n = ingest_osv_output(db, &v, &mut raw_items);
-                        run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: "ok".into(), version: scanners::tool_version(ENGINE_OSV), detail: format!("{n} package vulnerabilities matched (SBOM scan{})", if res.success {""} else {", partial"}), findings: n, duration_ms: t0.elapsed().as_millis() as i64 });
+                    match serde_json::from_str::<Value>(&text) {
+                        Ok(v) => {
+                            let n = ingest_osv_output(db, &v, &mut raw_items);
+                            run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: "ok".into(), version: scanners::tool_version(ENGINE_OSV), detail: format!("{n} package vulnerabilities matched (SBOM scan{})", if res.success {""} else {", partial"}), findings: n, duration_ms: t0.elapsed().as_millis() as i64 });
+                        }
+                        // Bug B1: a failed engine run (osv-scanner exits non-zero,
+                        // e.g. on a tree with no package sources) must never
+                        // disappear silently from the engine list.
+                        Err(_) => run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: "error".into(), version: scanners::tool_version(ENGINE_OSV), detail: if res.stderr.trim().is_empty() { "No OSV output".into() } else { format!("OSV-Scanner: {}", condense_stderr(&res.stderr)) }, findings: 0, duration_ms: t0.elapsed().as_millis() as i64 }),
                     }
                 }
                 Err(e) => run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: "error".into(), version: scanners::tool_version(ENGINE_OSV), detail: format!("{e:#}"), findings: 0, duration_ms: t0.elapsed().as_millis() as i64 }),
@@ -810,7 +841,9 @@ async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRe
     run.resolved_now = stats.resolved;
     run.verified_now = stats.verified;
     run.reopened = stats.reopened;
-    run.status = "ok".into();
+    // Bug B1: the overall status honours the engine outcomes — a scan with a
+    // failed engine is `partial`, never a silent "ok".
+    run.status = aggregate_scan_status(&run.engines);
     run.finished_at = Some(now());
     // mark per-engine outcomes with correlated counts
     let mut per_engine: HashMap<String, i64> = Default::default();
@@ -1827,12 +1860,72 @@ mod tests {
             local_path: Some(root.to_string_lossy().to_string()), ..Default::default()
         });
         let run = run_scan(&db, &p.id, &ScanRequest { trigger: "test".into(), use_network: false }).await.unwrap();
-        assert_eq!(run.status, "ok", "parse errors are warnings, never a scan failure");
+        assert_eq!(run.status, "partial", "parse errors are warnings: the scan completes degraded, never failed (bug B1 status rules)");
         assert_eq!(run.components, 2, "lockfile comp + the one valid SBOM component");
         let sbom_files = run.engines.iter().find(|e| e.engine == "sbom-files").expect("sbom-files engine outcome recorded");
         assert_eq!(sbom_files.status, "partial");
         assert!(sbom_files.detail.contains("broken.cdx.json"), "warning names the broken file: {}", sbom_files.detail);
         assert!(sbom_files.detail.contains("foreign.cdx.json"), "warning names the foreign file: {}", sbom_files.detail);
+    }
+
+    /// Bug B1 regression: an empty project directory makes osv-scanner exit
+    /// non-zero ("No package sources found"). The scan must NOT read as
+    /// "ok": the run status degrades to `partial`, the osv-scanner outcome
+    /// records the failure as one structured single line (never raw
+    /// multi-line stderr), and the scan itself still completes (never
+    /// `failed`). Gated on osv-scanner being installed; skips elsewhere.
+    #[tokio::test]
+    async fn scan_with_engine_error_reports_partial_not_ok() {
+        if !scanners::engine_available(ENGINE_OSV) {
+            eprintln!("skipped: osv-scanner is not installed on this machine");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        // Only osv-scanner is enabled: syft off forces the `--sbom` engine
+        // input and keeps the run independent of the other tools' state.
+        db.set_setting("engines", &json!({"syft": false, "osv": true, "grype": false, "trivy": false})).unwrap();
+        let root = dir.path().join("empty-app");
+        std::fs::create_dir_all(&root).unwrap();
+        let p = create_project(&db, &NewProject {
+            name: "empty-probe".into(), source_type: "local".into(),
+            local_path: Some(root.to_string_lossy().to_string()), ..Default::default()
+        }).unwrap();
+        let run = run_scan(&db, &p.id, &ScanRequest { trigger: "test".into(), use_network: false }).await.unwrap();
+        assert_eq!(run.status, "partial", "bug B1: one engine on `error` must degrade the scan status, not read as ok");
+        let osv = run.engines.iter().find(|e| e.engine == ENGINE_OSV).expect("osv-scanner outcome must be recorded, never dropped silently");
+        assert_eq!(osv.status, "error");
+        assert!(!osv.detail.contains('\n'), "engine detail is one condensed line, not raw multi-line stderr: {:?}", osv.detail);
+        // the scan still completed and reconciled its (empty) inventory
+        assert_eq!(run.components, 0);
+    }
+
+    // --- scan status aggregation (bug B1) -----------------------------------
+
+    #[test]
+    fn aggregate_scan_status_degrades_only_on_degraded_engines() {
+        let eo = |engine: &str, status: &str| EngineOutcome { engine: engine.into(), status: status.into(), ..Default::default() };
+        // ok only when every engine is ok / not-installed / justified skip
+        assert_eq!(aggregate_scan_status(&[]), "ok");
+        assert_eq!(aggregate_scan_status(&[eo("syft", "ok"), eo("grype", "not-installed")]), "ok", "not-installed is not an error (bug B1d)");
+        assert_eq!(aggregate_scan_status(&[eo("trivy", "skipped"), eo("osv-scanner", "ok")]), "ok", "a justified skip keeps the scan ok");
+        // one degraded engine degrades the run
+        assert_eq!(aggregate_scan_status(&[eo("syft", "ok"), eo("osv-scanner", "error")]), "partial", "bug B1: engine error degrades the scan status");
+        assert_eq!(aggregate_scan_status(&[eo("grype", "unavailable")]), "partial", "a missing engine combination is not an ok scan");
+        assert_eq!(aggregate_scan_status(&[eo("sbom-files", "partial")]), "partial", "a degraded engine outcome is not an ok scan");
+        // degradation wins regardless of position among healthy engines
+        assert_eq!(aggregate_scan_status(&[eo("osv-scanner", "error"), eo("trivy", "not-installed")]), "partial");
+    }
+
+    #[test]
+    fn condense_stderr_reduces_multi_line_output_to_one_decisive_line() {
+        let raw = "Scanning dir /tmp/ro-empty\nStarting filesystem walk for root: /\nEnd status: 1 dirs visited\nNo package sources found, --help for usage information.\n";
+        let out = condense_stderr(raw);
+        assert_eq!(out, "No package sources found, --help for usage information.");
+        assert!(!out.contains('\n'), "one line, never raw multi-line stderr");
+        assert_eq!(condense_stderr("   \n  \n"), "", "whitespace-only stderr condenses to nothing");
+        let condensed = condense_stderr(&"x".repeat(500));
+        assert!(condensed.chars().count() <= 200, "detail stays bounded: {}", condensed.chars().count());
     }
 
     // --- Cross-engine dedup policy ------------------------------------------
