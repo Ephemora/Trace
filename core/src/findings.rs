@@ -438,6 +438,8 @@ mod tests {
         assert_eq!(cands[1], (vec!["6.4.6".to_string()], Vec::<String>::new()), "missing CVE row: no extra candidates");
         // and the component target over both findings is the covering max
         assert_eq!(crate::version::component_fix_target("5.4.21", &cands).as_deref(), Some("6.4.6"));
+    }
+
     /// Severity filter accepts a comma-separated OR list (CLI
     /// `finding list --severity critical,high`) without changing
     /// single-value behaviour. The CLI validates values before the query
