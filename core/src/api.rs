@@ -237,6 +237,8 @@ pub fn router(state: AppState) -> Router {
         .route("/projects/{id}/ignore", post(project_ignore))
         // P2.14: what changed between two scans of one project
         .route("/projects/{id}/scan-diff", get(project_scan_diff))
+        // P1.7: tamper-evidence over the project's audit trail
+        .route("/projects/{id}/audit-verify", get(project_audit_verify))
         // components
         .route("/components", get(components))
         .route("/components/{id}", get(component_detail))
@@ -608,6 +610,131 @@ mod tests {
         // a rejected ignore must not touch the ignored_vulns rows either
         let rows_after: i64 = { let c = st.db.lock(); c.query_row("SELECT COUNT(*) FROM ignored_vulns", [], |r| r.get(0)).unwrap() };
         assert_eq!(rows_after, rows_before, "rejected ignores leave ignored_vulns untouched");
+    }
+
+    /// P1.7: GET /api/projects/{id}/audit-verify reports {ok, checked,
+    /// broken_at} over the project's hash-chained audit trail — honest trails
+    /// verify (legacy rows pass unchecked), tampering reports the offending
+    /// row id, other projects stay green, unknown projects 404, and a POST on
+    /// the GET-only route is a 405 with the documented error body.
+    #[tokio::test]
+    async fn audit_verify_reports_ok_checked_and_broken_links() {
+        let st = test_state(None);
+        let fid = seed_finding(&st.db);
+        let pid = crate::findings::get_finding(&st.db, &fid).unwrap().unwrap().project_id;
+        // a legacy-style event first (raw insert like scan.rs / pre-P1.7 rows:
+        // no hash columns → outside the chain), then two chained API events
+        {
+            let c = st.db.lock();
+            c.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'detected', 'legacy', 'engine', ?2)",
+                rusqlite::params![fid, crate::db::now()]).unwrap();
+        }
+        crate::findings::update_finding_actor(&st.db, &fid, &crate::findings::FindingPatch { priority: Some("high".into()), ..Default::default() }, crate::findings::ACTOR_API).unwrap();
+        crate::findings::annotate_actor(&st.db, &fid, "triaged", crate::findings::ACTOR_API).unwrap();
+        // a second project with an empty trail
+        let other = crate::projects::create_project(&st.db, &crate::projects::NewProject { name: "other".into(), ..Default::default() }).unwrap();
+
+        let get = |pid: String| {
+            let app = router(st.clone());
+            async move {
+                app.oneshot(HttpRequest::builder().uri(format!("/api/projects/{pid}/audit-verify")).body(Body::empty()).unwrap()).await.unwrap()
+            }
+        };
+        // honest trail: ok, 2 chained events checked, broken_at null
+        let body = body_json(get(pid.clone()).await).await;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["checked"], 2, "only chained (hashed) events count — the legacy row passes unchecked");
+        assert_eq!(body["broken_at"], Value::Null);
+
+        // 404 for unknown projects (same contract as scan-diff/ignore)
+        let res = get("does-not-exist".into()).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert!(body_json(res).await["error"].is_string());
+
+        // 405 for POST on the GET-only route, with the documented body
+        let res = router(st.clone()).oneshot(
+            HttpRequest::builder().method("POST").uri(format!("/api/projects/{pid}/audit-verify")).body(Body::empty()).unwrap(),
+        ).await.unwrap();
+        assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert!(body_json(res).await["error"].is_string(), "405 carries the documented error body");
+
+        // tampering with a chained event's detail breaks the trail at that row
+        let comment_id: i64 = { let c = st.db.lock(); c.query_row("SELECT id FROM finding_events WHERE finding_id = ?1 AND action = 'comment'", rusqlite::params![fid], |r| r.get(0)).unwrap() };
+        { let c = st.db.lock(); c.execute("UPDATE finding_events SET detail = 'forged' WHERE id = ?1", rusqlite::params![comment_id]).unwrap(); }
+        let body = body_json(get(pid.clone()).await).await;
+        assert_eq!(body["ok"], false, "a rewritten detail must be reported");
+        assert_eq!(body["broken_at"], comment_id);
+        // the untouched project still verifies — the break is scoped
+        let body = body_json(get(other.id).await).await;
+        assert_eq!(body["ok"], Value::Bool(true));
+        assert_eq!(body["checked"], Value::from(0));
+        assert_eq!(body["broken_at"], Value::Null);
+    }
+
+    /// P1.7-B: GET /api/findings/{id} carries the structured ignore info from
+    /// the finding's `ignored_vulns` row (reason, review_by, expires_at,
+    /// ignored_at) or `ignore: null`; the vuln_id-keyed row wins over the
+    /// cve_id-keyed one, and removing the row clears the field.
+    #[tokio::test]
+    async fn finding_detail_carries_ignore_info_or_null() {
+        let st = test_state(None);
+        let fid = seed_finding(&st.db); // vuln_id GHSA-route-test-1 / cve_id CVE-2026-31337
+        let pid = crate::findings::get_finding(&st.db, &fid).unwrap().unwrap().project_id;
+        let get_detail = {
+            let st = st.clone();
+            let uri = format!("/api/findings/{fid}");
+            move || {
+                let app = router(st.clone());
+                let uri = uri.clone();
+                async move {
+                    app.oneshot(HttpRequest::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap()
+                }
+            }
+        };
+        let post_ignore = {
+            let st = st.clone();
+            let uri = format!("/api/projects/{pid}/ignore");
+            move |body: String| {
+                let app = router(st.clone());
+                let uri = uri.clone();
+                async move {
+                    app.oneshot(HttpRequest::builder().method("POST").uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body)).unwrap()).await.unwrap()
+                }
+            }
+        };
+
+        // not ignored → null
+        let body = body_json(get_detail().await).await;
+        assert!(body["ignore"].is_null(), "no ignore row → ignore: null");
+
+        // ignore via the cve_id with governance → the fields come through
+        let future = (chrono::Utc::now() + chrono::Duration::days(30)).format("%Y-%m-%d").to_string();
+        let res = post_ignore(format!(r#"{{"vuln_id":"CVE-2026-31337","reason":"not reachable","review_by":"2026-01-31","expires_at":"{future}"}}"#)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(get_detail().await).await;
+        assert_eq!(body["ignore"]["reason"], "not reachable");
+        assert_eq!(body["ignore"]["review_by"], "2026-01-31");
+        assert_eq!(body["ignore"]["expires_at"], future.as_str());
+        assert!(!body["ignore"]["ignored_at"].as_str().unwrap_or_default().is_empty(), "ignored_at = the row's created_at");
+
+        // ignoring via the vuln_id as well: the vuln_id-keyed row wins
+        let res = post_ignore(r#"{"vuln_id":"GHSA-route-test-1","reason":"via ghsa"}"#.into()).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(get_detail().await).await;
+        assert_eq!(body["ignore"]["reason"], "via ghsa");
+        assert!(body["ignore"]["review_by"].is_null(), "a row without governance carries nulls, not \"\"");
+        // the events list carries the decision with the api actor
+        assert!(
+            body["events"].as_array().unwrap().iter().any(|e| e["action"] == "ignored" && e["actor"] == "api"),
+            "the ignored event records the api actor"
+        );
+
+        // removing the ignore row clears the field again
+        { let c = st.db.lock(); c.execute("DELETE FROM ignored_vulns", []).unwrap(); }
+        let body = body_json(get_detail().await).await;
+        assert!(body["ignore"].is_null());
     }
 
     /// WP4: PATCH /api/projects/{id} accepts exclude patterns, stores them
@@ -1627,11 +1754,15 @@ async fn finding_detail(State(st): State<AppState>, Path(id): Path<String>) -> A
     let evidence = crate::evidence::load(&st.db, &id);
     let cve = match &f.cve_id { Some(c) => crate::cve::cve_detail(&st.db, c)?, None => crate::cve::get_cve(&st.db, &f.vuln_id)? };
     let explain = crate::exposure::explain(&st.db, f.cve_id.as_deref().unwrap_or(&f.vuln_id))?;
-    ok(json!({"finding": f, "events": events, "evidence": evidence, "cve": cve, "explanation": explain, "suggested_fix": crate::findings::suggested_fix(&f)}))
+    // P1.7-B: the ignore decision's governance data, straight from the
+    // `ignored_vulns` row (`null` when the advisory is not ignored).
+    let ignore = crate::findings::ignore_info(&st.db, &f.project_id, &f.vuln_id, f.cve_id.as_deref())?;
+    ok(json!({"finding": f, "events": events, "evidence": evidence, "cve": cve, "explanation": explain, "suggested_fix": crate::findings::suggested_fix(&f), "ignore": ignore}))
 }
 
 async fn finding_update(State(st): State<AppState>, Path(id): Path<String>, Json(patch): Json<crate::findings::FindingPatch>) -> ApiResult {
-    let f = crate::findings::update_finding(&st.db, &id, &patch).map_err(bad)?;
+    // P1.7: API mutations carry the `api` actor into the audit trail.
+    let f = crate::findings::update_finding_actor(&st.db, &id, &patch, crate::findings::ACTOR_API).map_err(bad)?;
     if let Some(e) = &st.engine { e.refresh_status(); e.emit("findings"); }
     ok(f)
 }
@@ -1639,7 +1770,7 @@ async fn finding_update(State(st): State<AppState>, Path(id): Path<String>, Json
 #[derive(Deserialize)]
 struct CommentBody { text: String }
 async fn finding_comment(State(st): State<AppState>, Path(id): Path<String>, Json(b): Json<CommentBody>) -> ApiResult {
-    crate::findings::annotate(&st.db, &id, &b.text).map_err(bad)?;
+    crate::findings::annotate_actor(&st.db, &id, &b.text, crate::findings::ACTOR_API).map_err(bad)?;
     ok(json!({"ok": true}))
 }
 
@@ -1758,7 +1889,8 @@ async fn tasks(State(st): State<AppState>) -> ApiResult {
     ok(crate::findings::list_tasks(&st.db)?)
 }
 async fn task_create(State(st): State<AppState>, Json(b): Json<crate::findings::NewTask>) -> ApiResult {
-    ok(crate::findings::create_task(&st.db, &b).map_err(bad)?)
+    // P1.7: API mutations carry the `api` actor into the audit trail.
+    ok(crate::findings::create_task_actor(&st.db, &b, crate::findings::ACTOR_API).map_err(bad)?)
 }
 async fn task_detail(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
     match crate::findings::get_task(&st.db, &id)? { Some(t) => ok(t), None => Err(ApiError(StatusCode::NOT_FOUND, "task not found".into())) }
@@ -1923,6 +2055,20 @@ async fn project_scan_diff(State(st): State<AppState>, Path(id): Path<String>, Q
     }))
 }
 
+/// GET /api/projects/{id}/audit-verify
+///
+/// P1.7 tamper-evidence: recompute the per-finding hash chain over the
+/// project's `finding_events` and report the first broken link. Events
+/// without a hash — the legacy prefix written before P1.7 and engine events
+/// written directly by scan.rs — are outside the chain and pass unchecked
+/// (see `findings::verify_event_chain` for the exact contract).
+async fn project_audit_verify(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    // 404 (not an empty result) when the project does not exist.
+    if crate::projects::get_project(&st.db, &id)?.is_none() { return Err(ApiError(StatusCode::NOT_FOUND, "project not found".into())); }
+    let v = crate::findings::verify_event_chain(&st.db, Some(&id))?;
+    ok(json!({"ok": v.ok, "checked": v.checked, "broken_at": v.broken_at}))
+}
+
 /// Resolve one diff endpoint: an exact scan id of this project wins,
 /// otherwise the value is an ISO timestamp and the latest finished run that
 /// started at or before it is used. Anything else is a 400.
@@ -2009,7 +2155,7 @@ async fn project_ignore(State(st): State<AppState>, Path(id): Path<String>, Json
         if let Some(rb) = &b.review_by { detail.push_str(&format!("; review by {rb}")); }
         if let Some(ea) = &b.expires_at { detail.push_str(&format!("; expires {ea}")); }
         for fid in &ids {
-            crate::findings::log_event(tx, fid, "ignored", &detail, "user")?;
+            crate::findings::log_event(tx, fid, "ignored", &detail, crate::findings::ACTOR_API)?;
         }
         Ok(n)
     })?;

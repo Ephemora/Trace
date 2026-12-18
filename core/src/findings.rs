@@ -114,6 +114,37 @@ pub fn get_finding(db: &Db, id: &str) -> Result<Option<Finding>> {
     Ok(f)
 }
 
+/// The ignore governance info of one finding, as stored on its
+/// `ignored_vulns` row (P2.17 governance columns). `ignored_at` is the row's
+/// `created_at` — the moment the *current* ignore decision was recorded;
+/// re-ignoring replaces the row. Serialized verbatim as the `ignore` field of
+/// `GET /api/findings/{id}` (`null` when the advisory is not ignored).
+#[derive(Debug, Clone, Serialize)]
+pub struct IgnoreInfo {
+    pub reason: Option<String>,
+    pub review_by: Option<String>,
+    pub expires_at: Option<String>,
+    pub ignored_at: String,
+}
+
+/// The ignore info for a finding: `None` when the advisory is not ignored in
+/// the project. The lookup follows the write path of
+/// POST /api/projects/{id}/ignore: the row keyed by the finding's `vuln_id`
+/// wins, the one keyed by its `cve_id` is the fallback (ignoring via either
+/// id matches the same finding).
+pub fn ignore_info(db: &Db, project_id: &str, vuln_id: &str, cve_id: Option<&str>) -> Result<Option<IgnoreInfo>> {
+    let c = db.lock();
+    c.query_row(
+        "SELECT reason, review_by, expires_at, created_at FROM ignored_vulns \
+         WHERE project_id = ?1 AND vuln_id IN (?2, ?3) \
+         ORDER BY CASE WHEN vuln_id = ?2 THEN 0 ELSE 1 END LIMIT 1",
+        params![project_id, vuln_id, cve_id.unwrap_or(vuln_id)],
+        |r| Ok(IgnoreInfo { reason: r.get(0)?, review_by: r.get(1)?, expires_at: r.get(2)?, ignored_at: r.get(3)? }),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
 pub fn finding_events(db: &Db, finding_id: &str) -> Result<Vec<FindingEvent>> {
     let c = db.lock();
     let rows = c
@@ -132,9 +163,108 @@ pub fn recent_events(db: &Db, limit: i64) -> Result<Vec<(FindingEvent, String, S
     Ok(rows)
 }
 
+/// Actor values for `finding_events.actor` (P1.7). The default is `cli`: the
+/// local-operator context the `trace` CLI (and any direct library use) runs
+/// in. The HTTP server passes `api` explicitly at its call sites, and the
+/// scan engine writes `engine` directly (scan.rs). Rows written before the
+/// actor context existed keep `"user"` — existing rows are never rewritten.
+pub const ACTOR_CLI: &str = "cli";
+pub const ACTOR_API: &str = "api";
+
 pub fn log_event(c: &Connection, finding_id: &str, action: &str, detail: &str, actor: &str) -> Result<()> {
-    c.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, ?2, ?3, ?4, ?5)", params![finding_id, action, detail, actor, now()])?;
+    let ts = now();
+    c.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, ?2, ?3, ?4, ?5)", params![finding_id, action, detail, actor, ts])?;
+    let id = c.last_insert_rowid();
+    // P1.7 tamper-evidence: link the row into its finding's hash chain. The
+    // previous hash is the last *chained* event of this finding (`""` marks
+    // the chain genesis); rows written without a hash — the legacy prefix and
+    // engine events from scan.rs — stay outside the chain as pass-throughs.
+    let prev_hash: String = c
+        .query_row(
+            "SELECT hash FROM finding_events WHERE finding_id = ?1 AND hash IS NOT NULL ORDER BY id DESC LIMIT 1",
+            params![finding_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_default();
+    let hash = event_hash(&prev_hash, id, &ts, finding_id, action, actor, detail);
+    c.execute("UPDATE finding_events SET prev_hash = ?2, hash = ?3 WHERE id = ?1", params![id, prev_hash, hash])?;
     Ok(())
+}
+
+/// SHA-256 over one finding event — the canonical input order is fixed
+/// (P1.7): `prev_hash`, `id`, `created_at`, `finding_id`, `action`, `actor`,
+/// `detail`, joined with the ASCII unit separator U+001F. The row id hashes
+/// as its decimal representation; the chain genesis (`prev_hash` = `""`) and
+/// a NULL `detail` both hash as the empty string. Changing the order, the
+/// separator or either NULL mapping changes every subsequent hash — it must
+/// never happen without a new chain generation.
+pub fn event_hash(prev_hash: &str, id: i64, created_at: &str, finding_id: &str, action: &str, actor: &str, detail: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let payload = format!("{prev_hash}\u{1f}{id}\u{1f}{created_at}\u{1f}{finding_id}\u{1f}{action}\u{1f}{actor}\u{1f}{detail}");
+    hex::encode(Sha256::digest(payload.as_bytes()))
+}
+
+/// Result of [`verify_event_chain`]. `checked` counts the chained (hashed)
+/// events that verified; `broken_at` is the row id of the first event whose
+/// stored link or hash does not match (`None` when the chain holds, including
+/// the empty and legacy-only cases).
+#[derive(Debug, Clone, Serialize)]
+pub struct ChainVerification {
+    pub ok: bool,
+    pub checked: u64,
+    pub broken_at: Option<i64>,
+}
+
+/// Verify the tamper-evident hash chain over `finding_events` (P1.7), scoped
+/// to one project's findings when `project_id` is set, otherwise across all
+/// projects. The chain is per finding (rows ordered by `id`): every *hashed*
+/// row must carry `prev_hash` = the hash of the previous hashed row of the
+/// same finding (`""` for the first one — the chain genesis) and a `hash`
+/// that matches [`event_hash`] over its own fields.
+///
+/// Rows with a NULL `hash` — the legacy prefix written before P1.7 and engine
+/// events written directly by scan.rs — are outside the chain: they pass
+/// unchecked and the chain continues across them with the last known hash.
+/// The legacy segment start is therefore valid by definition. Deleting a
+/// chained middle row breaks the next row's link and is detected; deleting
+/// trailing rows or whole unchained rows is not — a hash chain cannot prove
+/// the absence of an append-only log's tail.
+pub fn verify_event_chain(db: &Db, project_id: Option<&str>) -> Result<ChainVerification> {
+    let c = db.lock();
+    let sql = if project_id.is_some() {
+        "SELECT e.id, e.finding_id, e.created_at, e.action, e.actor, COALESCE(e.detail, ''), e.prev_hash, e.hash \
+         FROM finding_events e JOIN findings f ON f.id = e.finding_id WHERE f.project_id = ?1 ORDER BY e.finding_id, e.id"
+    } else {
+        "SELECT e.id, e.finding_id, e.created_at, e.action, e.actor, COALESCE(e.detail, ''), e.prev_hash, e.hash \
+         FROM finding_events e ORDER BY e.finding_id, e.id"
+    };
+    let map = |r: &rusqlite::Row| -> rusqlite::Result<(i64, String, String, String, String, String, Option<String>, Option<String>)> {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+    };
+    let rows: Vec<(i64, String, String, String, String, String, Option<String>, Option<String>)> = match project_id {
+        Some(pid) => c.prepare(sql)?.query_map(params![pid], map)?.collect::<rusqlite::Result<Vec<_>>>()?,
+        None => c.prepare(sql)?.query_map([], map)?.collect::<rusqlite::Result<Vec<_>>>()?,
+    };
+    drop(c);
+    let mut current_finding: Option<String> = None;
+    let mut last_hash: Option<String> = None; // last chained row of the current finding
+    let mut checked: u64 = 0;
+    for (id, fid, created_at, action, actor, detail, prev_hash, hash) in rows {
+        if current_finding.as_deref() != Some(fid.as_str()) {
+            current_finding = Some(fid);
+            last_hash = None;
+        }
+        let Some(hash) = hash else { continue }; // legacy / engine row: unchained pass-through
+        let expected_prev = last_hash.clone().unwrap_or_default();
+        let expected_hash = event_hash(&expected_prev, id, &created_at, &current_finding.clone().unwrap_or_default(), &action, &actor, &detail);
+        if prev_hash.as_deref() != Some(expected_prev.as_str()) || hash != expected_hash {
+            return Ok(ChainVerification { ok: false, checked, broken_at: Some(id) });
+        }
+        last_hash = Some(hash);
+        checked += 1;
+    }
+    Ok(ChainVerification { ok: true, checked, broken_at: None })
 }
 
 /// Distinguish "field absent" (no change) from "field explicitly null" (clear it).
@@ -159,8 +289,16 @@ pub struct FindingPatch {
     pub clear_task: Option<bool>,
 }
 
-/// Update remediation tracking fields. Status changes are restricted to clear rules.
+/// Update remediation tracking fields in the local-operator context (actor
+/// `cli`). The HTTP server uses [`update_finding_actor`] to record `api`.
 pub fn update_finding(db: &Db, id: &str, patch: &FindingPatch) -> Result<Finding> {
+    update_finding_actor(db, id, patch, ACTOR_CLI)
+}
+
+/// Update remediation tracking fields with an explicit call context for the
+/// audit trail (`cli` from the CLI, `api` from the serve process). Status
+/// changes are restricted to clear rules.
+pub fn update_finding_actor(db: &Db, id: &str, patch: &FindingPatch, actor: &str) -> Result<Finding> {
     let existing = get_finding(db, id)?.ok_or_else(|| anyhow!("Finding not found"))?;
     let ts = now();
     // Evidence is captured AFTER the transaction below: capture_before takes the
@@ -185,11 +323,11 @@ pub fn update_finding(db: &Db, id: &str, patch: &FindingPatch) -> Result<Finding
                     }
                     "in_progress" => {
                         tx.execute("UPDATE findings SET status = 'in_progress', status_changed_at = ?2 WHERE id = ?1", params![id, ts])?;
-                        log_event(tx, id, "status", "Marked as in progress", "user")?;
+                        log_event(tx, id, "status", "Marked as in progress", actor)?;
                     }
                     "ignored" => {
                         tx.execute("UPDATE findings SET status = 'ignored', status_changed_at = ?2, verified_at = NULL WHERE id = ?1", params![id, ts])?;
-                        log_event(tx, id, "ignored", "Ignored by user (no longer tracked; still listed under Ignored)", "user")?;
+                        log_event(tx, id, "ignored", "Ignored by user (no longer tracked; still listed under Ignored)", actor)?;
                     }
                     "resolved" => {
                         return Err(anyhow!("A finding can only be resolved automatically by a rescan that no longer reports it, or by vendor confirmation. Run a rescan after updating the dependency."));
@@ -206,7 +344,7 @@ pub fn update_finding(db: &Db, id: &str, patch: &FindingPatch) -> Result<Finding
             let n: i64 = tx.query_row("SELECT COUNT(*) FROM findings WHERE id = ?1 AND priority != ?2", params![id, p], |r| r.get(0))?;
             if n > 0 {
                 tx.execute("UPDATE findings SET priority = ?2 WHERE id = ?1", params![id, p])?;
-                log_event(tx, id, "priority", &format!("Priority set to {p}"), "user")?;
+                log_event(tx, id, "priority", &format!("Priority set to {p}"), actor)?;
             }
         }
         if let Some(notes) = &patch.notes {
@@ -214,28 +352,28 @@ pub fn update_finding(db: &Db, id: &str, patch: &FindingPatch) -> Result<Finding
             let notes: Option<String> = notes.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
             if existing.notes != notes {
                 tx.execute("UPDATE findings SET notes = ?2 WHERE id = ?1", params![id, notes])?;
-                log_event(tx, id, "note", "Note updated", "user")?;
+                log_event(tx, id, "note", "Note updated", actor)?;
             }
         }
         if let Some(w) = &patch.workaround {
             if existing.workaround.as_deref() != Some(w.as_str()) {
                 tx.execute("UPDATE findings SET workaround = ?2 WHERE id = ?1", params![id, w])?;
-                log_event(tx, id, "workaround", "Workaround updated", "user")?;
+                log_event(tx, id, "workaround", "Workaround updated", actor)?;
             }
         }
         if patch.clear_task == Some(true) {
             tx.execute("UPDATE findings SET task_id = NULL WHERE id = ?1", params![id])?;
-            log_event(tx, id, "task", "Removed from remediation task", "user")?;
+            log_event(tx, id, "task", "Removed from remediation task", actor)?;
         } else if let Some(tid) = &patch.task_id {
             if tid.is_empty() {
                 tx.execute("UPDATE findings SET task_id = NULL WHERE id = ?1", params![id])?;
-                log_event(tx, id, "task", "Removed from remediation task", "user")?;
+                log_event(tx, id, "task", "Removed from remediation task", actor)?;
             } else {
                 let exists: i64 = tx.query_row("SELECT COUNT(*) FROM remediation_tasks WHERE id = ?1", params![tid], |r| r.get(0))?;
                 if exists == 0 { return Err(anyhow!("task not found")); }
                 tx.execute("UPDATE findings SET task_id = ?2 WHERE id = ?1", params![id, tid])?;
                 tx.execute("UPDATE remediation_tasks SET updated_at = ?2 WHERE id = ?1", params![tid, ts])?;
-                log_event(tx, id, "task", &format!("Assigned to remediation task {tid}"), "user")?;
+                log_event(tx, id, "task", &format!("Assigned to remediation task {tid}"), actor)?;
                 capture_evidence = true;
             }
         }
@@ -250,11 +388,17 @@ pub fn update_finding(db: &Db, id: &str, patch: &FindingPatch) -> Result<Finding
 }
 
 /// Record the user's manual verification note for a finding (does not
-/// replace the engine verification; adds context).
+/// replace the engine verification; adds context) in the local-operator
+/// context (actor `cli`). The HTTP server uses [`annotate_actor`].
 pub fn annotate(db: &Db, id: &str, text: &str) -> Result<()> {
+    annotate_actor(db, id, text, ACTOR_CLI)
+}
+
+/// Same as [`annotate`] with an explicit call context for the audit trail.
+pub fn annotate_actor(db: &Db, id: &str, text: &str, actor: &str) -> Result<()> {
     let _ = crate::evidence::load(db, id);
     let c = db.lock();
-    log_event(&c, id, "comment", text, "user")
+    log_event(&c, id, "comment", text, actor)
 }
 
 // ---------------- Remediation tasks ----------------
@@ -270,7 +414,15 @@ pub struct NewTask {
     pub finding_ids: Vec<String>,
 }
 
+/// Create a remediation task in the local-operator context (actor `cli`).
+/// The HTTP server uses [`create_task_actor`].
 pub fn create_task(db: &Db, req: &NewTask) -> Result<RemediationTask> {
+    create_task_actor(db, req, ACTOR_CLI)
+}
+
+/// Create a remediation task with an explicit call context for the audit
+/// trail of the assigned findings.
+pub fn create_task_actor(db: &Db, req: &NewTask, actor: &str) -> Result<RemediationTask> {
     if req.title.trim().is_empty() { return Err(anyhow!("Task title required")); }
     // Drop empty entries (e.g. `--findings ""`) so they never reach the FK-checked
     // findings_events log, and fail cleanly on ids that do not exist.
@@ -290,7 +442,7 @@ pub fn create_task(db: &Db, req: &NewTask) -> Result<RemediationTask> {
         )?;
         for fid in &finding_ids {
             tx.execute("UPDATE findings SET task_id = ?2 WHERE id = ?1", params![fid, id])?;
-            log_event(tx, fid, "task", &format!("Assigned to task: {}", req.title.trim()), "user")?;
+            log_event(tx, fid, "task", &format!("Assigned to task: {}", req.title.trim()), actor)?;
         }
         Ok(())
     })?;
@@ -550,5 +702,261 @@ mod tests {
             let dv = serde_json::to_value(detail).unwrap();
             assert_eq!(dv.get("matched_rule").cloned().unwrap_or(serde_json::Value::Null), expected(&f.id), "detail serialization of {}", f.id);
         }
+    }
+
+    // ---------------- P1.7: actor context + hash chain ----------------
+
+    /// Two findings on one project for the chain tests.
+    fn seed_two_findings(db: &Db) {
+        let ts = crate::db::now();
+        let c = db.lock();
+        c.execute("INSERT INTO projects (id, name, kind, source_type, created_at, updated_at) VALUES ('p1','P','repo','local',?1,?1)", params![ts]).unwrap();
+        c.execute("INSERT INTO components (id, project_id, name, version, ecosystem, created_at, updated_at) VALUES ('c1','p1','lodash','4.17.20','npm',?1,?1)", params![ts]).unwrap();
+        for (id, vuln) in [("f1", "CVE-2024-0001"), ("f2", "CVE-2024-0002")] {
+            c.execute("INSERT INTO findings (id, project_id, component_id, vuln_id, engine, status, first_seen, last_seen, status_changed_at) VALUES (?1,'p1','c1',?2,'test','open',?3,?3,?3)", params![id, vuln, ts]).unwrap();
+        }
+    }
+
+    /// An event written the way scan.rs (and every pre-P1.7 build) writes
+    /// them: raw INSERT without hash columns — a row outside the chain.
+    fn raw_event(db: &Db, finding_id: &str, action: &str) {
+        let c = db.lock();
+        c.execute(
+            "INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, ?2, 'raw', 'engine', ?3)",
+            params![finding_id, action, crate::db::now()],
+        ).unwrap();
+    }
+
+    fn event_id(db: &Db, finding_id: &str, action: &str) -> i64 {
+        let c = db.lock();
+        c.query_row("SELECT id FROM finding_events WHERE finding_id = ?1 AND action = ?2", params![finding_id, action], |r| r.get(0)).unwrap()
+    }
+
+    /// The default call context of the mutating functions is the CLI; the
+    /// HTTP server passes `api` explicitly. Both must land in
+    /// `finding_events.actor` verbatim.
+    #[test]
+    fn actor_context_flows_into_event_log() {
+        let db = Db::open_in_memory().unwrap();
+        seed_two_findings(&db);
+        // default path = local operator (CLI / direct library use)
+        update_finding(&db, "f1", &FindingPatch { priority: Some("high".into()), ..Default::default() }).unwrap();
+        // explicit API context
+        update_finding_actor(&db, "f1", &FindingPatch { status: Some("in_progress".into()), ..Default::default() }, ACTOR_API).unwrap();
+        annotate_actor(&db, "f1", "triaged via api", ACTOR_API).unwrap();
+        annotate(&db, "f1", "cli note").unwrap();
+        create_task_actor(&db, &NewTask { title: "T".into(), finding_ids: vec!["f1".into()], ..Default::default() }, ACTOR_API).unwrap();
+        let actors = |action: &str| -> Vec<String> {
+            let c = db.lock();
+            let mut stmt = c.prepare("SELECT actor FROM finding_events WHERE finding_id = 'f1' AND action = ?1 ORDER BY id").unwrap();
+            stmt.query_map(params![action], |r| r.get(0))
+                .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        assert_eq!(actors("priority"), vec![ACTOR_CLI.to_string()], "update_finding default = cli");
+        assert_eq!(actors("status"), vec![ACTOR_API.to_string()], "update_finding_actor(api) = api");
+        assert_eq!(actors("comment"), vec![ACTOR_API.to_string(), ACTOR_CLI.to_string()]);
+        assert_eq!(actors("task"), vec![ACTOR_API.to_string()], "create_task_actor(api) = api");
+    }
+
+    /// The hash input is a fixed contract: fields in the documented order,
+    /// joined with U+001F, genesis prev_hash and NULL detail as "" — checked
+    /// against an externally computed SHA-256 known-answer vector.
+    #[test]
+    fn event_hash_matches_known_answer_and_is_field_sensitive() {
+        use sha2::{Digest, Sha256};
+        // genesis event: prev_hash "" — externally computed (python hashlib)
+        let h = event_hash("", 1, "2026-01-01T00:00:00.000Z", "f1", "detected", "cli", "d");
+        assert_eq!(h, "04acfa08e4c5314b6e8b55b35275d37799103fba546dad68b9dd466782dd56b4");
+        // deterministic
+        assert_eq!(h, event_hash("", 1, "2026-01-01T00:00:00.000Z", "f1", "detected", "cli", "d"));
+        // every canonical field is inside the digest: changing it must change the hash
+        for other in [
+            event_hash("x", 1, "2026-01-01T00:00:00.000Z", "f1", "detected", "cli", "d"),   // prev_hash
+            event_hash("", 2, "2026-01-01T00:00:00.000Z", "f1", "detected", "cli", "d"),    // id
+            event_hash("", 1, "2026-01-01T00:00:00.001Z", "f1", "detected", "cli", "d"),    // created_at
+            event_hash("", 1, "2026-01-01T00:00:00.000Z", "f2", "detected", "cli", "d"),    // finding_id
+            event_hash("", 1, "2026-01-01T00:00:00.000Z", "f1", "status", "cli", "d"),      // action
+            event_hash("", 1, "2026-01-01T00:00:00.000Z", "f1", "detected", "api", "d"),    // actor
+            event_hash("", 1, "2026-01-01T00:00:00.000Z", "f1", "detected", "cli", "e"),    // detail
+        ] {
+            assert_ne!(h, other);
+        }
+        // a wrong canonical order (detail before actor) is a different digest
+        let wrong = hex::encode(Sha256::digest("\u{1f}1\u{1f}2026-01-01T00:00:00.000Z\u{1f}f1\u{1f}detected\u{1f}d\u{1f}cli".as_bytes()));
+        assert_ne!(h, wrong, "field order is part of the contract");
+    }
+
+    /// Every event written through log_event is chained: the first hashed
+    /// event of a finding is the genesis (prev_hash ""), later ones link to
+    /// the previous chained hash across unchained (raw) pass-through rows,
+    /// and different findings carry independent chains.
+    #[test]
+    fn log_event_chains_events_per_finding_across_unchained_rows() {
+        let db = Db::open_in_memory().unwrap();
+        seed_two_findings(&db);
+        raw_event(&db, "f1", "detected"); // legacy/engine row: outside the chain
+        {
+            let c = db.lock();
+            log_event(&c, "f1", "priority", "Priority set to high", ACTOR_CLI).unwrap();
+        }
+        raw_event(&db, "f1", "verified"); // unchained gap in the middle
+        {
+            let c = db.lock();
+            log_event(&c, "f1", "comment", "cli note", ACTOR_CLI).unwrap();
+            log_event(&c, "f2", "priority", "Priority set to low", ACTOR_CLI).unwrap(); // second, independent chain
+        }
+        let cols = |db: &Db, action: &str, finding: &str| -> (Option<String>, Option<String>) {
+            let c = db.lock();
+            c.query_row("SELECT prev_hash, hash FROM finding_events WHERE finding_id = ?1 AND action = ?2", params![finding, action], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+        };
+        // the raw rows stay outside the chain
+        for (prev, hash) in [cols(&db, "detected", "f1"), cols(&db, "verified", "f1")] {
+            assert_eq!((prev.as_deref(), hash.as_deref()), (None, None), "raw/legacy rows are unchained");
+        }
+        // genesis and link match the documented computation, recomputed from
+        // the stored row values (id, created_at read back from the DB)
+        let (genesis_prev, genesis_hash) = cols(&db, "priority", "f1");
+        assert_eq!(genesis_prev.as_deref(), Some(""), "first hashed event is the chain genesis");
+        let genesis_row: (i64, String) = {
+            let c = db.lock();
+            c.query_row("SELECT id, created_at FROM finding_events WHERE finding_id = 'f1' AND action = 'priority'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+        };
+        assert_eq!(
+            genesis_hash.as_deref(),
+            Some(event_hash("", genesis_row.0, &genesis_row.1, "f1", "priority", ACTOR_CLI, "Priority set to high").as_str()),
+            "stored hash matches event_hash over the stored row",
+        );
+        let (link_prev, link_hash) = cols(&db, "comment", "f1");
+        assert_eq!(link_prev, genesis_hash, "later event links to the previous chained hash across the raw gap");
+        let link_row: (i64, String) = {
+            let c = db.lock();
+            c.query_row("SELECT id, created_at FROM finding_events WHERE finding_id = 'f1' AND action = 'comment'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+        };
+        assert_eq!(
+            link_hash.as_deref(),
+            Some(event_hash(genesis_hash.as_deref().unwrap(), link_row.0, &link_row.1, "f1", "comment", ACTOR_CLI, "cli note").as_str()),
+            "stored link hash matches event_hash over the stored row",
+        );
+        let (other_prev, other_hash) = cols(&db, "priority", "f2");
+        assert_eq!(other_prev.as_deref(), Some(""), "the second finding starts its own chain");
+        assert_ne!(other_hash, genesis_hash);
+        // full verification passes over both chains: 3 chained events checked
+        let v = verify_event_chain(&db, None).unwrap();
+        assert!(v.ok, "chain must verify after honest writes");
+        assert_eq!(v.checked, 3);
+        assert_eq!(v.broken_at, None);
+    }
+
+    /// verify_event_chain accepts the legacy prefix (rows without hash) as
+    /// valid, and reports the first tampered or unlinked row: a rewritten
+    /// detail, a rewritten actor, a deleted chain link.
+    #[test]
+    fn verify_event_chain_accepts_legacy_prefix_and_reports_tampering() {
+        // --- rewritten detail ---
+        let db = Db::open_in_memory().unwrap();
+        seed_two_findings(&db);
+        raw_event(&db, "f1", "detected");
+        {
+            let c = db.lock();
+            log_event(&c, "f1", "priority", "Priority set to high", ACTOR_CLI).unwrap();
+            log_event(&c, "f1", "comment", "honest note", ACTOR_CLI).unwrap();
+        }
+        let v = verify_event_chain(&db, Some("p1")).unwrap();
+        assert!(v.ok && v.checked == 2 && v.broken_at.is_none(), "honest chain with legacy prefix verifies");
+        let comment_id = event_id(&db, "f1", "comment");
+        {
+            let c = db.lock();
+            c.execute("UPDATE finding_events SET detail = 'forged note' WHERE id = ?1", params![comment_id]).unwrap();
+        }
+        let v = verify_event_chain(&db, Some("p1")).unwrap();
+        assert!(!v.ok, "a rewritten detail must break the chain");
+        assert_eq!(v.broken_at, Some(comment_id));
+
+        // --- rewritten actor ---
+        let db = Db::open_in_memory().unwrap();
+        seed_two_findings(&db);
+        {
+            let c = db.lock();
+            log_event(&c, "f1", "priority", "Priority set to high", ACTOR_CLI).unwrap();
+            log_event(&c, "f1", "comment", "note", ACTOR_CLI).unwrap();
+        }
+        let priority_id = event_id(&db, "f1", "priority");
+        {
+            let c = db.lock();
+            c.execute("UPDATE finding_events SET actor = 'api' WHERE id = ?1", params![priority_id]).unwrap();
+        }
+        let v = verify_event_chain(&db, Some("p1")).unwrap();
+        assert!(!v.ok, "a rewritten actor must break the chain");
+        assert_eq!(v.broken_at, Some(priority_id));
+
+        // --- deleted chain link (middle row) ---
+        let db = Db::open_in_memory().unwrap();
+        seed_two_findings(&db);
+        {
+            let c = db.lock();
+            log_event(&c, "f1", "priority", "a", ACTOR_CLI).unwrap();
+            log_event(&c, "f1", "comment", "b", ACTOR_CLI).unwrap();
+            log_event(&c, "f1", "status", "c", ACTOR_CLI).unwrap();
+        }
+        let middle_id = event_id(&db, "f1", "comment");
+        {
+            let c = db.lock();
+            c.execute("DELETE FROM finding_events WHERE id = ?1", params![middle_id]).unwrap();
+        }
+        let v = verify_event_chain(&db, Some("p1")).unwrap();
+        assert!(!v.ok, "a deleted chained row must break the next link");
+        assert_eq!(v.broken_at, Some(event_id(&db, "f1", "status")));
+
+        // --- empty and legacy-only trails verify trivially ---
+        let db = Db::open_in_memory().unwrap();
+        seed_two_findings(&db);
+        raw_event(&db, "f1", "detected");
+        let v = verify_event_chain(&db, Some("p1")).unwrap();
+        assert!(v.ok, "legacy-only trail is valid by definition");
+        assert_eq!((v.checked, v.broken_at), (0, None));
+        let v = verify_event_chain(&db, Some("p-missing")).unwrap();
+        assert!(v.ok && v.checked == 0, "a project without events verifies trivially");
+    }
+
+    /// The ignore info of a finding comes straight from its `ignored_vulns`
+    /// row; the row keyed by the finding's vuln_id wins over the one keyed by
+    /// its cve_id; a finding without a row has none.
+    #[test]
+    fn ignore_info_reads_the_ignored_vulns_row() {
+        let db = Db::open_in_memory().unwrap();
+        let ts = crate::db::now();
+        {
+            let c = db.lock();
+            c.execute("INSERT INTO projects (id, name, kind, source_type, created_at, updated_at) VALUES ('p1','P','repo','local',?1,?1)", params![ts]).unwrap();
+            c.execute("INSERT INTO components (id, project_id, name, version, ecosystem, created_at, updated_at) VALUES ('c1','p1','left-pad','1.3.0','npm',?1,?1)", params![ts]).unwrap();
+            c.execute("INSERT INTO findings (id, project_id, component_id, vuln_id, cve_id, engine, status, first_seen, last_seen, status_changed_at) VALUES ('f1','p1','c1','GHSA-x','CVE-2024-0009','test','open',?1,?1,?1)", params![ts]).unwrap();
+            c.execute("INSERT INTO ignored_vulns (project_id, vuln_id, reason, created_at, review_by, expires_at) VALUES ('p1','CVE-2024-0009','via cve',?1,'2026-01-31','2026-12-31')", params![ts]).unwrap();
+        }
+        // no row keyed by the vuln_id yet → the cve_id-keyed row is the fallback
+        let info = ignore_info(&db, "p1", "GHSA-x", Some("CVE-2024-0009")).unwrap().expect("cve-keyed row found");
+        assert_eq!(info.reason.as_deref(), Some("via cve"));
+        assert_eq!(info.review_by.as_deref(), Some("2026-01-31"));
+        assert_eq!(info.expires_at.as_deref(), Some("2026-12-31"));
+        assert_eq!(info.ignored_at, ts);
+        // a row keyed by the vuln_id wins (the POST /ignore write path)
+        {
+            let c = db.lock();
+            c.execute("INSERT INTO ignored_vulns (project_id, vuln_id, reason, created_at) VALUES ('p1','GHSA-x','via ghsa',?1)", params![ts]).unwrap();
+        }
+        let info = ignore_info(&db, "p1", "GHSA-x", Some("CVE-2024-0009")).unwrap().unwrap();
+        assert_eq!(info.reason.as_deref(), Some("via ghsa"), "vuln_id-keyed row wins");
+        assert_eq!((info.review_by.as_deref(), info.expires_at.as_deref()), (None, None), "nullable governance fields stay null");
+        // NULL reason serializes as null, not ""
+        {
+            let c = db.lock();
+            c.execute("UPDATE ignored_vulns SET reason = NULL WHERE vuln_id = 'GHSA-x'", []).unwrap();
+        }
+        let info = ignore_info(&db, "p1", "GHSA-x", Some("CVE-2024-0009")).unwrap().unwrap();
+        let v = serde_json::to_value(&info).unwrap();
+        assert!(v["reason"].is_null(), "a NULL reason serializes as null");
+        assert!(!v["ignored_at"].is_null());
+        // an unrelated advisory has no ignore info
+        assert!(ignore_info(&db, "p1", "GHSA-other", None).unwrap().is_none());
+        assert!(ignore_info(&db, "p-other", "GHSA-x", None).unwrap().is_none());
     }
 }
