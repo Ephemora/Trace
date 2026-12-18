@@ -151,6 +151,7 @@ enum ProjectCmd {
     /// with --clear all patterns are removed; without either the current
     /// patterns are printed. Patterns take effect on the next scan.
     Exclude {
+        /// Project ID or unique id prefix
         id: String,
         /// Replace the pattern list with these — space- or flag-separated
         /// (`--set a b`, `--set a --set b`)
@@ -312,6 +313,15 @@ const FINDING_STATUS_VALUES: &[&str] =
 /// is the stored value for advisories without a CVSS score) plus `all`
 /// (no severity filter). See docs/CLI.md `finding list`.
 const FINDING_SEVERITY_VALUES: &[&str] =
+    &["critical", "high", "medium", "low", "unknown", "all"];
+
+/// Severity values accepted by `feed list --severity` — `feed_items.severity`
+/// stores the same vocabulary as findings (`unknown` = advisory without a
+/// CVSS score), plus `all` (no filter: the lib's comma-splitter drops `all`
+/// parts, so `--severity all` and `--severity critical,all` are both valid).
+/// Validated in the CLI layer so a mistyped value fails with exit 2 instead
+/// of degrading into a silent `0 entries` (docs/CLI.md `feed list`).
+const FEED_SEVERITY_VALUES: &[&str] =
     &["critical", "high", "medium", "low", "unknown", "all"];
 
 /// Validate a comma-separated enum filter (`--status`, `--severity`):
@@ -606,6 +616,7 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Feed(c) => match c {
             FeedCmd::List { kind, severity, source, product, since, unread, affected, q, limit, json } => {
                 let since_q = match parse_since(&since) { Ok(v) => v, Err(e) => usage_error(e) };
+                let severity = severity.map(|s| validate_enum_filter(&s, FEED_SEVERITY_VALUES, "--severity"));
                 let (mut items, total) = list_feed(&db, &FeedQuery { event_type: kind, severity, source, product, since: since_q, unread: Some(unread), affected_only: Some(affected), q, per_page: Some(limit), ..Default::default() })?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&serde_json::json!({"items": items, "total": total}))?);
@@ -785,6 +796,10 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             ProjectCmd::Exclude { id, set, clear } => {
+                // P4: same id-or-prefix rule as scan/schedule/sbom/graph/remove —
+                // `project exclude <8-char-prefix>` used to fail with
+                // "project not found" because it resolved via get_project only.
+                let id = resolve_project(&db, &id)?;
                 let p = projects::get_project(&db, &id)?.ok_or_else(|| anyhow!("project not found"))?;
                 if clear {
                     projects::update_project(&db, &id, None, None, None, None, None, Some(vec![]))?;
@@ -1340,6 +1355,67 @@ mod cli_validation_tests {
         // unknown id fails with the value named
         let e = resolve_project(&db, "ffffffff").unwrap_err().to_string();
         assert!(e.contains("project not found") && e.contains("ffffffff"), "{e}");
+    }
+
+    #[test]
+    fn project_exclude_resolves_prefix_and_sets_patterns() {
+        // P4: `project exclude` joins the shared id-or-prefix rule. Lib-level
+        // check of the handler's two steps — resolve_project on an 8-char
+        // prefix, then update_project with the resolved id — against the
+        // in-memory database, no external fixture.
+        use ephemora_core::projects::NewProject;
+        let db = Db::open_in_memory().unwrap();
+        let mk = |name: &str| NewProject { name: name.into(), source_type: "local".into(), source_uri: None, local_path: None, description: None, tags: vec![], exclude_patterns: vec![] };
+        let a = ephemora_core::projects::create_project(&db, &mk("alpha-service")).unwrap();
+        let b = ephemora_core::projects::create_project(&db, &mk("beta-service")).unwrap();
+        // an ambiguous prefix fails before any write: both projects' patterns
+        // stay empty (the old get_project-only path failed every prefix with
+        // "project not found" instead of resolving it)
+        let lcp = a.id.chars().zip(b.id.chars()).take_while(|(x, y)| x == y).count();
+        let shared = a.id[..lcp].to_string();
+        let e = resolve_project(&db, &shared).unwrap_err().to_string();
+        assert!(e.contains("ambiguous"), "shared prefix '{shared}' (lcp {lcp}) must fail loudly: {e}");
+        assert!(ephemora_core::projects::get_project(&db, &a.id).unwrap().unwrap().exclude_patterns.is_empty(), "failed resolution must not write patterns");
+        assert!(ephemora_core::projects::get_project(&db, &b.id).unwrap().unwrap().exclude_patterns.is_empty(), "failed resolution must not write patterns");
+        // unique 8-char prefix resolves and the patterns land on that project
+        let id = resolve_project(&db, &a.id[..8]).unwrap();
+        assert_eq!(id, a.id);
+        let norm = exclude::normalize_exclude_patterns(&["node_modules".into(), "target/".into()]).unwrap();
+        ephemora_core::projects::update_project(&db, &id, None, None, None, None, None, Some(norm.clone())).unwrap();
+        let p = ephemora_core::projects::get_project(&db, &a.id).unwrap().unwrap();
+        assert_eq!(p.exclude_patterns, norm);
+    }
+
+    #[test]
+    fn feed_list_severity_accepts_documented_values() {
+        // same vocabulary as findings: single values all pass
+        for s in ["critical", "high", "medium", "low", "unknown", "all"] {
+            assert!(check_enum_filter(s, FEED_SEVERITY_VALUES).is_ok(), "{s} must be a valid feed --severity value");
+        }
+        // comma-separated OR, and `all` mixed into a list (the lib's
+        // comma-splitter drops `all` parts, so this means critical OR nothing)
+        assert!(check_enum_filter("critical,high", FEED_SEVERITY_VALUES).is_ok());
+        assert!(check_enum_filter("critical,all", FEED_SEVERITY_VALUES).is_ok());
+        assert!(check_enum_filter("low,unknown", FEED_SEVERITY_VALUES).is_ok());
+    }
+
+    #[test]
+    fn feed_list_severity_rejects_typo_with_value_and_allowed_list() {
+        // Kai's P1 class: a mistyped --severity must fail loudly (exit 2 at
+        // the CLI layer), not degrade into a silent 0-entry list
+        let e = check_enum_filter("critcal", FEED_SEVERITY_VALUES).unwrap_err();
+        assert!(e.contains("critcal"), "error names the bad value: {e}");
+        assert!(e.contains("allowed:") && e.contains("critical") && e.contains("unknown"), "error lists allowed values: {e}");
+        // one bad part invalidates the whole list
+        assert!(check_enum_filter("high,bananas", FEED_SEVERITY_VALUES).is_err());
+        assert!(check_enum_filter("HIGH", FEED_SEVERITY_VALUES).is_err(), "stored values are lowercase; matching is strict");
+    }
+
+    #[test]
+    fn feed_list_parses_multi_value_severity() {
+        let cli = Cli::try_parse_from(["ephemora", "feed", "list", "--severity", "critical,high"]).unwrap();
+        let Cmd::Feed(FeedCmd::List { severity, .. }) = cli.cmd else { panic!("expected feed list") };
+        assert_eq!(severity.as_deref(), Some("critical,high"));
     }
 }
 
