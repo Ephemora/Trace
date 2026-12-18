@@ -1,408 +1,912 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Maximize2, Minus, Plus } from "lucide-react";
-import { navigate } from "../lib/router";
-import type { Graph, GraphNode } from "../lib/types";
+/**
+ * Dependency graph — sigma.js (WebGL) + graphology.
+ *
+ * Sprint-1 architecture:
+ *  - CVEs/GHSAs are NOT layout nodes: advisories are an overlay on the
+ *    component they affect (badge "n·s" + sub line with canonical ids).
+ *  - Deterministic ForceAtlas2 layout (fixed seeding, gravity against outliers).
+ *  - "Fit" targets the dense cluster bounds (percentiles), not outliers.
+ *  - Labels are drawn on a dedicated canvas layer by pure collision/LOD logic
+ *    (src/lib/graph/labels.ts) — guaranteed non-overlapping, priority-ordered,
+ *    with halo for contrast on dark surfaces.
+ *  - Overview first: default "Affected only" view, faceted filter chips, ego
+ *    expansion (+1/+2 hops) per selected node, full state in the URL.
+ */
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Graph from "graphology";
+import Sigma from "sigma";
+import { NodeBorderProgram } from "@sigma/node-border";
+import { Maximize2, Minus, Plus, RotateCcw } from "lucide-react";
+import { navigate, useQueryState } from "../lib/router";
+import type { Graph as ApiGraph } from "../lib/types";
 import { useI18n } from "../lib/i18n";
-import { Button, Empty, Skeleton } from "../components/ui";
+import { Button, Chip, Empty, Segmented, Skeleton } from "../components/ui";
+import { buildGraphModel, ecoColor, severityRank, type ComponentNode, type GraphModel } from "../lib/graph/model";
+import { importanceScore, sizeForImportance } from "../lib/graph/importance";
+import { badgeText, cveSubLine, lodBand, placeLabels, shouldLabel, shouldShowCveIds, type LabelCandidate, type LodBand } from "../lib/graph/labels";
+import { denseBounds, deterministicLayout } from "../lib/graph/layout";
+import { DEFAULT_FILTERS, egoSet, filtersToQuery, hasActiveFilters, parseFilters, visibleComponents, type GraphFilterState } from "../lib/graph/filters";
+import { fillFor, resolveGraphColors, severityColor, withAlpha, type GraphColors } from "../lib/graph/colors";
 
-interface Pos { x: number; y: number }
-
-const RADIUS: Record<string, number> = { project: 26, component: 7, cve: 9 };
-
-function colorFor(n: GraphNode): string {
-  if (n.type === "project") return "var(--ink)";
-  if (n.type === "cve") {
-    const s = String(n.data.severity ?? "unknown");
-    if (s === "critical" || s === "high") return "var(--red)";
-    if (s === "medium") return "var(--ink-2)";
-    return "var(--ink-4)";
-  }
-  const d = n.data;
-  if (d.severity && d.open_findings > 0) return d.severity === "critical" || d.severity === "high" ? "var(--red)" : "var(--ink-2)";
-  if (d.outdated) return "var(--amber)";
-  return d.direct ? "var(--ink)" : "var(--ink-3)";
+/** Numbers shared with the rest of the project page (same source of truth). */
+export interface GraphStats {
+  components: number;
+  direct: number;
+  affected: number;
+  outdated: number;
+  openFindings: number;
 }
 
-/** Deterministic layout: the project sits at the centre, the components that
- * carry open findings on the "affected" ring, vulnerable CVEs on the next ring
- * (ordered so each sits near the component it affects), and every other
- * component packed onto outer rings. */
-function layout(graph: Graph): Record<string, Pos> {
-  const pos: Record<string, Pos> = {};
-  const project = graph.nodes.find((n) => n.type === "project");
-  if (project) pos[project.id] = { x: 0, y: 0 };
-  const comps = graph.nodes.filter((n) => n.type === "component");
-  const cves = graph.nodes.filter((n) => n.type === "cve");
-  const affected = comps.filter((c) => c.data.open_findings > 0);
-  const rest = comps.filter((c) => !(c.data.open_findings > 0));
-  const isHot = (id: string) => affected.some((c) => c.id === id);
-
-  const ringFor = (count: number, r0: number, itemSpacing: number) => Math.max(r0, (count * itemSpacing) / (Math.PI * 2));
-  // Spread items around [a0, a0 + 2π) but keep each inside its preferred angle ±|spread|.
-  const place = (items: GraphNode[], r: number, preferred?: (n: GraphNode) => number, spread = 2.6) => {
-    const n = items.length;
-    if (!n) return;
-    const cy = 0.86;
-    if (!preferred) {
-      const step = (Math.PI * 2) / n;
-      items.forEach((node, i) => { const a = i * step - Math.PI / 2; pos[node.id] = { x: Math.cos(a) * r, y: Math.sin(a) * r * cy }; });
-      return;
-    }
-    const pref = items.map((node) => preferred(node));
-    // start from evenly spread angles, then pull each toward its preferred angle
-    let angles = items.map((_, i) => -Math.PI / 2 + (i * Math.PI * 2) / n);
-    const norm = (a: number) => { while (a > Math.PI) a -= Math.PI * 2; while (a < -Math.PI) a += Math.PI * 2; return a; };
-    for (let pass = 0; pass < 60; pass++) {
-      for (let i = 0; i < n; i++) {
-        // circular mean of current angle and preferred angle
-        const dx = Math.cos(angles[i]) + Math.cos(pref[i]), dy = Math.sin(angles[i]) + Math.sin(pref[i]);
-        angles[i] = Math.atan2(dy, dx);
-        // keep within spread of preferred
-        const d = norm(angles[i] - pref[i]);
-        if (Math.abs(d) > spread) angles[i] = norm(pref[i] + Math.sign(d) * spread);
-      }
-    }
-    items.forEach((node, i) => { pos[node.id] = { x: Math.cos(angles[i]) * r, y: Math.sin(angles[i]) * r * cy }; });
-  };
-
-  let radius = 0;
-  let affectedRing = 0;
-  const arranged = affected.slice().sort((a, b) => String(a.data.ecosystem ?? "").localeCompare(String(b.data.ecosystem ?? "")) || String(a.data.name ?? "").localeCompare(String(b.data.name ?? "")));
-  if (arranged.length) {
-    affectedRing = ringFor(arranged.length, 190, 46);
-    place(arranged, affectedRing);
-    radius = affectedRing;
-  }
-  // Order CVEs around a ring: first by the average angle of their affected components.
-  const hotCves = cves.filter((c) => graph.edges.some((e) => e.target === c.id && isHot(e.source)));
-  const coldCves = cves.filter((c) => !hotCves.includes(c));
-  if (hotCves.length) {
-    const r = Math.max(radius + 120, ringFor(hotCves.length, 0, 56));
-    const angleOf = (c: GraphNode) => {
-      const src = graph.edges.filter((e) => e.target === c.id && pos[e.source]).map((e) => Math.atan2(pos[e.source].y, pos[e.source].x));
-      if (!src.length) return 0;
-      const sx = src.reduce((a, b) => a + Math.cos(b), 0), sy = src.reduce((a, b) => a + Math.sin(b), 0);
-      return Math.atan2(sy, sx);
-    };
-    place(hotCves, r, angleOf);
-    radius = r;
-  }
-  // Resolved/background CVEs share the first outer layer with the remaining
-  // components, interleaved evenly, so the graph stays compact and legible.
-  // Seat each affected component at the mean angle of the CVEs that affect it:
-  // a small spring system (CVEs are pulled toward their components and back).
-  if (hotCves.length && arranged.length && affectedRing > 0) {
-    const norm = (a: number) => { while (a > Math.PI) a -= Math.PI * 2; while (a < -Math.PI) a += Math.PI * 2; return a; };
-    const compAngle = new Map<string, number>();
-    arranged.forEach((c) => compAngle.set(c.id, Math.atan2(pos[c.id].y, pos[c.id].x)));
-    const cveAngle = new Map<string, number>();
-    hotCves.forEach((c) => cveAngle.set(c.id, Math.atan2(pos[c.id].y, pos[c.id].x)));
-    for (let pass = 0; pass < 80; pass++) {
-      // components move toward the circular mean of their CVEs (small step)
-      for (const c of arranged) {
-        const adj = graph.edges.filter((e) => e.source === c.id && cveAngle.has(e.target)).map((e) => cveAngle.get(e.target)!);
-        if (!adj.length) continue;
-        const sx = adj.reduce((a, b) => a + Math.cos(b), 0), sy = adj.reduce((a, b) => a + Math.sin(b), 0);
-        if (Math.hypot(sx, sy) < 0.05) continue;
-        const mean = Math.atan2(sy, sx);
-        compAngle.set(c.id, norm(compAngle.get(c.id)! + norm(mean - compAngle.get(c.id)!) * 0.25));
-      }
-      // CVEs move toward the mean of their affected components
-      for (const cv of hotCves) {
-        const adj = graph.edges.filter((e) => e.target === cv.id && compAngle.has(e.source)).map((e) => compAngle.get(e.source)!);
-        if (!adj.length) continue;
-        const sx = adj.reduce((a, b) => a + Math.cos(b), 0), sy = adj.reduce((a, b) => a + Math.sin(b), 0);
-        if (Math.hypot(sx, sy) < 0.05) continue;
-        const mean = Math.atan2(sy, sx);
-        cveAngle.set(cv.id, norm(cveAngle.get(cv.id)! + norm(mean - cveAngle.get(cv.id)!) * 0.25));
-      }
-    }
-    // keep ordering on each ring: sort by final angle to avoid crossings
-    const sortRing = <T extends GraphNode>(items: T[], ang: Map<string, number>, r: number, rad: number, cy: number) => {
-      const sorted = items.slice().sort((a, b) => ang.get(a.id)! - ang.get(b.id)!);
-      const step = (Math.PI * 2) / sorted.length;
-      sorted.forEach((node, i) => { const a = -Math.PI / 2 + i * step; pos[node.id] = { x: Math.cos(a) * rad, y: Math.sin(a) * rad * cy }; });
-      void r;
-    };
-    sortRing(arranged, compAngle, affectedRing, affectedRing, 0.86);
-    const cveR = Math.hypot(pos[hotCves[0].id].x, pos[hotCves[0].id].y / 0.86);
-    sortRing(hotCves, cveAngle, cveR, cveR, 0.86);
-  }
-  if (rest.length || coldCves.length) {
-    const total = rest.length + coldCves.length;
-    const outer: (GraphNode | null)[] = new Array(total).fill(null);
-    if (coldCves.length && total) {
-      for (let k = 0; k < coldCves.length; k++) outer[Math.min(total - 1, Math.floor((k + 0.5) * total / coldCves.length))] = coldCves[k];
-    }
-    let ri = 0;
-    for (let i = 0; i < total; i++) if (!outer[i]) outer[i] = rest[ri++] ?? null;
-    const list = outer.filter(Boolean) as GraphNode[];
-    radius = radius + (hotCves.length || arranged.length ? 88 : 60);
-    // Spread the background nodes evenly over as many rings as needed so the
-    // outermost ring is never left with a handful of orphans.
-    const rings: { r: number; cap: number }[] = [];
-    let r = radius;
-    while (rings.length < 9) {
-      const cap = Math.max(12, Math.floor((Math.PI * 2 * r) / 34));
-      rings.push({ r, cap });
-      if (rings.reduce((a, b) => a + b.cap, 0) >= list.length) break;
-      r += 84;
-    }
-    const totalCap = rings.reduce((a, b) => a + b.cap, 0);
-    let taken = 0;
-    rings.forEach((ring, i) => {
-      const remaining = list.length - taken;
-      const remainingCap = rings.slice(i).reduce((a, b) => a + b.cap, 0);
-      const n = i === rings.length - 1 ? remaining : Math.min(ring.cap, Math.ceil(remaining * (ring.cap / remainingCap)));
-      if (n > 0) place(list.slice(taken, taken + n), ring.r);
-      taken += n;
-      void totalCap;
-    });
-    radius = rings[rings.length - 1].r;
-  }
-  return pos;
-}
-
-export function GraphView({ graph, projectId }: { graph: Graph | null; projectId: string }) {
-  const { t } = useI18n();
-  const [scale, setScale] = useState(1);
-  const [tx, setTx] = useState(0);
-  const [ty, setTy] = useState(0);
-  const [hover, setHover] = useState<{ node: GraphNode; x: number; y: number } | null>(null);
-  const [selected, setSelected] = useState<string | null>(null);
-  const [onlyRisky, setOnlyRisky] = useState(false);
-  const drag = useRef<{ x: number; y: number; tx: number; ty: number } | null>(null);
-  const wrapRef = useRef<HTMLDivElement>(null);
-  const [size, setSize] = useState({ w: 900, h: 560 });
-
+function useThemeTick(): number {
+  const [tick, setTick] = useState(0);
   useEffect(() => {
-    const el = wrapRef.current; if (!el) return;
-    const ro = new ResizeObserver(() => setSize({ w: el.clientWidth, h: 560 }));
-    ro.observe(el); return () => ro.disconnect();
+    const el = document.documentElement;
+    const obs = new MutationObserver(() => setTick((t) => t + 1));
+    obs.observe(el, { attributes: true, attributeFilter: ["data-theme"] });
+    return () => obs.disconnect();
+  }, []);
+  return tick;
+}
+
+export function GraphView({ graph, projectId, stats }: { graph: ApiGraph | null; projectId: string; stats?: GraphStats }) {
+  const { t } = useI18n();
+  const [q, setQ] = useQueryState();
+  const themeTick = useThemeTick();
+
+  // Stable query patcher: sigma's effect and event handlers must not re-bind
+  // when the URL changes (setQ identity follows the route).
+  const setQRef = useRef(setQ);
+  setQRef.current = setQ;
+  const patchQuery = useCallback((patch: Record<string, string | undefined>) => setQRef.current(patch), []);
+
+  // ── URL state: filters + selection + ego radius ────────────────────────────
+  const filters = useMemo(() => parseFilters(q), [q]);
+  const selected = q.gsel ?? null;
+  const hop = q.ghop === "1" ? 1 : q.ghop === "2" ? 2 : 0;
+  const setFilters = useCallback(
+    (patch: Partial<GraphFilterState>) => {
+      const next = { ...filters, ...patch };
+      if (next.severities.length === 4) next.severities = []; // all four = no restriction
+      patchQuery(filtersToQuery(next));
+    },
+    [filters, patchQuery],
+  );
+  const resetFilters = useCallback(
+    () => patchQuery({ gv: undefined, gsev: undefined, gkev: undefined, gfix: undefined, gout: undefined, gdep: undefined, geco: undefined }),
+    [patchQuery],
+  );
+
+  // ── Model (CVE overlay, adjacency, importance) ─────────────────────────────
+  const model = useMemo(() => (graph ? buildGraphModel(graph) : null), [graph]);
+  const importance = useMemo(() => {
+    const m = new Map<string, number>();
+    if (model) {
+      if (model.project) m.set(model.project.id, 1);
+      for (const c of model.components) {
+        m.set(
+          c.id,
+          importanceScore({
+            severity: c.severity,
+            kev: c.kevCount > 0,
+            direct: c.direct,
+            outdated: c.outdated,
+            degree: c.degree,
+            vulnCount: c.vulnCount,
+            fixAvailable: c.advisories.some((a) => a.fixAvailable),
+          }),
+        );
+      }
+    }
+    return m;
+  }, [model]);
+
+  const visible = useMemo(() => {
+    if (!model) return new Set<string>();
+    return visibleComponents(model, filters, {
+      ego: selected && hop > 0 && model.byId.has(selected) ? { id: selected, hops: hop } : undefined,
+    });
+  }, [model, filters, selected, hop]);
+
+  const sevCounts = useMemo(() => {
+    const m: Record<string, number> = { critical: 0, high: 0, medium: 0, low: 0 };
+    for (const c of model?.components ?? []) if (c.vulnCount > 0 && c.severity) m[c.severity] = (m[c.severity] ?? 0) + 1;
+    return m;
+  }, [model]);
+  const kevCount = (model?.components ?? []).filter((c) => c.kevCount > 0).length;
+  const fixCount = (model?.components ?? []).filter((c) => c.advisories.some((a) => a.fixAvailable)).length;
+  const outdatedCount = (model?.components ?? []).filter((c) => c.outdated).length;
+  const affectedCount = stats?.affected ?? (model?.components ?? []).filter((c) => c.vulnCount > 0).length;
+
+  // ── Graphology graph (data + deterministic layout) ─────────────────────────
+  const gGraph = useMemo(() => {
+    if (!model) return null;
+    const g = new Graph({ multi: true, type: "directed" });
+    if (model.project) {
+      g.addNode(model.project.id, { kind: "project", size: sizeForImportance(1, true), label: model.project.name });
+    }
+    for (const c of model.components) {
+      g.addNode(c.id, { kind: "component", size: sizeForImportance(importance.get(c.id) ?? 0) });
+    }
+    for (const e of model.edges) {
+      if (!g.hasNode(e.source) || !g.hasNode(e.target)) continue;
+      const key = `${e.kind}:${e.source}:${e.target}`;
+      if (g.hasEdge(key)) continue;
+      g.addEdgeWithKey(key, e.source, e.target, { kind: e.kind });
+    }
+    deterministicLayout(g);
+    return g;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [model]);
+
+  // ── Refs the reducers/label layer read (kept out of React state) ───────────
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const sigmaRef = useRef<Sigma | null>(null);
+  const visibleRef = useRef<Set<string>>(visible);
+  const selectedRef = useRef<string | null>(selected);
+  const hoveredRef = useRef<string | null>(null);
+  const bandRef = useRef<LodBand>("near");
+  const zoomRef = useRef(1);
+  const modelRef = useRef<GraphModel | null>(model);
+  const importanceRef = useRef(importance);
+  const hiliteRef = useRef<Set<string> | null>(null);
+  const mouseRef = useRef<{ x: number; y: number } | null>(null);
+  const drawLabelsRef = useRef<(() => void) | null>(null);
+  const refitCanvasRef = useRef<(() => void) | null>(null);
+  const [zoomPct, setZoomPct] = useState(100);
+  const [hoverId, setHoverId] = useState<string | null>(null);
+  const [ready, setReady] = useState(false);
+
+  visibleRef.current = visible;
+  selectedRef.current = selected;
+  modelRef.current = model;
+  importanceRef.current = importance;
+
+  const hiliteFor = useCallback((id: string | null): Set<string> | null => {
+    const m = modelRef.current;
+    if (!m || !id) return null;
+    const set = new Set<string>([id]);
+    if (m.project && id === m.project.id) {
+      for (const e of m.edges) if (e.kind === "direct") set.add(e.target);
+      return set;
+    }
+    for (const nb of m.adjacency.get(id) ?? []) set.add(nb);
+    return set;
   }, []);
 
-  const pos = useMemo(() => (graph ? layout(graph) : {}), [graph]);
-  const byId = useMemo(() => new Map((graph?.nodes ?? []).map((n) => [n.id, n])), [graph]);
-
-  // Fit the visible graph in view (when "Affected only" is on, ignore the hidden
-  // background components so the risky part can actually be read).
+  // ── Container resize ───────────────────────────────────────────────────────
   useEffect(() => {
-    if (!graph || graph.nodes.length === 0) return;
-    const visible = graph.nodes
-      .filter((n) => !(onlyRisky && (n.type === "project" || (n.type === "component" && !(n.data.open_findings > 0)))))
-      .map((n) => pos[n.id]).filter(Boolean) as Pos[];
-    const use = visible.length ? visible : (Object.values(pos) as Pos[]);
-    const xs = use.map((p) => p.x), ys = use.map((p) => p.y);
-    const w = Math.max(1, Math.max(...xs) - Math.min(...xs)), h = Math.max(1, Math.max(...ys) - Math.min(...ys));
-    const s = Math.min(1.25, Math.max(0.18, Math.min((size.w - 180) / w, (size.h - 110) / h)));
-    setScale(s); setTx(-((Math.max(...xs) + Math.min(...xs)) / 2)); setTy(-((Math.max(...ys) + Math.min(...ys)) / 2));
-  }, [graph, pos, size.w, size.h, onlyRisky]);
+    const el = wrapRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => {
+      refitCanvasRef.current?.();
+      sigmaRef.current?.resize();
+      drawLabelsRef.current?.();
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
-  if (!graph) return <div className="graph-wrap" style={{ height: 560 }}><div className="loading-page"><Skeleton h={20} w="30%" /><Skeleton h={300} /></div></div>;
-  if (graph.nodes.length === 0) return <div className="paper"><Empty title={t("gv.noDataTitle")}>{t("gv.noDataBody")}</Empty></div>;
+  // ── Sigma lifecycle ────────────────────────────────────────────────────────
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el || !gGraph || !model) return;
+    const colors = resolveGraphColors();
+    const projectIdKey = model.project?.id ?? "__none__";
 
-  const zoom = (f: number) => setScale((s) => Math.min(4, Math.max(0.08, s * f)));
-  const fit = () => {
-    const visible = graph.nodes
-      .filter((n) => !(onlyRisky && (n.type === "project" || (n.type === "component" && !(n.data.open_findings > 0)))))
-      .map((n) => pos[n.id]).filter(Boolean) as Pos[];
-    const use = visible.length ? visible : (Object.values(pos) as Pos[]);
-    const xs = use.map((p) => p.x), ys = use.map((p) => p.y);
-    const w = Math.max(1, Math.max(...xs) - Math.min(...xs)), h = Math.max(1, Math.max(...ys) - Math.min(...ys));
-    const s = Math.min(1.25, Math.max(0.18, Math.min((size.w - 180) / w, (size.h - 110) / h)));
-    setScale(s); setTx(-((Math.max(...xs) + Math.min(...xs)) / 2)); setTy(-((Math.max(...ys) + Math.min(...ys)) / 2));
-  };
-
-  const comps = graph.nodes.filter((n) => n.type === "component");
-  const cves = graph.nodes.filter((n) => n.type === "cve");
-  const risky = comps.filter((n) => n.data.open_findings > 0);
-  const direct = comps.filter((n) => n.data.direct);
-  // Labels are counter-scaled so they stay legible at every zoom level. Affected
-  // components are labelled on the inside of their ring, CVEs on the outside,
-  // with the text anchored away from the node — the two label sets never collide.
-  // Neighbouring labels alternate a few pixels vertically so long names don't touch.
-  const labelScale = 1 / Math.max(scale, 0.05);
-  const labelDy = (r: number, side: number) => ((r * scale + (side > 0 ? 11 : 5)) * side) / scale;
-  const radiusOf = (n: GraphNode) => (n.type === "project" ? RADIUS.project : n.type === "cve" ? RADIUS.cve : Math.min(14, 5 + Math.sqrt(Number(n.data.open_findings ?? 0)) * 3 + (n.data.direct ? 1.5 : 0)));
-  const labelRow = new Map<string, number>();
-  {
-    // Label lanes with decluttering. Labels are counter-scaled (constant on
-    // screen), so in graph units they grow as you zoom out — fixed rows would
-    // collide. Walk the nodes in ring order; each label gets the first lane
-    // (default, below, above, further below, further above) whose parked label
-    // overlaps neither horizontally nor vertically. A label that fits nowhere
-    // is hidden (NaN) — its diamond stays, the name shows on hover/selection.
-    const rowGap = 13; // screen px: 10px font + breathing room
-    const laneOffsets = [0, rowGap, -rowGap, 2 * rowGap, -2 * rowGap];
-    const textOf = (n: GraphNode) => {
-      const raw = n.type === "project" ? String(n.data.label ?? "") : n.type === "cve" ? String(n.data.vuln_id ?? n.data.label ?? "") : String(n.data.name ?? n.data.label ?? "").split("\n")[0];
-      return raw.length > 21 ? raw.slice(0, 20) + "…" : raw;
-    };
-    const markRows = (arr: GraphNode[]) => {
-      const lanes = laneOffsets.map(() => ({ side: 0, x0: 0, x1: 0, y0: 0, y1: 0 }));
-      const sorted = arr.slice().sort((a, b) => {
-        const pa = pos[a.id], pb = pos[b.id];
-        return Math.atan2(pa?.y ?? 0, pa?.x ?? 0) - Math.atan2(pb?.y ?? 0, pb?.x ?? 0);
-      });
-      for (const n of sorted) {
-        const p = pos[n.id];
-        if (!p) { labelRow.set(n.id, 3); continue; }
-        const r = radiusOf(n);
-        const shown = textOf(n);
-        const dir = p.x >= 0 ? 1 : -1;
-        const inner = n.type === "component" && n.data.open_findings > 0;
-        const dxg = ((inner ? -dir : dir) * (r * scale + (n.type === "cve" ? 5 : 7))) / scale;
-        const w = shown.length * (n.type === "cve" ? 6.2 : 6.6) * labelScale;
-        const side = inner ? -dir : dir;
-        const x0 = side > 0 ? p.x + dxg : p.x + dxg - w;
-        const x1 = x0 + w;
-        const glyphH = 13 * labelScale;
-        let k = -1;
-        let placed: { x0: number; x1: number; y0: number; y1: number } | null = null;
-        for (let i = 0; i < lanes.length; i++) {
-          const l = lanes[i];
-          if (l.side !== 0 && l.side !== side) continue;
-          const row = 3 + laneOffsets[i];
-          const yMid = p.y + row / scale;
-          const cand = { x0, x1, y0: yMid - glyphH, y1: yMid + 2 };
-          const clash = l.side !== 0 && x0 < l.x1 - 2 && l.x0 < x1 - 2 && cand.y0 < l.y1 - 1 && l.y0 < cand.y1 - 1;
-          if (!clash) { k = i; placed = cand; break; }
-        }
-        if (k < 0) { labelRow.set(n.id, NaN); continue; } // declutter: hide, hover shows it
-        labelRow.set(n.id, 3 + laneOffsets[k]);
-        lanes[k] = { side, x0: placed!.x0, x1: placed!.x1, y0: placed!.y0, y1: placed!.y1 };
+    const reduceNode = (key: string) => {
+      const vis = visibleRef.current;
+      if (key === projectIdKey) {
+        return { hidden: vis.size === 0, type: "circle", color: colors.ink, size: sizeForImportance(1, true), zIndex: 4, forceLabel: false };
       }
+      const c = model.byId.get(key);
+      if (!c) return { hidden: true };
+      const focused = selectedRef.current === key || hoveredRef.current === key;
+      const score = importanceRef.current.get(key) ?? 0;
+      const fill = fillFor(c, colors);
+      const dim = hiliteRef.current ? !hiliteRef.current.has(key) : false;
+      return {
+        hidden: !vis.has(key),
+        type: "border",
+        color: dim ? withAlpha(fill, 0.25) : fill,
+        borderColor: dim ? withAlpha(ecoColor(c.ecosystem), 0.25) : ecoColor(c.ecosystem),
+        size: sizeForImportance(score),
+        zIndex: focused ? 4 : c.vulnCount > 0 ? 2 : 1,
+        forceLabel: focused,
+        highlighted: focused,
+      };
     };
-    markRows(risky);
-    markRows(cves);
-  }
-  // draw order: edges, then more important nodes last
-  const nodes = [...comps, ...cves, ...graph.nodes.filter((n) => n.type === "project")];
-  const connectedTo = (id: string) => new Set(graph.edges.filter((e) => e.source === id || e.target === id).flatMap((e) => [e.source, e.target]));
-  const hilite = selected ? connectedTo(selected) : null;
+    const reduceEdge = (key: string) => {
+      const [s, tgt] = gGraph.extremities(key);
+      const vis = visibleRef.current;
+      const endpointsVisible = (s === projectIdKey || vis.has(s)) && (tgt === projectIdKey || vis.has(tgt));
+      const kind = gGraph.getEdgeAttribute(key, "kind") as string;
+      const dim = hiliteRef.current ? !(hiliteRef.current.has(s) && hiliteRef.current.has(tgt)) : false;
+      const base = kind === "direct" ? withAlpha(colors.ink4, 0.55) : withAlpha(colors.ink4, 0.3);
+      return {
+        hidden: !endpointsVisible,
+        color: dim ? withAlpha(colors.ink4, 0.07) : base,
+        size: kind === "direct" ? 1.2 : 0.8,
+        zIndex: dim ? 0 : 1,
+      };
+    };
 
-  const onNodeClick = (n: GraphNode) => {
-    if (n.type === "component") navigate(`/assets/${projectId}/components/${n.id.slice(5)}`);
-    else if (n.type === "cve") navigate(`/cves/${encodeURIComponent(String(n.data.vuln_id ?? n.data.label))}`);
-    else navigate(`/assets/${projectId}`);
+    const sigma = new Sigma(gGraph, el, {
+      allowInvalidContainer: true,
+      nodeProgramClasses: { border: NodeBorderProgram },
+      defaultNodeType: "circle",
+      renderLabels: false, // labels come from our collision-checked layer
+      renderEdgeLabels: false,
+      hideEdgesOnMove: true,
+      itemSizesReference: "positions",
+      minCameraRatio: 0.06,
+      maxCameraRatio: 25,
+      doubleClickZoomingDuration: 0, // double-click opens the node instead
+      zIndex: true,
+      nodeReducer: reduceNode,
+      edgeReducer: reduceEdge,
+    });
+    sigmaRef.current = sigma;
+
+    // Dedicated label canvas (pointer-events: none — picking stays with sigma).
+    const canvas = document.createElement("canvas");
+    canvas.className = "gv-labels";
+    el.appendChild(canvas);
+
+    const fitCanvas = () => {
+      const dpr = window.devicePixelRatio || 1;
+      const w = el.clientWidth || 1;
+      const h = el.clientHeight || 560;
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+      canvas.style.width = `${w}px`;
+      canvas.style.height = `${h}px`;
+    };
+    fitCanvas();
+    refitCanvasRef.current = fitCanvas;
+
+    // Camera: zoom % display + LOD band + label redraw (debounced while moving).
+    let movingTimer: number | undefined;
+    const camera = sigma.getCamera();
+    const onCamera = (state: { ratio: number }) => {
+      const zoom = 1 / Math.max(state.ratio, 1e-6);
+      zoomRef.current = zoom;
+      setZoomPct((prev) => {
+        const next = Math.round(zoom * 100);
+        return next === prev ? prev : next;
+      });
+      const band = lodBand(zoom);
+      const bandChanged = band !== bandRef.current;
+      bandRef.current = band;
+      // While moving: clear labels, redraw shortly after the movement settles.
+      const ctx = canvas.getContext("2d");
+      if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (movingTimer) window.clearTimeout(movingTimer);
+      movingTimer = window.setTimeout(() => {
+        movingTimer = undefined;
+        drawLabelsRef.current?.();
+        if (bandChanged) sigma.refresh();
+      }, 110);
+      setHoverId(null);
+    };
+    const offCamera = () => camera.off("updated", onCamera);
+
+    // Pointer tracking for the tooltip.
+    const onMove = (e: MouseEvent) => {
+      const rect = el.getBoundingClientRect();
+      mouseRef.current = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+    };
+    const onLeave = () => {
+      mouseRef.current = null;
+    };
+    el.addEventListener("mousemove", onMove);
+    el.addEventListener("mouseleave", onLeave);
+
+    // Label layer draws after every render, unless the camera is moving.
+    const drawLabels = () => {
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      const w = el.clientWidth || 1;
+      const h = el.clientHeight || 560;
+      const dpr = window.devicePixelRatio || 1;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+      const m = modelRef.current;
+      if (!m || movingTimer !== undefined) return;
+      drawLabelLayer(
+        ctx,
+        sigma,
+        {
+          band: bandRef.current,
+          selected: selectedRef.current,
+          hovered: hoveredRef.current,
+          importance: importanceRef.current,
+          visible: visibleRef.current,
+          model: m,
+        },
+        { w, h, colors },
+      );
+    };
+    drawLabelsRef.current = drawLabels;
+    const onAfterRender = () => {
+      if (movingTimer === undefined) drawLabels();
+    };
+    sigma.on("afterRender", onAfterRender);
+
+    // Interactions: click selects, double-click opens, hover highlights.
+    sigma.on("enterNode", ({ node }) => {
+      hoveredRef.current = node;
+      hiliteRef.current = hiliteFor(node);
+      setHoverId(node);
+      sigma.refresh();
+    });
+    sigma.on("leaveNode", () => {
+      hoveredRef.current = null;
+      hiliteRef.current = selectedRef.current ? hiliteFor(selectedRef.current) : null;
+      setHoverId(null);
+      sigma.refresh();
+    });
+    sigma.on("clickNode", ({ node }) => {
+      if (selectedRef.current === node) patchQuery({ gsel: undefined, ghop: undefined });
+      else patchQuery({ gsel: node, ghop: undefined });
+    });
+    sigma.on("clickStage", () => {
+      if (selectedRef.current) patchQuery({ gsel: undefined, ghop: undefined });
+    });
+    sigma.on("doubleClickNode", ({ node }) => {
+      if (node === projectIdKey) navigate(`/assets/${projectId}`);
+      else if (node.startsWith("comp:")) navigate(`/assets/${projectId}/components/${node.slice(5)}`);
+    });
+
+    setReady(true);
+    return () => {
+      setReady(false);
+      offCamera();
+      if (movingTimer) window.clearTimeout(movingTimer);
+      sigma.kill();
+      canvas.remove();
+      sigmaRef.current = null;
+      drawLabelsRef.current = null;
+      refitCanvasRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [gGraph, themeTick, projectId, hiliteFor, patchQuery]);
+
+  // Keep reducer inputs + highlight in sync with selection changes.
+  useEffect(() => {
+    hiliteRef.current = selected ? hiliteFor(selected) : null;
+    sigmaRef.current?.refresh();
+  }, [selected, hiliteFor]);
+
+  // ── Fit: dense-cluster bounds of the *visible* graph ───────────────────────
+  const fit = useCallback(
+    (animate = true) => {
+      const sigma = sigmaRef.current;
+      const g = gGraph;
+      const m = modelRef.current;
+      if (!sigma || !g || !m) return;
+      const pos: Record<string, { x: number; y: number }> = {};
+      const projId = m.project?.id;
+      if (projId && g.hasNode(projId)) {
+        pos[projId] = { x: g.getNodeAttribute(projId, "x"), y: g.getNodeAttribute(projId, "y") };
+      }
+      for (const key of visibleRef.current) {
+        if (!g.hasNode(key)) continue;
+        pos[key] = { x: g.getNodeAttribute(key, "x"), y: g.getNodeAttribute(key, "y") };
+      }
+      if (Object.keys(pos).length < 2) return;
+      const b = denseBounds(pos, { padding: 1.12 });
+      // Replicate sigma's createNormalizationFunction (graph extent → [0,1]²,
+      // aspect-preserving) so the dense bounds can be targeted in camera space.
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      g.forEachNode((key) => {
+        const x = g.getNodeAttribute(key, "x") as number;
+        const y = g.getNodeAttribute(key, "y") as number;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      });
+      const normRatio = Math.max(maxX - minX, maxY - minY) || 1;
+      const dX = (maxX + minX) / 2;
+      const dY = (maxY + minY) / 2;
+      const norm = (p: { x: number; y: number }) => ({ x: 0.5 + (p.x - dX) / normRatio, y: 0.5 + (p.y - dY) / normRatio });
+      const c0 = norm({ x: b.x[0], y: b.y[0] });
+      const c1 = norm({ x: b.x[1], y: b.y[1] });
+      const bx0 = Math.min(c0.x, c1.x);
+      const bx1 = Math.max(c0.x, c1.x);
+      const by0 = Math.min(c0.y, c1.y);
+      const by1 = Math.max(c0.y, c1.y);
+      const { width, height } = sigma.getDimensions();
+      const pad = sigma.getStagePadding();
+      const smallest = Math.max(1, Math.min(width, height) - 2 * pad);
+      const availW = Math.max(1, width - 2 * pad);
+      const availH = Math.max(1, height - 2 * pad);
+      const gd = sigma.getGraphDimensions();
+      const vr = height / Math.max(1, width);
+      const gr = gd.height / Math.max(1e-9, gd.width);
+      const corr = (vr < 1 && gr > 1) || (vr > 1 && gr < 1) ? 1 : Math.min(Math.max(gr, 1 / gr), Math.max(1 / vr, vr));
+      const bw = Math.max(1e-6, bx1 - bx0);
+      const bh = Math.max(1e-6, by1 - by0);
+      const ratio = Math.min(25, Math.max(0.06, Math.max((smallest * corr * bw) / availW, (smallest * corr * bh) / availH)));
+      void sigma.getCamera().animate({ x: (bx0 + bx1) / 2, y: (by0 + by1) / 2, ratio }, { duration: animate ? 240 : 0 });
+    },
+    [gGraph],
+  );
+
+  // Refit whenever the visible set changes (progressive disclosure stays framed).
+  const fitKey = `${filters.view}|${filters.severities.join(",")}|${filters.kev}|${filters.fix}|${filters.outdated}|${filters.dep}|${filters.ecos.join(",")}|${selected}|${hop}|${ready}`;
+  useEffect(() => {
+    if (ready) fit(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fitKey]);
+
+  const zoomBy = (factor: number) => {
+    const sigma = sigmaRef.current;
+    if (!sigma) return;
+    const cam = sigma.getCamera();
+    if (factor > 1) void cam.animatedZoom({ factor, duration: 160 });
+    else void cam.animatedUnzoom({ factor: 1 / factor, duration: 160 });
   };
+
+  // ── Render ─────────────────────────────────────────────────────────────────
+  if (!graph) {
+    return (
+      <div className="graph-wrap" style={{ height: 560 }}>
+        <div className="loading-page">
+          <Skeleton h={20} w="30%" />
+          <Skeleton h={300} />
+        </div>
+      </div>
+    );
+  }
+  if (!model || model.components.length === 0) {
+    return (
+      <div className="paper">
+        <Empty title={t("gv.noDataTitle")}>{t("gv.noDataBody")}</Empty>
+      </div>
+    );
+  }
+
+  const comps = model.components;
+  const nTotal = stats?.components ?? comps.length;
+  const nDirect = stats?.direct ?? comps.filter((c) => c.direct).length;
+  const nAdvisories = model.totalAdvisories;
+  const selComponent = selected && selected.startsWith("comp:") ? model.byId.get(selected) : undefined;
+  const selIsProject = !!model.project && selected === model.project.id;
+  const mostExposed = comps
+    .filter((c) => c.vulnCount > 0)
+    .sort((a, b) => severityRank(b.severity) - severityRank(a.severity) || b.vulnCount - a.vulnCount || a.name.localeCompare(b.name))
+    .slice(0, 4);
 
   return (
     <div>
-      <div className="row gap-20 wrap" style={{ marginBottom: 12, fontSize: 12.5, color: "var(--ink-3)" }}>
-        {cves.length > 0 ? (
-          <span className="seg" role="group" aria-label={t("gv.filterAria")}>
-            <button className={!onlyRisky ? "on" : ""} onClick={() => setOnlyRisky(false)}>{t("gv.everything")}</button>
-            <button className={onlyRisky ? "on" : ""} onClick={() => { setOnlyRisky(true); setSelected(null); }}>{t("gv.affectedOnly")}</button>
-          </span>
-        ) : null}
-        <span><b style={{ color: "var(--ink)" }}>{comps.length}</b> {t("gv.componentsWord", { d: direct.length })}</span>
-        <span><b style={{ color: "var(--ink)" }}>{cves.length}</b> {t("gv.vulnsWord")}</span>
-        <span><b className="red">{risky.length}</b> {t("gv.riskyWord")}</span>
+      {/* Toolbar row 1: view + counts + zoom */}
+      <div className="row gap-20 wrap" style={{ marginBottom: 8, fontSize: 12.5, color: "var(--ink-3)" }}>
+        <Segmented
+          value={filters.view}
+          onChange={(v) => setFilters({ view: v })}
+          options={[
+            { value: "affected", label: t("gv.affectedOnly") },
+            { value: "all", label: t("gv.everything") },
+          ]}
+        />
+        <span>
+          <b style={{ color: "var(--ink)" }}>{visible.size}</b> {t("gv.showingOf", { x: visible.size, y: nTotal })}
+        </span>
+        <span>
+          <b style={{ color: "var(--ink)" }}>{nTotal}</b> {t("gv.componentsWord", { d: nDirect })}
+        </span>
+        <span>
+          <b style={{ color: "var(--ink)" }}>{nAdvisories}</b> {t("gv.vulnsWord")}
+        </span>
+        <span>
+          <b className="red">{affectedCount}</b> {t("gv.riskyWord")}
+        </span>
         <span className="grow" />
         <span className="row gap-6">
-          <Button size="xs" icon={<Minus />} onClick={() => zoom(0.8)} aria-label={t("gv.zoomOut")} />
-          <span className="mono" style={{ width: 40, textAlign: "center" }}>{Math.round(scale * 100)}%</span>
-          <Button size="xs" icon={<Plus />} onClick={() => zoom(1.25)} aria-label={t("gv.zoomIn")} />
-          <Button size="xs" icon={<Maximize2 />} onClick={fit}>{t("gv.fit")}</Button>
+          <Button size="xs" icon={<Minus />} onClick={() => zoomBy(0.8)} aria-label={t("gv.zoomOut")} />
+          <span className="mono" style={{ width: 42, textAlign: "center" }}>{zoomPct}%</span>
+          <Button size="xs" icon={<Plus />} onClick={() => zoomBy(1.25)} aria-label={t("gv.zoomIn")} />
+          <Button size="xs" icon={<Maximize2 />} onClick={() => fit(true)}>{t("gv.fit")}</Button>
         </span>
       </div>
-      <div className="graph-wrap" ref={wrapRef}
-        onWheel={(e) => { if (e.ctrlKey || e.metaKey) { e.preventDefault(); zoom(e.deltaY < 0 ? 1.12 : 0.89); } }}
-        onMouseMove={(e) => {
-          if (drag.current) { setTx(drag.current.tx + (e.clientX - drag.current.x) / scale); setTy(drag.current.ty + (e.clientY - drag.current.y) / scale); }
-        }}
-        onMouseDown={(e) => { drag.current = { x: e.clientX, y: e.clientY, tx, ty }; }}
-        onMouseUp={() => { drag.current = null; }}
-        onMouseLeave={() => { drag.current = null; setHover(null); }}
-      >
-        <svg viewBox={`${-size.w / 2} ${-size.h / 2} ${size.w} ${size.h}`} role="img" aria-label={t("gv.svgAria")}>
-          <g transform={`scale(${scale}) translate(${tx}, ${ty})`}>
-            {graph.edges.map((e) => {
-              const a = pos[e.source], b = pos[e.target];
-              if (!a || !b) return null;
-              if (onlyRisky && byId.get(e.target)?.type === "component" && !(byId.get(e.target)?.data.open_findings)) return null;
-              const dim = hilite && !(hilite.has(e.source) && hilite.has(e.target));
-              const src = byId.get(e.source);
-              const stroke = e.kind === "vulnerability" ? (src?.type === "component" ? "var(--red)" : "var(--ink-4)") : e.kind === "direct" ? "var(--ink-3)" : "var(--ink-4)";
-              return <line key={e.id} x1={a.x} y1={a.y} x2={b.x} y2={b.y} stroke={stroke} strokeWidth={e.kind === "vulnerability" ? 1 : e.kind === "direct" ? 0.9 : 0.6} opacity={dim ? 0.06 : e.kind === "dependency" ? 0.28 : 0.7} />;
-            })}
-            {nodes.map((n) => {
-              const p = pos[n.id]; if (!p) return null;
-              if (onlyRisky && n.type === "component" && !n.data.open_findings) return null;
-              const r = radiusOf(n);
-              const dim = hilite && !hilite.has(n.id);
-              const isSel = selected === n.id;
-              const label = n.type === "project" ? String(n.data.label ?? "") : n.type === "cve" ? String(n.data.vuln_id ?? n.data.label ?? "") : String(n.data.name ?? n.data.label ?? "").split("\n")[0];
-              return (
-                <g key={n.id} transform={`translate(${p.x}, ${p.y})`} opacity={dim ? 0.15 : 1} style={{ cursor: "pointer" }}
-                  onMouseEnter={(e) => { const rect = wrapRef.current!.getBoundingClientRect(); setHover({ node: n, x: e.clientX - rect.left, y: e.clientY - rect.top }); }}
-                  onMouseLeave={() => setHover(null)}
-                  onClick={(e) => { e.stopPropagation(); if (selected === n.id) { setSelected(null); } else { setSelected(n.id); } }}
-                  onDoubleClick={(e) => { e.stopPropagation(); onNodeClick(n); }}>
-                  {n.type === "project" ? (
-                    <>
-                      <circle r={r} fill="var(--surface)" stroke="var(--ink)" strokeWidth={2} />
-                      <text textAnchor="middle" dy="4" style={{ fontSize: 13, fontWeight: 800, fill: "var(--ink)", fontFamily: "var(--font-sans)" }}>O</text>
-                      <text textAnchor="middle" transform={`translate(0 ${labelDy(r, 1)}) scale(${labelScale})`} style={{ fontSize: 11, fontWeight: 650, fill: "var(--ink)", fontFamily: "var(--font-sans)", pointerEvents: "none" }}>{label.slice(0, 28)}</text>
-                    </>
-                  ) : (
-                    <>
-                      {isSel ? <circle r={r + 5} fill="none" stroke="var(--ink)" strokeWidth={1.2} strokeDasharray="2 2" /> : null}
-                      {n.type === "cve" ? (
-                        <rect x={-r} y={-r} width={r * 2} height={r * 2} transform="rotate(45)" fill="none" stroke={colorFor(n)} strokeWidth={1.8} />
-                      ) : (
-                        <circle r={r} fill={colorFor(n)} stroke={n.data.open_findings > 0 ? "var(--red)" : "var(--surface)"} strokeWidth={n.data.is_container ? 2 : 1} />
-                      )}
-                      {(() => {
-                        const show = isSel || n.data.open_findings > 0 || n.type === "cve" || (n.type === "component" && scale > 0.9 && comps.length <= 90);
-                        if (!show) return null;
-                        const dir = p.x >= 0 ? 1 : -1;
-                        const inner = n.type === "component" && n.data.open_findings > 0;
-                        const dx = (inner ? -dir : dir) * (r * scale + (n.type === "cve" ? 5 : 7));
-                        const anchor = inner ? (dir > 0 ? "end" : "start") : (dir > 0 ? "start" : "end");
-                        const maxLen = 21;
-                        const shown = label.length > maxLen ? label.slice(0, maxLen - 1) + "…" : label;
-                        const laneRow = labelRow.get(n.id);
-                        if (!isSel && (laneRow == null || Number.isNaN(laneRow))) return null; // decluttered — hover/selection shows the name
-                        const row = isSel ? 3 : laneRow!;
-                        return (
-                          <text textAnchor={anchor} transform={`translate(${(dx / scale).toFixed(1)} ${(row / scale).toFixed(1)}) scale(${labelScale})`} style={{ fontSize: n.type === "cve" ? 10 : 10.5, fill: n.data.open_findings > 0 || n.type === "cve" || isSel ? "var(--ink)" : "var(--ink-2)", fontFamily: n.type === "cve" ? "var(--font-mono)" : "var(--font-sans)", fontWeight: n.type === "cve" ? 550 : n.data.open_findings > 0 ? 620 : 450, pointerEvents: "none", paintOrder: "stroke", stroke: "var(--surface)", strokeWidth: 3.6, strokeLinejoin: "round" }}>{shown}</text>
-                        );
-                      })()}
-                      {n.type === "cve" && n.data.kev ? <circle cx={r * 0.75} cy={-r * 0.75} r={2.6} fill="var(--red)" stroke="var(--surface)" strokeWidth={1} /> : null}
-                    </>
-                  )}
-                </g>
-              );
-            })}
-          </g>
-        </svg>
-        {hover ? (
-          <div className="graph-tip" style={{ left: Math.min(hover.x + 14, size.w - 290), top: Math.max(8, hover.y - 10) }}>
-            {hover.node.type === "project" ? <b>{String(hover.node.data.label)}</b> : hover.node.type === "cve" ? <><b className="mono">{String(hover.node.data.vuln_id ?? hover.node.data.label)}</b> · {String(hover.node.data.severity ?? "")} {hover.node.data.score != null ? `· CVSS ${Number(hover.node.data.score).toFixed(1)}` : ""}{hover.node.data.kev ? " · KEV" : ""}<div style={{ opacity: 0.75, marginTop: 2 }}>{hover.node.data.fix_available ? t("gv.fixAvailable") : t("gv.noFixRecorded")}</div></> : (
-              <><b className="mono">{String(hover.node.data.name)}</b> <span style={{ opacity: 0.75 }}>{String(hover.node.data.version ?? "")}</span>
-                <div style={{ opacity: 0.8, marginTop: 2 }}>{String(hover.node.data.ecosystem ?? "")}{hover.node.data.purl ? ` · ${hover.node.data.purl}` : ""}</div>
-                <div style={{ marginTop: 2 }}>{Number(hover.node.data.open_findings ?? 0) > 0 ? t("gv.openFindings", { n: hover.node.data.open_findings, s: hover.node.data.severity }) : t("gv.noOpenFindings")}{hover.node.data.outdated ? ` · ${t("gv.available", { v: hover.node.data.latest })}` : ""}</div>
-                <div style={{ opacity: 0.6, marginTop: 3 }}>{hover.node.data.direct ? t("gv.directDep") : t("gv.transitiveDep")} · {t("gv.clickHint")}</div>
-              </>
-            )}
+
+      {/* Toolbar row 2: faceted filter chips */}
+      <div className="gv-filters" style={{ marginBottom: 10 }}>
+        <span className="gv-flabel">{t("gv.sevFilter")}</span>
+        {(["critical", "high", "medium", "low"] as const).map((s) => (
+          <button
+            key={s}
+            className={`gv-chip sev-${s}${filters.severities.includes(s) ? " on" : ""}`}
+            onClick={() => setFilters({ severities: filters.severities.includes(s) ? filters.severities.filter((x) => x !== s) : [...filters.severities, s] })}
+            aria-pressed={filters.severities.includes(s)}
+          >
+            {t(`sev.${s}`)}
+            <span className="n">{sevCounts[s]}</span>
+          </button>
+        ))}
+        <button className={`gv-chip${filters.kev ? " on" : ""}`} onClick={() => setFilters({ kev: !filters.kev })} aria-pressed={filters.kev}>
+          KEV<span className="n">{kevCount}</span>
+        </button>
+        <button className={`gv-chip${filters.fix ? " on" : ""}`} onClick={() => setFilters({ fix: !filters.fix })} aria-pressed={filters.fix}>
+          {t("gv.fixFilter")}<span className="n">{fixCount}</span>
+        </button>
+        <button className={`gv-chip${filters.outdated ? " on" : ""}`} onClick={() => setFilters({ outdated: !filters.outdated })} aria-pressed={filters.outdated}>
+          {t("gv.outdatedFilter")}<span className="n">{outdatedCount}</span>
+        </button>
+        <span className="divider-v" />
+        <Segmented
+          value={filters.dep}
+          onChange={(v) => setFilters({ dep: v })}
+          options={[
+            { value: "all", label: t("gv.depthAll") },
+            { value: "direct", label: t("gv.depthDirect") },
+            { value: "transitive", label: t("gv.depthTransitive") },
+          ]}
+        />
+        <select
+          className="select sm"
+          value={filters.ecos[0] ?? ""}
+          onChange={(e) => setFilters({ ecos: e.target.value ? [e.target.value] : [] })}
+          aria-label={t("gv.ecoFilter")}
+        >
+          <option value="">{t("gv.ecoAll")}</option>
+          {(model?.ecoList ?? []).map(([eco, n]) => (
+            <option key={eco} value={eco}>
+              {eco} ({n})
+            </option>
+          ))}
+        </select>
+        {hasActiveFilters(filters) ? (
+          <Button size="xs" variant="ghost" icon={<RotateCcw />} onClick={resetFilters}>
+            {t("gv.resetFilters")}
+          </Button>
+        ) : null}
+      </div>
+
+      {/* Graph */}
+      <div className="graph-wrap" ref={wrapRef} style={{ height: 560 }} role="img" aria-label={t("gv.svgAria")}>
+        {visible.size === 0 ? (
+          <div className="gv-empty">
+            <Empty title={t("gv.nothingVisible")} actions={<Button size="sm" icon={<RotateCcw />} onClick={resetFilters}>{t("gv.resetFilters")}</Button>}>
+              {t("gv.resetToSeeMore")}
+            </Empty>
           </div>
         ) : null}
+        {hoverId ? <GraphTooltip model={model} id={hoverId} mouse={mouseRef} bounds={{ w: sizesW(), h: 560 }} /> : null}
         <div className="graph-legend">
-          <span><i style={{ background: "var(--red)" }} />{t("gv.legendAffected")}</span>
-          <span><i style={{ background: "var(--ink-2)" }} />{t("gv.legendMedium")}</span>
-          <span><i style={{ background: "var(--ink-3)" }} />{t("gv.legendTransitive")}</span>
+          <span><i style={{ background: "var(--red)" }} />{t("gv.legendFill")}</span>
           <span><i style={{ background: "var(--amber)" }} />{t("gv.legendOutdated")}</span>
-          <span><svg width={10} height={10}><rect x={1.5} y={1.5} width={7} height={7} transform="rotate(45 5 5)" fill="none" stroke="var(--red)" strokeWidth={1.4} /></svg>{t("gv.legendCve")}</span>
+          <span><i className="gv-kev-dot" />{t("gv.legendKev")}</span>
+          <span><svg width={12} height={12}><circle cx={6} cy={6} r={4} fill="none" stroke="var(--ink-3)" strokeWidth={2} /></svg>{t("gv.legendRing")}</span>
+          <span><span className="mono">3·9.1</span> {t("gv.legendBadge")}</span>
         </div>
       </div>
-      <div className="muted" style={{ fontSize: 12, marginTop: 8 }}>{graph.note || t("gv.edgesNote")} {cves.length > 80 ? t("gv.largeGraph") : t("gv.hint")}</div>
-      {selected && !byId.get(selected) ? null : null}
+
+      {/* Detail panel (selection) */}
+      {selComponent ? (
+        <SelectionPanel
+          c={selComponent}
+          projectId={projectId}
+          hop={hop}
+          neighbors={egoSet(model.adjacency, selComponent.id, hop).length}
+          onHop={(h) => patchQuery({ ghop: h === 0 ? undefined : String(h) })}
+          onClose={() => patchQuery({ gsel: undefined, ghop: undefined })}
+        />
+      ) : selIsProject && model.project ? (
+        <div className="paper panel-pad" style={{ marginTop: 10 }}>
+          <div className="row gap-10 wrap" style={{ alignItems: "center" }}>
+            <b>{model.project.name}</b>
+            <Chip outline>{t("gv.panelProject")}</Chip>
+            <div className="grow" />
+            {filters.view === "affected" ? <Button size="sm" onClick={() => setFilters({ view: "all" })}>{t("gv.everything")}</Button> : null}
+          </div>
+          <div className="muted" style={{ fontSize: 12.5, marginTop: 4 }}>
+            {t("gv.componentsWord", { d: nDirect })} · {nAdvisories} {t("gv.vulnsWord")} · {affectedCount} {t("gv.riskyWord")}
+          </div>
+        </div>
+      ) : null}
+
+      <div className="muted" style={{ fontSize: 12, marginTop: 8 }}>
+        {model.note || t("gv.edgesNote")} {t("gv.lodHint")} {t("gv.hint")}
+      </div>
       <div className="row gap-8" style={{ marginTop: 10 }}>
-        {risky.length ? <span className="muted" style={{ fontSize: 12.5 }}>{t("gv.mostExposed")} {risky.sort((a, b) => Number(b.data.open_findings) - Number(a.data.open_findings)).slice(0, 4).map((n, i) => (<span key={n.id}><button className="btn xs ghost" style={{ padding: "0 6px", height: 24, minHeight: 24 }} onClick={() => setSelected(n.id)}>{String(n.data.name)}</button>{i < Math.min(4, risky.length) - 1 ? " · " : ""}</span>))}</span> : null}
+        {mostExposed.length ? (
+          <span className="muted" style={{ fontSize: 12.5 }}>
+            {t("gv.mostExposed")}{" "}
+            {mostExposed.map((n, i) => (
+              <span key={n.id}>
+                <button className="btn xs ghost" style={{ padding: "0 6px", height: 24, minHeight: 24 }} onClick={() => patchQuery({ gsel: n.id, ghop: undefined })}>
+                  {n.name}
+                </button>
+                {i < mostExposed.length - 1 ? " · " : ""}
+              </span>
+            ))}
+          </span>
+        ) : null}
+      </div>
+    </div>
+  );
+
+  function sizesW(): number {
+    return wrapRef.current?.clientWidth ?? 900;
+  }
+}
+
+/* ── Label layer: collision-checked, LOD-aware, haloed ─────────────────────── */
+
+interface DrawCtx {
+  w: number;
+  h: number;
+  colors: GraphColors;
+}
+
+/** Everything the label layer needs from React state, passed explicitly. */
+interface LayerState {
+  band: LodBand;
+  selected: string | null;
+  hovered: string | null;
+  importance: Map<string, number>;
+  visible: Set<string>;
+  model: GraphModel;
+}
+
+function drawLabelLayer(ctx: CanvasRenderingContext2D, sigma: Sigma, layer: LayerState, env: DrawCtx) {
+  const { colors, w: envW, h: envH } = env;
+  const { band, selected, hovered, importance, visible, model } = layer;
+  const family = getComputedStyle(document.body).fontFamily || "Inter, sans-serif";
+  const mono = getComputedStyle(document.documentElement).getPropertyValue("--font-mono").trim() || "ui-monospace, monospace";
+
+  const mainFont = `600 10.5px ${family}`;
+  const badgeFont = `600 9.5px ${mono}`;
+  const subFont = `500 9.5px ${mono}`;
+  const projectId = model.project?.id;
+
+  interface Cand extends LabelCandidate {
+    key: string;
+    draw: () => void;
+  }
+  const cands: Cand[] = [];
+
+  const consider = (key: string, c: ComponentNode | null, isProject: boolean) => {
+    const g = sigma.getGraph();
+    if (!g.hasNode(key)) return;
+    const score = isProject ? 1.1 : importance.get(key) ?? 0;
+    const focused = key === selected || key === hovered;
+    if (!focused && !shouldLabel(
+      isProject
+        ? { importance: 1, severity: null, kev: false, vulnCount: 1, direct: true, isProject: true }
+        : { importance: score, severity: c?.severity ?? null, kev: (c?.kevCount ?? 0) > 0, vulnCount: c?.vulnCount ?? 0, direct: c?.direct ?? false, isProject: false },
+      band,
+    )) return;
+
+    const x = g.getNodeAttribute(key, "x");
+    const y = g.getNodeAttribute(key, "y");
+    const vp = sigma.graphToViewport({ x, y });
+    const size = isProject ? sizeForImportance(1, true) : sizeForImportance(score);
+    const r = sigma.scaleSize(size);
+    if (vp.x < -40 || vp.x > envW + 40 || vp.y < -40 || vp.y > envH + 40) return;
+
+    const name = isProject ? model.project?.name ?? "" : c!.name;
+    const shown = name.length > 26 ? `${name.slice(0, 25)}…` : name;
+    const showSub = !isProject && c!.vulnCount > 0 && shouldShowCveIds(band, focused);
+    const sub = showSub ? cveSubLine(c!.advisories.map((a) => a.id)) : null;
+    const badge = !isProject ? badgeText(c!.vulnCount, c!.maxScore) : null;
+
+    ctx.font = mainFont;
+    const nameW = ctx.measureText(shown).width;
+    ctx.font = badgeFont;
+    const badgeW = badge ? ctx.measureText(badge).width + 6 : 0;
+    ctx.font = subFont;
+    const subW = sub ? ctx.measureText(sub).width : 0;
+    const wMax = Math.max(nameW + badgeW, subW);
+    const lineH = 12;
+    const rectH = (sub ? lineH * 2 : lineH) + 4;
+
+    // Place right of the node; flip to the left when the label would overflow.
+    const side = vp.x + r + 6 + wMax <= envW - 4 || vp.x - r - 6 - wMax < 4 ? 1 : -1;
+    const x0 = side > 0 ? vp.x + r + 6 : vp.x - r - 6 - wMax;
+    const y0 = vp.y - rectH / 2;
+    const rect = { x0, y0, x1: x0 + wMax, y1: y0 + rectH };
+
+    const sevColor = severityColor(c?.severity ?? null, colors);
+    cands.push({
+      id: key,
+      rect,
+      key,
+      draw: () => {
+        // Halo (paint-order equivalent) for contrast on every surface.
+        ctx.textBaseline = "middle";
+        ctx.lineJoin = "round";
+        ctx.strokeStyle = colors.surface;
+        ctx.lineWidth = 3.5;
+        ctx.globalAlpha = focused ? 1 : 0.94;
+        const baseY = vp.y - (sub ? 6 : 0);
+        ctx.font = mainFont;
+        ctx.strokeText(shown, x0, baseY);
+        ctx.fillStyle = focused || (c && c.vulnCount > 0) ? colors.ink : colors.ink2;
+        ctx.fillText(shown, x0, baseY);
+        let cursor = x0 + nameW + (badge ? 6 : 0);
+        if (badge) {
+          ctx.font = badgeFont;
+          ctx.strokeText(badge, cursor, baseY);
+          ctx.fillStyle = sevColor;
+          ctx.fillText(badge, cursor, baseY);
+        }
+        if (sub) {
+          ctx.font = subFont;
+          ctx.strokeText(sub, x0, baseY + lineH);
+          ctx.fillStyle = sevColor;
+          ctx.fillText(sub, x0, baseY + lineH);
+        }
+        ctx.globalAlpha = 1;
+      },
+    });
+  };
+
+  if (projectId) consider(projectId, null, true);
+  for (const key of visible) {
+    const c = model.byId.get(key);
+    if (c) consider(key, c, false);
+  }
+
+  // Priority: focused first, then importance, then key (deterministic).
+  cands.sort((a, b) => {
+    const fa = a.key === selected ? 0 : a.key === hovered ? 1 : 2;
+    const fb = b.key === selected ? 0 : b.key === hovered ? 1 : 2;
+    if (fa !== fb) return fa - fb;
+    const ia = a.key === projectId ? 1.1 : importance.get(a.key) ?? 0;
+    const ib = b.key === projectId ? 1.1 : importance.get(b.key) ?? 0;
+    if (ib !== ia) return ib - ia;
+    return a.key.localeCompare(b.key);
+  });
+
+  // Node-level decorations first (under the labels).
+  if (selected) drawRing(ctx, sigma, selected, colors);
+  for (const key of visible) {
+    const c = model.byId.get(key);
+    if (c?.kevCount) drawKevDot(ctx, sigma, key, importance.get(key) ?? 0, colors);
+  }
+
+  const placed = placeLabels(cands, { w: envW, h: envH }, 2);
+  for (const c of cands) if (placed.has(c.id)) c.draw();
+}
+
+function drawRing(ctx: CanvasRenderingContext2D, sigma: Sigma, key: string, colors: GraphColors) {
+  const g = sigma.getGraph();
+  if (!g.hasNode(key)) return;
+  const vp = sigma.graphToViewport({ x: g.getNodeAttribute(key, "x"), y: g.getNodeAttribute(key, "y") });
+  const r = sigma.scaleSize(g.getNodeAttribute(key, "size") as number) + 4;
+  ctx.beginPath();
+  ctx.setLineDash([3, 3]);
+  ctx.strokeStyle = colors.ink;
+  ctx.lineWidth = 1.2;
+  ctx.arc(vp.x, vp.y, r, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+function drawKevDot(ctx: CanvasRenderingContext2D, sigma: Sigma, key: string, score: number, colors: GraphColors) {
+  const g = sigma.getGraph();
+  if (!g.hasNode(key)) return;
+  const vp = sigma.graphToViewport({ x: g.getNodeAttribute(key, "x"), y: g.getNodeAttribute(key, "y") });
+  const r = sigma.scaleSize(sizeForImportance(score));
+  ctx.beginPath();
+  ctx.fillStyle = colors.red;
+  ctx.strokeStyle = colors.surface;
+  ctx.lineWidth = 1;
+  ctx.arc(vp.x + r * 0.72, vp.y - r * 0.72, 2.6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+}
+
+/* ── Tooltip ───────────────────────────────────────────────────────────────── */
+
+function GraphTooltip({ model, id, mouse, bounds }: { model: GraphModel; id: string; mouse: React.RefObject<{ x: number; y: number } | null>; bounds: { w: number; h: number } }) {
+  const { t } = useI18n();
+  const c = model.byId.get(id);
+  const pos = mouse.current;
+  if (!pos) return null;
+  const left = Math.min(pos.x + 14, Math.max(8, bounds.w - 300));
+  const top = Math.max(8, pos.y - 12);
+  return (
+    <div className="graph-tip" style={{ left, top }}>
+      {c ? (
+        <>
+          <b className="mono">{c.name}</b> <span style={{ opacity: 0.75 }}>{c.version ?? ""}</span>
+          <div style={{ opacity: 0.8, marginTop: 2 }}>{c.ecosystem}{c.purl ? ` · ${c.purl}` : ""}</div>
+          <div style={{ marginTop: 2 }}>
+            {c.vulnCount > 0 ? t("gv.openFindings", { n: c.vulnCount, s: c.severity ?? "" }) : t("gv.noOpenFindings")}
+            {c.outdated ? ` · ${t("gv.available", { v: c.latest ?? "" })}` : ""}
+          </div>
+          {c.advisories.length ? (
+            <div className="mono" style={{ opacity: 0.85, marginTop: 2, fontSize: 11 }}>
+              {c.advisories.slice(0, 3).map((a) => a.id).join(" · ")}{c.advisories.length > 3 ? ` +${c.advisories.length - 3}` : ""}
+            </div>
+          ) : null}
+          <div style={{ opacity: 0.6, marginTop: 3 }}>
+            {c.direct ? t("gv.directDep") : t("gv.transitiveDep")} · {t("gv.clickHint")}
+          </div>
+        </>
+      ) : model.project && id === model.project.id ? (
+        <b>{model.project.name}</b>
+      ) : null}
+    </div>
+  );
+}
+
+/* ── Selection panel ───────────────────────────────────────────────────────── */
+
+function SelectionPanel({
+  c,
+  projectId,
+  hop,
+  neighbors,
+  onHop,
+  onClose,
+}: {
+  c: ComponentNode;
+  projectId: string;
+  hop: number;
+  neighbors: number;
+  onHop: (h: number) => void;
+  onClose: () => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <div className="paper panel-pad gv-panel" style={{ marginTop: 10 }}>
+      <div className="row gap-10 wrap" style={{ alignItems: "center" }}>
+        <b className="mono" style={{ fontSize: 14 }}>{c.name}</b>
+        {c.version ? <Chip mono outline>{c.version}</Chip> : null}
+        <EcoChipTitled eco={c.ecosystem} />
+        <Chip outline>{c.direct ? t("gv.directDep") : t("gv.transitiveDep")}</Chip>
+        {c.outdated ? <Chip tone="amber">{t("gv.outdatedFilter")}</Chip> : null}
+        <div className="grow" />
+        <Button size="xs" variant="ghost" onClick={onClose}>{t("w.cancel")}</Button>
+      </div>
+      <div className="row gap-8 wrap" style={{ marginTop: 8, alignItems: "center" }}>
+        <Button size="xs" className={hop === 1 ? "gv-hop on" : "gv-hop"} onClick={() => onHop(hop === 1 ? 0 : 1)}>{t("gv.expand1")}</Button>
+        <Button size="xs" className={hop === 2 ? "gv-hop on" : "gv-hop"} onClick={() => onHop(hop === 2 ? 0 : 2)}>{t("gv.expand2")}</Button>
+        {hop > 0 ? <span className="muted" style={{ fontSize: 12 }}>{t("gv.panelNeighbors", { n: neighbors })}</span> : null}
+        <div className="grow" />
+        <Button size="xs" variant="ghost" onClick={() => navigate(`/assets/${projectId}/components/${c.id.slice(5)}`)}>{t("gv.panelOpenComponent")}</Button>
+      </div>
+      <div style={{ marginTop: 12 }}>
+        <div className="muted" style={{ fontSize: 12, fontWeight: 550, marginBottom: 6 }}>
+          {c.advisories.length ? t("gv.panelAdvisories", { n: c.advisories.length }) : t("gv.panelNoAdvisories")}
+        </div>
+        {c.advisories.length ? (
+          <div className="col gap-6">
+            {c.advisories
+              .slice()
+              .sort((a, b) => severityRank(b.severity) - severityRank(a.severity) || (b.score ?? 0) - (a.score ?? 0) || a.id.localeCompare(b.id))
+              .map((a) => (
+                <div key={a.id} className="row gap-10 wrap" style={{ fontSize: 12.5, padding: "6px 8px", border: "1px solid var(--rule)", borderRadius: 3 }}>
+                  <a className="mono" style={{ fontWeight: 600, color: "var(--ink)" }} href={`#/cves/${encodeURIComponent(a.id)}`}>{a.id}</a>
+                  <span className={`sev-badge sev-${a.severity}`}>{a.severity}</span>
+                  {a.score != null ? <span className="mono muted">CVSS {a.score.toFixed(1)}</span> : null}
+                  {a.kev ? <Chip tone="red">KEV</Chip> : null}
+                  {a.fix ? <Chip mono tone="green">fix {a.fix}</Chip> : <span className="faint" style={{ fontSize: 12 }}>{t("gv.noFixRecorded")}</span>}
+                  <div className="grow" />
+                  {a.findingId ? (
+                    <Button size="xs" variant="ghost" onClick={() => navigate(`/findings/${a.findingId}`)}>{t("gv.panelOpenFinding")}</Button>
+                  ) : (
+                    <Button size="xs" variant="ghost" onClick={() => navigate(`/cves/${encodeURIComponent(a.id)}`)}>{t("gv.panelOpenAdvisory")}</Button>
+                  )}
+                </div>
+              ))}
+          </div>
+        ) : null}
       </div>
     </div>
   );
 }
 
+function EcoChipTitled({ eco }: { eco: string }) {
+  return (
+    <span className="chip mono">
+      <i style={{ width: 8, height: 8, borderRadius: "50%", background: ecoColor(eco), display: "inline-block" }} />
+      {eco}
+    </span>
+  );
+}
