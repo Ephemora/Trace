@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: User feedback via Discussions (💬 the three roadmap questions)
+    url: https://github.com/Ephemora/Trace/discussions/11
+    about: Not a bug, not a feature — just tell us what you scanned, which findings were wrong and what you did next. Answers are also welcome as this issue form.
   - name: Security vulnerability — report privately
     url: https://github.com/Ephemora/trace/blob/main/SECURITY.md
     about: Do not open public issues for security vulnerabilities. See SECURITY.md for private reporting and the 90-day disclosure window.

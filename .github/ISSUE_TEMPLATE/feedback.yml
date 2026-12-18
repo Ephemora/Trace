@@ -1,0 +1,45 @@
+name: User feedback — your first scan
+description: "The three roadmap questions: what you scanned, what was wrong, what you did next"
+title: "[Feedback]: "
+labels: ["feedback"]
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        **Deine Antworten auf diese drei Fragen sind unsere echte Roadmap.**
+        Everything we marked as a hypothesis (H1–H4) in the first review is
+        only answerable by real usage — not by more code. Raw text is fine;
+        "nichts" / "nothing" is a valid answer, and the honest version of it
+        is the one we need most.
+  - type: textarea
+    id: projects-scanned
+    attributes:
+      label: "1. Welche Projekte hast du gescannt?"
+      description: "Which projects did you scan? Stack, size, what you expected — so we learn what EPHEMORA TRACE is really used on, not just what we tested it with."
+      placeholder: "z. B. ein Node-Monorepo (~240 packages), ein Rust-Workspace, ein Docker-Image …"
+    validations:
+      required: true
+  - type: textarea
+    id: wrong-findings
+    attributes:
+      label: "2. Welche Funde waren falsch?"
+      description: "Which findings were wrong (or confusing)? False positives, wrong versions, useless prioritisation, unclear explanations — or real issues we missed that you already knew about. One line per finding: component + advisory + what was wrong. If nothing was wrong, say „nichts“."
+      placeholder: "z. B. vite 5.4.21 → schlug 6.4.2 vor, richtig wäre 6.4.6 (CVE-2026-39365)"
+    validations:
+      required: true
+  - type: textarea
+    id: what-next
+    attributes:
+      label: "3. Was hast du danach gemacht?"
+      description: "What did you do next? Fixed it, ignored it, worked around it manually — or did nothing because it was not worth the effort? This answer decides which tools we build next."
+      placeholder: "z. B. Upgrade manuell gemacht, Fund ignoriert weil Test-Fixture, gar nichts …"
+    validations:
+      required: true
+  - type: input
+    id: trace-version
+    attributes:
+      label: "EPHEMORA TRACE version (optional)"
+      description: "`trace --version` — helps us map feedback to builds."
+      placeholder: "z. B. trace 0.9.2"
+    validations:
+      required: false
