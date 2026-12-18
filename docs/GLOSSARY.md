@@ -40,6 +40,7 @@ English terms do. English is the source of truth; German is the first translatio
 | Assets | Assets | Nav label — noun stays English, no declension. |
 | Findings | Findings | Nav label — controlled term. |
 | Remediation | Remediation | Nav label — controlled term. |
+| Audit | Audit | Nav label — chronological record of who changed which finding, when, and what changed. |
 | Watchlists | Watchlists | Nav label — controlled term. |
 | Reports | Berichte | Nav label. |
 | System | System | Nav label. |

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity, AlertTriangle, Bell, Check, CheckCheck, Cpu, FileText, FolderKanban, Gauge, Github, Info, LayoutDashboard, Loader2,
-  Moon, Radar, RefreshCw, Search, Settings, ShieldAlert, Sun, SunMoon, Wrench, X,
+  Moon, Radar, RefreshCw, Search, Settings, ShieldAlert, Sun, SunMoon, Wrench, X, History,
 } from "lucide-react";
 import { api, authRequiredHint, isShell, originRejectedMessage } from "../lib/api";
 import { useI18n, type MessageKey } from "../lib/i18n";
@@ -26,6 +26,7 @@ const NAV: NavDef[] = [
     { to: "/assets", label: "nav.assets", icon: <FolderKanban />, match: ["/assets"] },
     { to: "/findings", label: "nav.findings", icon: <Activity />, match: ["/findings"], countKey: "findings" },
     { to: "/remediation", label: "nav.remediation", icon: <Wrench />, match: ["/remediation"] },
+    { to: "/audit", label: "audit.nav", icon: <History />, match: ["/audit"] },
     { to: "/reports", label: "nav.reports", icon: <FileText />, match: ["/reports"] },
   ]},
   { group: "nav.group.system", items: [
@@ -408,7 +409,7 @@ function StatusPillTop() {
 export function Topbar() {
   const route = useRoute();
   const { t } = useI18n();
-  const titles: [string, MessageKey][] = [["/exposure", "nav.exposure"], ["/feed", "nav.feed"], ["/watchlists", "nav.watchlists"], ["/cves", "nav.vulnerabilities"], ["/assets", "nav.assets"], ["/findings", "nav.findings"], ["/remediation", "nav.remediation"], ["/reports", "nav.reports"], ["/system", "nav.system"], ["/settings", "nav.settings"]];
+  const titles: [string, MessageKey][] = [["/exposure", "nav.exposure"], ["/feed", "nav.feed"], ["/watchlists", "nav.watchlists"], ["/cves", "nav.vulnerabilities"], ["/assets", "nav.assets"], ["/findings", "nav.findings"], ["/remediation", "nav.remediation"], ["/audit", "audit.nav"], ["/reports", "nav.reports"], ["/system", "nav.system"], ["/settings", "nav.settings"]];
   const hit = titles.find(([p]) => route.path === p || route.path.startsWith(p + "/"));
   const title = hit ? t(hit[1]) : route.path === "/" ? t("nav.overview") : "";
   return (

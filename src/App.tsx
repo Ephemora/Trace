@@ -14,6 +14,7 @@ import { AssetsPage, ComponentPage, ProjectPage } from "./pages/Assets";
 import { FindingsPage } from "./pages/Findings";
 import { FindingPage } from "./pages/Finding";
 import { RemediationPage, TaskPage } from "./pages/Remediation";
+import { AuditPage } from "./pages/Audit";
 import { ReportsPage } from "./pages/Reports";
 import { SystemPage } from "./pages/System";
 import { SettingsPage } from "./pages/Settings";
@@ -41,6 +42,7 @@ function Routes() {
   else if (p("/findings/:id")) page = <FindingPage id={p("/findings/:id")!.id} />;
   else if (path === "/remediation") page = <RemediationPage />;
   else if (p("/remediation/tasks/:id")) page = <TaskPage id={p("/remediation/tasks/:id")!.id} />;
+  else if (path === "/audit") page = <AuditPage />;
   else if (path === "/reports") page = <ReportsPage />;
   else if (path === "/system") page = <SystemPage tab={route.query.tab} />;
   else if (path === "/settings") page = <SettingsPage />;
