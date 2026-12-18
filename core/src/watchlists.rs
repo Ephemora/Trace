@@ -2,7 +2,7 @@
 //! items raise a notification; the list view shows everything that matches.
 
 use crate::db::{new_id, now, Db};
-use crate::feed::{push_notification, NotifyKind};
+use crate::feed::{push_notification_structured, NotifyKind};
 use crate::models::*;
 use anyhow::{anyhow, Result};
 use rusqlite::params;
@@ -129,7 +129,21 @@ pub fn process_watchlists(db: &Db, since_ids: &[String]) -> Result<i64> {
                 ).unwrap_or_default()
             };
             if let Some(it) = l.items.iter().find(|it| item_matches(it, &fi, &extra)) {
-                push_notification(db, NotifyKind::System, &format!("Watchlist · {}: {}", l.name, fi.cve_id.clone().or(fi.other_id.clone()).unwrap_or_default()), &format!("{} ({})", fi.title, it.value), fi.cve_id.as_ref().map(|c| format!("/cves/{c}")).as_deref().or(Some("/feed")), fi.severity.as_deref(), fi.cve_id.as_deref())?;
+                push_notification_structured(
+                    db, NotifyKind::System,
+                    &format!("Watchlist · {}: {}", l.name, fi.cve_id.clone().or(fi.other_id.clone()).unwrap_or_default()),
+                    &format!("{} ({})", fi.title, it.value),
+                    fi.cve_id.as_ref().map(|c| format!("/cves/{c}")).as_deref().or(Some("/feed")),
+                    fi.severity.as_deref(), fi.cve_id.as_deref(),
+                    &crate::feed::NotificationFields {
+                        project_id: None,
+                        project_name: None,
+                        engine: Some(fi.source.clone()),
+                        vuln_id: fi.other_id.clone().or_else(|| fi.cve_id.clone()),
+                        counts: Some(serde_json::json!({"watchlist_matches": 1, "affected_assets": fi.affected_assets.len() as i64})),
+                        ok: Some(true),
+                    },
+                )?;
                 n += 1;
             }
         }

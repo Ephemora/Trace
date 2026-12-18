@@ -15,6 +15,7 @@ use serde_json::json;
 use std::collections::HashSet;
 use std::io::Read;
 use std::time::Duration;
+use super::SourceSyncResult;
 
 /// Official FIRST/.cyentia daily bulk dump (gzip CSV).
 const DUMP_URL: &str = "https://epss.cyentia.com/epss_scores-current.csv.gz";
@@ -26,12 +27,21 @@ const MAX_DECOMPRESSED: u64 = 64 * 1024 * 1024;
 const EVENT_THRESHOLD: f64 = 0.005;
 
 pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String)> {
-    sync_with_url(db, client, DUMP_URL).await
+    Ok(sync_structured(db, client).await?.into_legacy())
 }
 
-/// Sync implementation with an injectable dump URL (tests point it at a local
+pub async fn sync_structured(db: &Db, client: &reqwest::Client) -> Result<SourceSyncResult> {
+    sync_structured_with_url(db, client, DUMP_URL).await
+}
+
+/// Legacy tuple API with an injectable dump URL (tests point it at a local
 /// mock server).
 pub async fn sync_with_url(db: &Db, client: &reqwest::Client, url: &str) -> Result<(i64, i64, String)> {
+    Ok(sync_structured_with_url(db, client, url).await?.into_legacy())
+}
+
+/// Sync implementation with an injectable dump URL and structured counters.
+pub async fn sync_structured_with_url(db: &Db, client: &reqwest::Client, url: &str) -> Result<SourceSyncResult> {
     // Local CVE ids: the update set. The dump lists every CVE ever published;
     // we must not import all of them.
     let local: HashSet<String> = {
@@ -41,7 +51,7 @@ pub async fn sync_with_url(db: &Db, client: &reqwest::Client, url: &str) -> Resu
         rows.into_iter().collect()
     };
     if local.is_empty() {
-        return Ok((0, 0, "No known CVEs yet".into()));
+        return Ok(SourceSyncResult { detail: "No known CVEs yet".into(), ..Default::default() });
     }
 
     let res = client
@@ -135,10 +145,11 @@ pub async fn sync_with_url(db: &Db, client: &reqwest::Client, url: &str) -> Resu
     }
 
     let summary = crate::feed::ingest_batch(db, &events, "medium")?;
-    Ok((
+    Ok(SourceSyncResult::from_ingest(
         scored as i64,
-        summary.inserted,
+        &summary,
         format!("{} local CVEs scored from the daily dump, {} EPSS change events", scored, summary.inserted),
+        false,
     ))
 }
 

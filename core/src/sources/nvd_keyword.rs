@@ -11,8 +11,9 @@ use chrono::{Duration, Utc};
 use serde_json::{json, Value};
 
 use super::nvd::{format_nvd_time, parse_nvd_cve};
+use super::SourceSyncResult;
 
-pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String)> {
+pub async fn sync_structured(db: &Db, client: &reqwest::Client) -> Result<SourceSyncResult> {
     let state = db.get_source_state("nvd_keyword");
     let now_dt = Utc::now();
     let last = state.get("last").and_then(|v| v.as_str()).and_then(parse_dt).unwrap_or(now_dt - Duration::hours(24));
@@ -77,5 +78,10 @@ pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String
     let summary = ingest_batch(db, &items, "high")?;
     db.set_source_state("nvd_keyword", &json!({"last": format_nvd_time(now_dt - Duration::seconds(60))}))?;
     let _ = now();
-    Ok((vulns.len() as i64, summary.inserted, format!("{} vendor-tagged advisories seen, {} feed items", vendors_found, summary.inserted)))
+    Ok(SourceSyncResult::from_ingest(vulns.len() as i64, &summary, format!("{} vendor-tagged advisories seen, {} feed items", vendors_found, summary.inserted), false))
+}
+
+/// Legacy tuple API retained for callers outside the engine.
+pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String)> {
+    Ok(sync_structured(db, client).await?.into_legacy())
 }

@@ -6,10 +6,11 @@ use crate::feed::{ingest_batch, NewFeedItem};
 use crate::models::Cve;
 use anyhow::{anyhow, Result};
 use serde_json::json;
+use super::SourceSyncResult;
 
 pub const KEV_URL: &str = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
 
-pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String)> {
+pub async fn sync_structured(db: &Db, client: &reqwest::Client) -> Result<SourceSyncResult> {
     let res = client.get(KEV_URL).timeout(std::time::Duration::from_secs(90)).send().await?;
     if !res.status().is_success() {
         return Err(anyhow!("CISA KEV HTTP {}", res.status()));
@@ -98,5 +99,9 @@ pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String
     let summary = ingest_batch(db, &items, "high")?;
     let st = json!({"initialized": true, "catalog_version": catalog_version, "date_released": date_released, "count": vulns.len()});
     db.set_source_state("cisa_kev", &st)?;
-    Ok((fetched, summary.inserted, format!("KEV catalogue {} ({} entries), {} new KEV announcements", catalog_version, vulns.len(), summary.inserted)))
+    Ok(SourceSyncResult::from_ingest(fetched, &summary, format!("KEV catalogue {} ({} entries), {} new KEV announcements", catalog_version, vulns.len(), summary.inserted), false))
+}
+
+pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String)> {
+    Ok(sync_structured(db, client).await?.into_legacy())
 }

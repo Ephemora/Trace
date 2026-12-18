@@ -293,16 +293,35 @@ fn save_run(db: &Db, run: &ScanRun) -> Result<()> {
     Ok(())
 }
 
+fn scan_notification_fields(run: &ScanRun, project: &Project, ok: bool) -> crate::feed::NotificationFields {
+    crate::feed::NotificationFields {
+        project_id: Some(project.id.clone()),
+        project_name: Some(project.name.clone()),
+        engine: Some("ephemora-core".into()),
+        vuln_id: None,
+        counts: Some(serde_json::json!({
+            "components": run.components,
+            "findings": run.findings_total,
+            "new": run.findings_new,
+            "resolved": run.resolved_now,
+            "verified": run.verified_now,
+            "reopened": run.reopened,
+        })),
+        ok: Some(ok),
+    }
+}
+
 fn finish_run(db: &Db, run: &ScanRun, project: &Project) -> Result<()> {
     if !db.setting_bool("notify_scan_complete", false) {
         return Ok(());
     }
     if run.status == "ok" {
-        let _ = crate::feed::push_notification(
+        let _ = crate::feed::push_notification_structured(
             db, crate::feed::NotifyKind::Scan,
             &format!("Scan finished · {}", project.name),
             &format!("{} components · {} findings ({} new, {} resolved, {} verified)", run.components, run.findings_total, run.findings_new, run.resolved_now, run.verified_now),
             Some(&format!("/assets/{}", project.id)), None, None,
+            &scan_notification_fields(run, project, true),
         );
     } else if run.status == "partial" {
         // A degraded scan (bug B1) must be heard, not silent: this is the
@@ -312,11 +331,12 @@ fn finish_run(db: &Db, run: &ScanRun, project: &Project) -> Result<()> {
         // A warning that cannot name its cause is not sent.
         let (n, list) = degraded_engine_list(&run.engines);
         if n > 0 {
-            let _ = crate::feed::push_notification(
+            let _ = crate::feed::push_notification_structured(
                 db, crate::feed::NotifyKind::Scan,
                 &format!("Scan incomplete · {}", project.name),
                 &format!("{n} engine(s) degraded: {list}"),
                 Some(&format!("/assets/{}", project.id)), Some("warning"), None,
+                &scan_notification_fields(run, project, false),
             );
         }
     }
@@ -919,20 +939,16 @@ async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRe
     // Findings whose component is dropped cascade-delete (with their
     // finding_events), so they can only be named on the run row afterwards
     // from this snapshot. Best-effort: a snapshot failure never aborts a scan.
-    let findings_before: Vec<(String, String, String, String)> = {
+    let findings_before: Vec<crate::findings::AuditSnapshot> = {
         let c = db.lock();
-        c.prepare("SELECT f.id, COALESCE(f.cve_id, f.vuln_id), comp.name || ' ' || COALESCE(comp.version, ''), f.severity FROM findings f JOIN components comp ON comp.id = f.component_id WHERE f.project_id = ?1")
-            .ok()
-            .and_then(|mut stmt| stmt.query_map(params![project.id], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).ok()
-                .map(|rows| rows.filter_map(|r| r.ok()).collect()))
-            .unwrap_or_default()
+        crate::findings::audit_snapshots_for_project(&c, &project.id).unwrap_or_default()
     };
     let (ncomp, _ne) = crate::projects::store_inventory(db, &project.id, Some(&prepared.sbom_text), &comps, &edge_ids, Some(&prepared.generated_by)).map_err(|e| (run.clone(), e))?;
     run.components = ncomp as i64;
     let dropped = (comps_before - ncomp as i64).max(0);
     // S2: the findings that existed before the replace but no longer exist
     // were cascade-deleted with their components — name them on the run row.
-    let removed_findings: Vec<(String, String, String)> = {
+    let removed_snapshots: Vec<crate::findings::AuditSnapshot> = {
         let c = db.lock();
         let still: std::collections::HashSet<String> = c.prepare("SELECT id FROM findings WHERE project_id = ?1")
             .ok()
@@ -940,10 +956,27 @@ async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRe
                 .map(|rows| rows.filter_map(|r| r.ok()).collect()))
             .unwrap_or_default();
         findings_before.iter()
-            .filter(|(id, _, _, _)| !still.contains(id))
-            .map(|(_, adv, comp, sev)| (adv.clone(), comp.clone(), sev.clone()))
+            .filter(|s| s.finding_id.as_ref().map(|id| !still.contains(id)).unwrap_or(false))
+            .cloned()
             .collect()
     };
+    let removed_findings: Vec<(String, String, String)> = removed_snapshots.iter().map(|s| {
+        let adv = s.cve_id.clone().or_else(|| s.vuln_id.clone()).unwrap_or_default();
+        let comp = format!("{} {}", s.component_name.clone().unwrap_or_default(), s.component_version.clone().unwrap_or_default()).trim().to_string();
+        (adv, comp, s.severity.clone().unwrap_or_else(|| "unknown".into()))
+    }).collect();
+    // The component cascade has already removed these rows. Write one
+    // independent audit snapshot per finding; finding_events cannot provide
+    // this trace because its rows were cascade-deleted as well.
+    if !removed_snapshots.is_empty() {
+        db.tx(|tx| {
+            for snapshot in &removed_snapshots {
+                let detail = format!("Finding removed by scan {} because its component left the inventory (excluded scope)", run.id);
+                crate::findings::write_audit(tx, snapshot, "excluded_scope_drop", "engine", Some(&detail))?;
+            }
+            Ok(())
+        }).map_err(|e| (run.clone(), e))?;
+    }
 
     // --- Correlate raw findings with components ---
     set_step(db, &project.id, &run.id, "correlate", "correlating findings with components");
@@ -1253,8 +1286,18 @@ pub fn reconcile_findings(db: &Db, project_id: &str, run_id: &str, correlated: &
                         let cve_lab = raw.primary_cve().unwrap_or_else(|| raw.vuln_id.clone());
                         let recent: i64 = tx.query_row("SELECT COUNT(*) FROM notifications WHERE kind = ?1 AND cve_id = ?2 AND title = ?3", params![kind, raw.primary_cve(), format!("{cve_lab} — {sev} in {proj}")], |r| r.get(0))?;
                         if recent == 0 && notify_asset {
-                            tx.execute("INSERT INTO notifications (kind, title, body, link, severity, cve_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                                params![kind, format!("{cve_lab} — {sev} in {proj}"), format!("Affects {} · found by {}", comp.trim(), raw.engine), link, sev, raw.primary_cve(), ts])?;
+                            let fields = crate::feed::NotificationFields {
+                                project_id: Some(project_id.to_string()),
+                                project_name: Some(proj.clone()),
+                                engine: Some(raw.engine.clone()),
+                                vuln_id: Some(raw.vuln_id.clone()),
+                                counts: Some(serde_json::json!({"findings": 1, "components": 1})),
+                                ok: Some(true),
+                            };
+                            let counts = fields.counts.as_ref().map(|v| v.to_string());
+                            let ok = fields.ok.map(|v| v as i64);
+                            tx.execute("INSERT INTO notifications (kind, title, body, link, severity, cve_id, created_at, project_id, project_name, engine, vuln_id, counts, ok) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                                params![kind, format!("{cve_lab} — {sev} in {proj}"), format!("Affects {} · found by {}", comp.trim(), raw.engine), link, sev, raw.primary_cve(), ts, fields.project_id, fields.project_name, fields.engine, fields.vuln_id, counts, ok])?;
                         }
                     }
                 }
@@ -1264,11 +1307,15 @@ pub fn reconcile_findings(db: &Db, project_id: &str, run_id: &str, correlated: &
                         if fix_state.as_deref() == Some("fixed") {
                             tx.execute("UPDATE findings SET status = 'verified', verified_at = ?2, verified_in_scan = ?3, status_changed_at = ?2, last_seen = ?2, severity = ?4, score = COALESCE(?5, score), fix_versions = ?6, fix_state = ?7 WHERE id = ?1", params![fid, ts, run_id, sev, score, fix_json, fix_state])?;
                             // F6: the verification end event carries the scan reference
-                            tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'verified', ?2, 'engine', ?3)", params![fid, format!("Still reported as {sev} by {} — the vendor does not treat the installed version as fixed. Status set to verified (vendor states affected) · scan {run_id}", raw.engine), ts])?;
+                            let detail = format!("Still reported as {sev} by {} — the vendor does not treat the installed version as fixed. Status set to verified (vendor states affected) · scan {run_id}", raw.engine);
+                            tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'verified', ?2, 'engine', ?3)", params![fid, detail.clone(), ts])?;
+                            crate::findings::audit_for_finding(tx, fid, "verified", "engine", Some(&detail))?;
                             stats.verified += 1;
                         } else {
                             tx.execute("UPDATE findings SET status = 'open', resolved_at = NULL, verified_at = NULL, resolved_in_scan = NULL, verified_in_scan = NULL, status_changed_at = ?2, last_seen = ?2, severity = ?3 WHERE id = ?1", params![fid, ts, sev])?;
-                            tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'reopened', ?2, 'engine', ?3)", params![fid, format!("Still present in scan by {}", raw.engine), ts])?;
+                            let detail = format!("Still present in scan by {}", raw.engine);
+                            tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'reopened', ?2, 'engine', ?3)", params![fid, detail.clone(), ts])?;
+                            crate::findings::audit_for_finding(tx, fid, "reopened", "engine", Some(&detail))?;
                             stats.reopened += 1;
                         }
                     } else if status != "ignored" {
@@ -1315,7 +1362,8 @@ pub fn reconcile_findings(db: &Db, project_id: &str, run_id: &str, correlated: &
                 let installed = comp_version.as_deref().unwrap_or("unknown");
                 let detail = format!("No longer reported by {eng} after rescan · installed version {installed} satisfies fix {} · scan {run_id}", fixes.join(" / "));
                 tx.execute("UPDATE findings SET status = 'verified', resolved_at = ?2, verified_at = ?2, resolved_in_scan = ?3, verified_in_scan = ?3, status_changed_at = ?2 WHERE id = ?1", params![fid, ts, run_id])?;
-                tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'verified', ?2, 'engine', ?3)", params![fid, detail, ts])?;
+                tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'verified', ?2, 'engine', ?3)", params![fid, detail.clone(), ts])?;
+                crate::findings::audit_for_finding(tx, fid, "verified", "engine", Some(&detail))?;
                 // Evidence is captured separately (capture_after) from the recorded "before" state.
                 stats.verified += 1;
                 stats.resolved += 1;
@@ -1325,7 +1373,8 @@ pub fn reconcile_findings(db: &Db, project_id: &str, run_id: &str, correlated: &
                 let detail = format!("No longer reported by {eng} after rescan. Installed version {installed} satisfies no recorded fix version — verification needs a rescan that confirms a fix version from the vendor.");
                 // Not independently verifiable: keep it as resolved but clearly unverified.
                 tx.execute("UPDATE findings SET status = 'resolved', resolved_at = COALESCE(resolved_at, ?2), verified_at = NULL, verified_in_scan = NULL, resolved_in_scan = ?3, status_changed_at = ?2 WHERE id = ?1", params![fid, ts, run_id])?;
-                tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'resolved', ?2, 'engine', ?3)", params![fid, detail, ts])?;
+                tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'resolved', ?2, 'engine', ?3)", params![fid, detail.clone(), ts])?;
+                crate::findings::audit_for_finding(tx, fid, "resolved", "engine", Some(&detail))?;
                 stats.resolved += 1;
             }
         }
@@ -2552,6 +2601,17 @@ mod tests {
             assert_eq!(n, 0, "the finding cascade-deleted with its component");
             let ev: i64 = c.query_row("SELECT COUNT(*) FROM finding_events WHERE finding_id = 'f-audit'", [], |r| r.get(0)).unwrap();
             assert_eq!(ev, 0, "the finding_events cascade-deleted too");
+            let audit: i64 = c.query_row("SELECT COUNT(*) FROM finding_audit WHERE finding_id = 'f-audit' AND action = 'excluded_scope_drop'", [], |r| r.get(0)).unwrap();
+            assert_eq!(audit, 1, "the durable audit snapshot survives the cascade");
+            let (cve, component, version, severity, project): (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>) = c.query_row(
+                "SELECT cve_id, component_name, component_version, severity, project_name FROM finding_audit WHERE finding_id = 'f-audit'",
+                [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            ).unwrap();
+            assert_eq!(cve.as_deref(), Some("CVE-2026-7777"));
+            assert_eq!(component.as_deref(), Some("elliptic"));
+            assert_eq!(version.as_deref(), Some("6.5.4"));
+            assert_eq!(severity.as_deref(), Some("high"));
+            assert_eq!(project.as_deref(), Some("audit"));
         }
         // …and the persisted run record still carries the audit text
         let engines_json: String = {

@@ -167,6 +167,27 @@ CREATE TABLE IF NOT EXISTS finding_events (
 );
 CREATE INDEX IF NOT EXISTS idx_fev_finding ON finding_events(finding_id);
 
+-- Denormalised finding audit snapshots. There is intentionally no FK to
+-- findings (or components): deleting a finding must not erase its history.
+-- `finding_id` is nullable for events that are not tied to one finding.
+CREATE TABLE IF NOT EXISTS finding_audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  finding_id TEXT,
+  cve_id TEXT,
+  vuln_id TEXT,
+  component_name TEXT,
+  component_version TEXT,
+  severity TEXT,
+  project_id TEXT,
+  project_name TEXT,
+  action TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  detail TEXT,
+  ts TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_project_ts ON finding_audit(project_id, ts);
+CREATE INDEX IF NOT EXISTS idx_audit_finding ON finding_audit(finding_id);
+
 CREATE TABLE IF NOT EXISTS remediation_tasks (
   id TEXT PRIMARY KEY,
   title TEXT NOT NULL,
@@ -260,7 +281,13 @@ CREATE TABLE IF NOT EXISTS sources (
   enabled INTEGER NOT NULL DEFAULT 1,
   interval_minutes INTEGER NOT NULL DEFAULT 60,
   last_run_at TEXT, last_success_at TEXT, last_error TEXT,
-  state TEXT NOT NULL DEFAULT '{}'
+  state TEXT NOT NULL DEFAULT '{}',
+  last_result TEXT,
+  last_result_status TEXT,
+  last_result_ok INTEGER,
+  last_result_counts TEXT,
+  last_result_duration_ms INTEGER,
+  last_result_finished_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -277,7 +304,13 @@ CREATE TABLE IF NOT EXISTS notifications (
   severity TEXT,
   cve_id TEXT,
   created_at TEXT NOT NULL,
-  read_at TEXT
+  read_at TEXT,
+  project_id TEXT,
+  project_name TEXT,
+  engine TEXT,
+  vuln_id TEXT,
+  counts TEXT,
+  ok INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS engine_timers (
@@ -287,7 +320,13 @@ CREATE TABLE IF NOT EXISTS engine_timers (
   last_result TEXT,
   last_error TEXT,
   last_duration_ms INTEGER,
-  runs INTEGER NOT NULL DEFAULT 0
+  runs INTEGER NOT NULL DEFAULT 0,
+  source TEXT,
+  status TEXT,
+  ok INTEGER,
+  counts TEXT,
+  duration_ms INTEGER,
+  finished_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS engine_log (
@@ -445,6 +484,39 @@ fn migrate(c: &Connection) {
     for (table, column) in [("finding_events", "prev_hash"), ("finding_events", "hash")] {
         if !has_column(table, column) {
             if let Err(e) = c.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"), []) {
+                if !e.to_string().contains("duplicate column name") {
+                    let _ = c.execute("INSERT INTO engine_log (ts, level, message) VALUES (?1, ?2, ?3)", params![now(), "error", &format!("migration {table}.{column} column failed: {e}")]);
+                }
+            }
+        }
+    }
+
+    // Structured notification and source-sync results. All columns are
+    // nullable: rows written by older builds remain valid and simply have no
+    // structured counterpart yet. `CREATE TABLE IF NOT EXISTS` cannot add these
+    // columns to an existing table, so every one needs this forward migration.
+    for (table, column, kind) in [
+        ("notifications", "project_id", "TEXT"),
+        ("notifications", "project_name", "TEXT"),
+        ("notifications", "engine", "TEXT"),
+        ("notifications", "vuln_id", "TEXT"),
+        ("notifications", "counts", "TEXT"),
+        ("notifications", "ok", "INTEGER"),
+        ("sources", "last_result", "TEXT"),
+        ("sources", "last_result_status", "TEXT"),
+        ("sources", "last_result_ok", "INTEGER"),
+        ("sources", "last_result_counts", "TEXT"),
+        ("sources", "last_result_duration_ms", "INTEGER"),
+        ("sources", "last_result_finished_at", "TEXT"),
+        ("engine_timers", "source", "TEXT"),
+        ("engine_timers", "status", "TEXT"),
+        ("engine_timers", "ok", "INTEGER"),
+        ("engine_timers", "counts", "TEXT"),
+        ("engine_timers", "duration_ms", "INTEGER"),
+        ("engine_timers", "finished_at", "TEXT"),
+    ] {
+        if !has_column(table, column) {
+            if let Err(e) = c.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"), []) {
                 if !e.to_string().contains("duplicate column name") {
                     let _ = c.execute("INSERT INTO engine_log (ts, level, message) VALUES (?1, ?2, ?3)", params![now(), "error", &format!("migration {table}.{column} column failed: {e}")]);
                 }
@@ -717,6 +789,35 @@ impl Db {
         Ok(())
     }
 
+    /// Persist a source sync's legacy text and its structured result in one
+    /// update. `status` is `ok`, `partial` or `error`; `ok` is the structured
+    /// success flag (false for partial/error), independently of the legacy
+    /// last-success timestamp semantics.
+    pub fn set_source_result_structured(
+        &self,
+        id: &str,
+        result: Option<&str>,
+        status: &str,
+        ok: bool,
+        counts: &Value,
+        duration_ms: i64,
+        finished_at: &str,
+        err: Option<&str>,
+    ) -> Result<()> {
+        let c = self.lock();
+        let ts = now();
+        c.execute(
+            "UPDATE sources SET last_run_at = ?2, \
+             last_success_at = CASE WHEN ?3 IN ('ok', 'partial') THEN ?2 ELSE last_success_at END, \
+             last_error = CASE WHEN ?3 = 'error' THEN ?4 ELSE NULL END, \
+             last_result = ?5, last_result_status = ?6, last_result_ok = ?7, \
+             last_result_counts = ?8, last_result_duration_ms = ?9, last_result_finished_at = ?10 \
+             WHERE id = ?1",
+            params![id, ts, status, err, result, status, ok as i64, counts.to_string(), duration_ms, finished_at],
+        )?;
+        Ok(())
+    }
+
     pub fn log(&self, level: &str, message: &str) {
         let c = self.lock();
         let _ = c.execute("INSERT INTO engine_log (ts, level, message) VALUES (?1, ?2, ?3)", params![now(), level, message]);
@@ -802,6 +903,29 @@ impl Db {
             "INSERT INTO engine_timers (name, interval_minutes, last_run_at, last_result, last_error, last_duration_ms, runs) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)
              ON CONFLICT(name) DO UPDATE SET interval_minutes = excluded.interval_minutes, last_run_at = excluded.last_run_at, last_result = excluded.last_result, last_error = excluded.last_error, last_duration_ms = excluded.last_duration_ms, runs = runs + 1",
             params![name, interval_minutes.max(1), now(), result, error, duration_ms],
+        );
+    }
+
+    /// Source timers carry both the legacy composed result and a structured
+    /// result. Non-source timers keep using `timer_finish[_interval]`.
+    pub fn timer_finish_source(
+        &self,
+        name: &str,
+        interval_minutes: i64,
+        result: Option<&str>,
+        error: Option<&str>,
+        duration_ms: i64,
+        source: &str,
+        status: &str,
+        ok: bool,
+        counts: &Value,
+        finished_at: &str,
+    ) {
+        let c = self.lock();
+        let _ = c.execute(
+            "INSERT INTO engine_timers (name, interval_minutes, last_run_at, last_result, last_error, last_duration_ms, runs, source, status, ok, counts, duration_ms, finished_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(name) DO UPDATE SET interval_minutes = excluded.interval_minutes, last_run_at = excluded.last_run_at, last_result = excluded.last_result, last_error = excluded.last_error, last_duration_ms = excluded.last_duration_ms, runs = runs + 1, source = excluded.source, status = excluded.status, ok = excluded.ok, counts = excluded.counts, duration_ms = excluded.duration_ms, finished_at = excluded.finished_at",
+            params![name, interval_minutes.max(1), finished_at, result, error, duration_ms, source, status, ok as i64, counts.to_string(), duration_ms, finished_at],
         );
     }
 }
@@ -1410,5 +1534,53 @@ mod tests {
             c.query_row("SELECT COUNT(*) FROM settings WHERE key IN ('from-db','from-other')", [], |r| r.get(0)).unwrap()
         };
         assert_eq!(c_cnt, 2, "both writes must be durable");
+    }
+
+    /// Additive structured columns must upgrade a database created by an
+    /// older build without dropping its legacy rows or breaking a second open.
+    #[test]
+    fn structured_result_columns_migrate_legacy_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-structured.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE notifications (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, title TEXT NOT NULL,
+                    body TEXT NOT NULL DEFAULT '', link TEXT, severity TEXT, cve_id TEXT,
+                    created_at TEXT NOT NULL, read_at TEXT);
+                 CREATE TABLE sources (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+                    url TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1,
+                    interval_minutes INTEGER NOT NULL DEFAULT 60, last_run_at TEXT,
+                    last_success_at TEXT, last_error TEXT, state TEXT NOT NULL DEFAULT '{}');
+                 CREATE TABLE engine_timers (
+                    name TEXT PRIMARY KEY, interval_minutes INTEGER NOT NULL DEFAULT 60,
+                    last_run_at TEXT, last_result TEXT, last_error TEXT,
+                    last_duration_ms INTEGER, runs INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO notifications (kind, title, body, created_at) VALUES ('scan', 'legacy', 'legacy text', '2024-01-01T00:00:00Z');
+                 INSERT INTO sources (id, name) VALUES ('nvd', 'NVD');
+                 INSERT INTO engine_timers (name, last_result) VALUES ('source:nvd', 'legacy result');",
+            ).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        {
+            let c = db.lock();
+            let (title, project, counts): (String, Option<String>, Option<String>) = c.query_row(
+                "SELECT title, project_name, counts FROM notifications WHERE kind = 'scan'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).unwrap();
+            assert_eq!(title, "legacy");
+            assert_eq!(project, None);
+            assert_eq!(counts, None);
+            let result: String = c.query_row("SELECT last_result FROM engine_timers WHERE name = 'source:nvd'", [], |r| r.get(0)).unwrap();
+            assert_eq!(result, "legacy result");
+            let audit_tables: i64 = c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'finding_audit'", [], |r| r.get(0)).unwrap();
+            assert_eq!(audit_tables, 1);
+        }
+        // Idempotent reopen: no duplicate columns or lost legacy values.
+        let db2 = Db::open(&path).unwrap();
+        let c2 = db2.lock();
+        let n: i64 = c2.query_row("SELECT COUNT(*) FROM notifications", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
     }
 }

@@ -50,6 +50,9 @@ enum Cmd {
     /// Findings and remediation
     #[command(subcommand)]
     Finding(FindingCmd),
+    /// Durable finding audit snapshots (survive finding deletion)
+    #[command(subcommand)]
+    Audit(AuditCmd),
     /// Remediation tasks
     #[command(subcommand)]
     Task(TaskCmd),
@@ -261,6 +264,19 @@ enum FindingCmd {
     },
     /// Recent remediation actions
     Activity { #[arg(long, default_value = "30")] limit: i64 },
+}
+
+#[derive(Subcommand, Clone)]
+enum AuditCmd {
+    /// List durable finding audit snapshots
+    List {
+        /// Project ID, unique id prefix or exact project name
+        #[arg(long)] project: Option<String>,
+        #[arg(long, default_value = "100")] limit: i64,
+        /// Rows to skip before the limit
+        #[arg(long, default_value = "0")] offset: i64,
+        #[arg(long)] json: bool,
+    },
 }
 
 #[derive(Subcommand, Clone)]
@@ -866,12 +882,11 @@ async fn run(cli: Cli) -> Result<()> {
                 let known: Vec<String> = engine::list_sources(&engine.db)?.into_iter().map(|s| s.id).collect();
                 let ids: Vec<String> = match source {
                     Some(s) => {
-                        // A mistyped source must fail the command instead of
-                        // printing ✗ and exiting 0. It stays exit 1 — the one
-                        // documented exception to the exit-2 value-error rule
-                        // (docs/CLI.md exit codes).
+                        // A mistyped source is a usage error (exit 2), just
+                        // like the other invalid enum values. It must not be
+                        // reported as a runtime failure (exit 1).
                         if !known.iter().any(|k| k == &s) {
-                            return Err(anyhow!("unknown source '{s}' (available: {})", known.join(", ")));
+                            usage_error(format!("unknown source '{s}' (available: {})", known.join(", ")));
                         }
                         vec![s]
                     }
@@ -886,13 +901,26 @@ async fn run(cli: Cli) -> Result<()> {
                     eprintln!("syncing {id} …");
                     match engine.run_source(&id, true).await {
                         Some(o) if o.ok => {
-                            eprintln!("  ✓ {id}: {}", o.detail);
-                            results.push(serde_json::json!({"source": id, "status": "ok", "detail": o.detail}));
+                            let status = o.status();
+                            if o.partial {
+                                ok = false;
+                                eprintln!("  ⚠ {id}: {}", o.detail);
+                            } else {
+                                eprintln!("  ✓ {id}: {}", o.detail);
+                            }
+                            results.push(serde_json::json!({
+                                "source": id, "status": status, "detail": o.detail,
+                                "ok": o.ok && !o.partial, "partial": o.partial,
+                                "counts": o.counts(), "duration_ms": o.duration_ms,
+                            }));
                         }
                         Some(o) => {
                             eprintln!("  ✗ {id}: {}", o.error.clone().unwrap_or_default());
                             ok = false;
-                            results.push(serde_json::json!({"source": id, "status": "error", "error": o.error}));
+                            results.push(serde_json::json!({
+                                "source": id, "status": "error", "error": o.error,
+                                "ok": false, "partial": false, "counts": o.counts(), "duration_ms": o.duration_ms,
+                            }));
                         }
                         None => {
                             eprintln!("  … {id} is already syncing");
@@ -1477,6 +1505,31 @@ async fn run(cli: Cli) -> Result<()> {
                 eprintln!("— sent to {} @ {}", cfg.model, cfg.base_url);
             }
         },
+        Cmd::Audit(c) => match c {
+            AuditCmd::List { project, limit, offset, json } => {
+                if limit < 0 || offset < 0 {
+                    usage_error("--limit and --offset must be non-negative");
+                }
+                let project_id = project.as_deref().map(|p| resolve_project_arg(&db, p)).transpose()?;
+                let (items, total) = findings::list_audit(&db, project_id.as_deref(), limit, offset)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({"items": items, "total": total, "limit": limit, "offset": offset}))?);
+                } else {
+                    if offset + (items.len() as i64) < total {
+                        println!("{} events · showing {} of {} (use --offset {} for the next page)\n", total, items.len(), total, offset + items.len() as i64);
+                    } else {
+                        println!("{} events (showing {})\n", total, items.len());
+                    }
+                    for e in &items {
+                        let ident = e.cve_id.clone().unwrap_or_else(|| "—".into());
+                        let project_name = e.project_name.clone().or_else(|| e.project_id.clone()).unwrap_or_else(|| "—".into());
+                        let component = e.component.clone().unwrap_or_else(|| "—".into());
+                        println!("{}  {:<24} {:<8} {:<20} {:<24} {} {}",
+                            &e.ts[..e.ts.len().min(16)], e.action, e.actor, trunc(&ident, 20), trunc(&project_name, 24), trunc(&component, 24), e.version.clone().unwrap_or_default());
+                    }
+                }
+            }
+        },
         Cmd::Task(c) => match c {
             TaskCmd::List { json } => {
                 let tasks = findings::list_tasks(&db)?;
@@ -1978,6 +2031,16 @@ mod cli_validation_tests {
         let e = resolve_project_arg(&db, "beta-service").unwrap_err().to_string();
         assert!(e.contains("ambiguous project name") && e.contains("matches 2 projects"), "{e}");
         let _ = b;
+    }
+
+    #[test]
+    fn audit_list_parses_project_paging_and_json() {
+        let cli = Cli::try_parse_from(["ephemora", "audit", "list", "--project", "alpha-service", "--limit", "2", "--offset", "1", "--json"]).unwrap();
+        let Cmd::Audit(AuditCmd::List { project, limit, offset, json }) = cli.cmd else { panic!("expected audit list") };
+        assert_eq!(project.as_deref(), Some("alpha-service"));
+        assert_eq!(limit, 2);
+        assert_eq!(offset, 1);
+        assert!(json);
     }
 
     // Ben#3: one --json list envelope for every list command.

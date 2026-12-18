@@ -3,7 +3,7 @@
 //! initial backfill of recently published CVEs. NVD rate limits without an API
 //! key; we stay conservative (6 s) and back off on errors.
 
-use super::SyncOutcome;
+use super::{SourceSyncResult, SyncOutcome};
 use crate::cve::{effective_severity, get_cve, merge_cve, upsert_cve};
 use crate::db::{add_minutes, now, parse_dt, Db};
 use crate::feed::{ingest_batch, NewFeedItem};
@@ -245,7 +245,7 @@ pub fn parse_nvd_cve(v: &Value) -> Option<(Cve, bool, bool)> {
 
 fn contains_ci(hay: &str, needle: &str) -> bool { hay.to_lowercase().contains(&needle.to_lowercase()) }
 
-pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String)> {
+pub async fn sync_structured(db: &Db, client: &reqwest::Client) -> Result<SourceSyncResult> {
     let cfg = NvdConfig::from_db(db);
     let api_key = db.get_setting("nvd_api_key").and_then(|v| v.as_str().map(|s| s.to_string())).filter(|s| !s.is_empty());
     let state = db.get_source_state("nvd");
@@ -465,7 +465,13 @@ pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String
     db.set_source_state("nvd", &st)?;
     let mut detail = format!("{} CVEs seen, {} new feed items ({} after dedup)", fetched, summary.inserted, summary.skipped);
     if let Some((_, e)) = &last_error_window { detail.push_str(&format!(" · partial: {e}")); }
-    Ok((fetched, summary.inserted, detail))
+    let partial = last_error_window.is_some();
+    Ok(SourceSyncResult::from_ingest(fetched, &summary, detail, partial))
+}
+
+/// Legacy tuple API retained for callers outside the engine.
+pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String)> {
+    Ok(sync_structured(db, client).await?.into_legacy())
 }
 
 fn push_rejected_duplicate(db: &Db, out: &mut Vec<NewFeedItem>, rejected: &Cve, products: &[String], link: &str, sev: &str) {

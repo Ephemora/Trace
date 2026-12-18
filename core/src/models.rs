@@ -294,6 +294,10 @@ pub struct Finding {
     pub cve_title: Option<String>,
     pub cve_summary: Option<String>,
     pub component_latest: Option<String>,
+    /// Structured CycloneDX justification of the current ignore decision.
+    /// Populated by the finding-detail endpoint; `null` when not ignored or
+    /// when the ignore decision has no justification.
+    pub ignore_justification: Option<String>,
 }
 
 impl Finding {
@@ -366,6 +370,24 @@ pub struct FindingEvent {
     pub created_at: String,
 }
 
+/// Durable, denormalised audit snapshot. Unlike `finding_events`, this type is
+/// deliberately independent of the findings row: it remains readable after a
+/// finding (or its component) has been deleted.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AuditEvent {
+    pub ts: String,
+    pub action: String,
+    pub actor: String,
+    pub cve_id: Option<String>,
+    pub component: Option<String>,
+    pub version: Option<String>,
+    pub severity: Option<String>,
+    pub detail: Option<String>,
+    pub project_id: Option<String>,
+    pub project_name: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Watchlist {
@@ -402,6 +424,14 @@ pub struct SourceStatus {
     pub last_error: Option<String>,
     pub state: Value,
     pub items_total: i64,
+    /// Legacy composed result text and its structured counterpart. The
+    /// structured fields are null for sources synced before this schema.
+    pub last_result: Option<String>,
+    pub last_result_status: Option<String>,
+    pub last_result_ok: Option<bool>,
+    pub last_result_counts: Option<Value>,
+    pub last_result_duration_ms: Option<i64>,
+    pub last_result_finished_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -423,6 +453,14 @@ pub struct Notification {
     pub cve_id: Option<String>,
     pub created_at: String,
     pub read_at: Option<String>,
+    /// Structured context written by the emitters. Legacy rows keep nulls.
+    pub project_id: Option<String>,
+    pub project_name: Option<String>,
+    pub engine: Option<String>,
+    pub vuln_id: Option<String>,
+    /// JSON object (or null on legacy rows), never a pre-composed string.
+    pub counts: Option<Value>,
+    pub ok: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -435,6 +473,13 @@ pub struct EngineTimer {
     pub last_error: Option<String>,
     pub last_duration_ms: Option<i64>,
     pub runs: i64,
+    /// Structured source-sync result next to `last_result`.
+    pub source: Option<String>,
+    pub status: Option<String>,
+    pub ok: Option<bool>,
+    pub counts: Option<Value>,
+    pub duration_ms: Option<i64>,
+    pub finished_at: Option<String>,
 }
 
 #[cfg(test)]

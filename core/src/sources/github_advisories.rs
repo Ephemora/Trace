@@ -7,8 +7,9 @@ use crate::models::*;
 use crate::util::{clean_text, truncate};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
+use super::SourceSyncResult;
 
-pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String)> {
+pub async fn sync_structured(db: &Db, client: &reqwest::Client) -> Result<SourceSyncResult> {
     let state = db.get_source_state("github_advisories");
     let mut since = state.get("last_updated").and_then(|v| v.as_str()).map(|s| s.to_string());
     let had_state = state.get("initialized").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -137,7 +138,11 @@ pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String
     if known.len() > 4000 { known = known.into_iter().rev().take(4000).collect(); }
     let st = json!({"initialized": true, "last_updated": max_updated, "known": Value::Object(known)});
     db.set_source_state("github_advisories", &st)?;
-    Ok((fetched, summary.inserted, format!("{} advisories scanned, {} new items", fetched, summary.inserted)))
+    Ok(SourceSyncResult::from_ingest(fetched, &summary, format!("{} advisories scanned, {} new items", fetched, summary.inserted), false))
+}
+
+pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String)> {
+    Ok(sync_structured(db, client).await?.into_legacy())
 }
 
 fn parse_ghsa(a: &Value, ghsa: &str, cve: Option<&str>, updated: &str) -> (Advisory, Vec<AffectedProduct>) {

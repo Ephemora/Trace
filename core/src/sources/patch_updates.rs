@@ -7,6 +7,7 @@ use crate::feed::{ingest_batch, NewFeedItem};
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use super::SourceSyncResult;
 
 pub async fn latest_version_pub(client: &reqwest::Client, eco: &str, name: &str) -> Option<String> {
     latest_version(client, eco, name).await
@@ -66,7 +67,7 @@ async fn latest_version_raw(client: &reqwest::Client, eco: &str, name: &str) -> 
     }
 }
 
-pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String)> {
+pub async fn sync_structured(db: &Db, client: &reqwest::Client) -> Result<SourceSyncResult> {
     let state = db.get_source_state("patch_updates");
     let mut announced: HashMap<String, String> = state
         .get("announced")
@@ -88,13 +89,14 @@ pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String
     let mut cache: HashMap<(String, String), Option<String>> = HashMap::new();
     let mut items = Vec::new();
     let mut fetched = 0i64;
+    let mut partial = false;
     for (cid, eco, name, version, prev_latest, open_findings) in &rows {
         let key = (eco.clone(), name.clone());
         if !cache.contains_key(&key) {
             let v = latest_version(client, eco, name).await;
             cache.insert(key.clone(), v);
         }
-        let Some(latest) = cache.get(&key).cloned().flatten() else { continue };
+        let Some(latest) = cache.get(&key).cloned().flatten() else { partial = true; continue; };
         fetched += 1;
         if prev_latest.as_deref() != Some(latest.as_str()) {
             let c = db.lock();
@@ -107,12 +109,16 @@ pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String
                 let ids = crate::sources::osv::advisories_for_package(client, eco, name, version).await;
                 let mut fixes: Vec<String> = Vec::new();
                 for id in ids.iter().take(5) {
-                    if let Ok(res) = client.get(format!("https://api.osv.dev/v1/vulns/{id}")).send().await {
-                        if let Ok(v) = res.json::<Value>().await {
-                            if let Some(parsed) = crate::sources::osv::parse_osv(&v) {
-                                for f in parsed.fixed { if !fixes.contains(&f) { fixes.push(f); } }
+                    match client.get(format!("https://api.osv.dev/v1/vulns/{id}")).send().await {
+                        Ok(res) => match res.json::<Value>().await {
+                            Ok(v) => {
+                                if let Some(parsed) = crate::sources::osv::parse_osv(&v) {
+                                    for f in parsed.fixed { if !fixes.contains(&f) { fixes.push(f); } }
+                                }
                             }
-                        }
+                            Err(_) => partial = true,
+                        },
+                        Err(_) => partial = true,
                     }
                 }
                 let product = name.clone();
@@ -134,5 +140,9 @@ pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String
     if announced.len() > 2000 { announced = announced.into_iter().take(2000).collect(); }
     let st = json!({"initialized": true, "announced": Value::Object(announced.into_iter().map(|(k, v)| (k, Value::String(v))).collect())});
     db.set_source_state("patch_updates", &st)?;
-    Ok((fetched, summary.inserted, format!("{} components checked, {} new releases for vulnerable components", fetched, summary.inserted)))
+    Ok(SourceSyncResult::from_ingest(fetched, &summary, format!("{} components checked, {} new releases for vulnerable components", fetched, summary.inserted), partial))
+}
+
+pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String)> {
+    Ok(sync_structured(db, client).await?.into_legacy())
 }
