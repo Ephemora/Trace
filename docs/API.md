@@ -6,6 +6,7 @@ The engine exposes a small JSON API on loopback. The desktop shell starts it on 
 - Content type: `application/json` (Report downloads: `text/html`, `text/csv`, `application/pdf`)
 - Errors: non-2xx with `{"error": "message"}` (`404` for unknown ids **and unknown paths**, `405` for a known path with an unsupported method, `400` for invalid input, `503` when an endpoint needs the engine and it is not running)
 - Authentication: every request needs the session token — header `X-Ephemora-Token: <token>`, or `?token=…` for SSE and downloads. The desktop app injects its per-launch token automatically; `trace serve` prints its token at startup (override with `EPHEMORA_API_TOKEN`). Without a valid token the API answers `401`; from a non-allowlisted origin `403` with an explanatory body — `{"error": "cross-origin request rejected — allowed UI origins: 127.0.0.1:5178, 127.0.0.1:47820, desktop app (allowlist: …)"}` — so the UI can build a real message from it. The allowlist itself is unchanged
+- Response shapes are **per endpoint**, exactly as documented in each row below — the API does not share one list envelope (some endpoints return a bare array such as `GET /projects` → `Project[]` or `GET /cves/search` → `Cve[]`, others `{items, total}`). The CLI's `--json` output follows its own unified convention (see [CLI.md](CLI.md#json-list-envelope-one-convention-for-all-list-commands)); the API shapes stay as documented here, unchanged
 - The listener is bound to loopback only and is intended for the local UI and scripts on the same machine.
 
 ```bash

@@ -80,7 +80,7 @@ enum Cmd {
     /// Background engine status (tray state, next runs, resources)
     Status { #[arg(long)] json: bool },
     /// Scanner availability
-    Tools,
+    Tools { #[arg(long)] json: bool },
     /// Check the installation for problems
     Doctor,
     /// Model Context Protocol server for AI assistants (JSON-RPC over stdio, read-only)
@@ -102,16 +102,18 @@ enum FeedCmd {
         #[arg(long)] affected: bool,
         #[arg(long)] q: Option<String>,
         #[arg(long, default_value = "25")] limit: i64,
+        /// Rows to skip before the limit (paging; one page holds at most 200 rows)
+        #[arg(long, default_value = "0")] offset: i64,
         #[arg(long)] json: bool,
     },
     /// Sync one source now (nvd, cisa_kev, epss, osv, github_advisories, nvd_keyword, exploit_intel, patch_updates) or all when omitted
-    Sync { source: Option<String> },
+    Sync { source: Option<String>, #[arg(long)] json: bool },
     /// Mark all feed entries (or those of one CVE) as read
     Read { #[arg(long)] all: bool, cve: Option<String> },
     /// Show one feed entry (with X-post text)
     Show { id: String, #[arg(long)] post: bool, #[arg(long)] json: bool },
     /// Sources and their sync state
-    Sources,
+    Sources { #[arg(long)] json: bool },
 }
 
 #[derive(Subcommand, Clone)]
@@ -202,7 +204,8 @@ enum ProjectCmd {
 #[derive(Subcommand, Clone)]
 enum ComponentCmd {
     /// List components
-    List { #[arg(long)] project: Option<String>, #[arg(long)] q: Option<String>, #[arg(long)] outdated: bool, #[arg(long)] vulnerable: bool, #[arg(long, default_value = "50")] limit: i64, #[arg(long)] json: bool },
+    List { #[arg(long)] project: Option<String>, #[arg(long)] q: Option<String>, #[arg(long)] outdated: bool, #[arg(long)] vulnerable: bool, #[arg(long, default_value = "50")] limit: i64, /// Rows to skip before the limit (paging; one page holds at most 500 rows)
+        #[arg(long, default_value = "0")] offset: i64, #[arg(long)] json: bool },
     /// Update a dependency to a fixed version in supported lockfiles
     Fix { id: String, #[arg(long)] version: Option<String>, #[arg(long)] apply: bool },
 }
@@ -262,7 +265,7 @@ enum FindingCmd {
 
 #[derive(Subcommand, Clone)]
 enum TaskCmd {
-    List,
+    List { #[arg(long)] json: bool },
     Create { title: String, #[arg(long)] findings: Vec<String>, #[arg(long)] owner: Option<String>, #[arg(long)] due: Option<String>, #[arg(long)] priority: Option<String>, #[arg(long)] description: Option<String> },
     Status { id: String, status: String },
     Remove { id: String },
@@ -270,8 +273,9 @@ enum TaskCmd {
 
 #[derive(Subcommand, Clone)]
 enum WatchCmd {
-    List,
-    Add { value: String, #[arg(long, default_value = "keyword")] kind: String, #[arg(long)] list: Option<String>, #[arg(long)] label: Option<String> },
+    List { #[arg(long)] json: bool },
+    Add { value: String, /// cve | keyword | product | vendor | ecosystem | package
+        #[arg(long, default_value = "keyword")] kind: String, #[arg(long)] list: Option<String>, #[arg(long)] label: Option<String> },
     Remove { id: String },
     Show { id: String, #[arg(long)] json: bool },
 }
@@ -354,6 +358,21 @@ const FEED_SEVERITY_VALUES: &[&str] =
 const FEED_KIND_VALUES: &[&str] =
     &["new_cve", "cve_update", "vendor_advisory", "exploit", "epss", "advisory", "patch", "kev", "all"];
 
+/// `report --format` values — exactly the match arms of `reports::export`
+/// (docs/CLI.md `trace report`). Validated in the CLI layer so a mistyped
+/// value fails with a usage error (exit 2) instead of exit 1 (Ben#7).
+const REPORT_FORMAT_VALUES: &[&str] = &["html", "json", "csv", "feed_csv", "pdf"];
+
+/// `project sbom --format` values — the export match arms below
+/// (`cyclonedx`/`cdx`, `spdx`, `vex`, `raw`). Validated in the CLI layer so a
+/// mistyped value is a usage error (exit 2), not a runtime error (Ben#7).
+const SBOM_FORMAT_VALUES: &[&str] = &["cyclonedx", "cdx", "spdx", "vex", "raw"];
+
+/// `watch add --kind` values — exactly what `watchlists::add_watch_item`
+/// accepts (docs/CLI.md `trace watch add`). Validated in the CLI layer so a
+/// mistyped kind is a usage error (exit 2) listing the allowed values (Ben#7).
+const WATCH_KIND_VALUES: &[&str] = &["cve", "keyword", "product", "vendor", "ecosystem", "package"];
+
 /// Validate a comma-separated enum filter (`--status`, `--severity`):
 /// every non-empty part must be one of `allowed`. Pure function so the
 /// rules are unit-testable; the CLI wrapper turns a violation into a
@@ -373,6 +392,56 @@ fn validate_enum_filter(value: &str, allowed: &[&str], flag: &str) -> String {
         usage_error(format!("{flag}: {e}"));
     }
     value.to_string()
+}
+
+/// Ben#3: the CLI `--json` list envelope. Every list command prints one
+/// object — `{"items": [...], "total": N}` — never a bare array. `total` is
+/// the full match count BEFORE `--limit`/`--offset` cut the page, so
+/// `items.len() < total` means more rows exist. Paginated lists (`feed list`,
+/// `component list`) additionally carry `limit` and `offset` fields.
+/// Compatibility: `project list`, `finding list`, `project history` and
+/// `vuln search` printed a bare array before — scripts switch from
+/// `jq '.[0].id'` to `jq '.items[0].id'` (docs/CLI.md).
+fn list_envelope<T: serde::Serialize>(items: &[T], total: i64) -> serde_json::Value {
+    serde_json::json!({ "items": items, "total": total })
+}
+
+/// Ben#5: `--offset M --limit N` on top of the lib's 1-based `page`/`per_page`
+/// pagination. The lib clamps `per_page` (feed: 200, components: 500), so a
+/// large `--limit` is fetched page by page instead of being silently capped
+/// (`--limit 10000` used to print 500 of 765 rows with no way further), and
+/// `--offset M` skips exactly M rows even when M is not page-aligned.
+/// `fetch(page, per_page)` returns the lib's `(items, total)`; `total` is the
+/// full match count, `items` the requested window. Pure over the closure so
+/// the window rule is unit-testable without a database.
+fn fetch_paged<T>(
+    offset: i64,
+    limit: i64,
+    per_page_cap: i64,
+    mut fetch: impl FnMut(i64, i64) -> Result<(Vec<T>, i64)>,
+) -> Result<(Vec<T>, i64)> {
+    let want = limit.max(0) as usize;
+    let per = limit.clamp(1, per_page_cap);
+    let mut page = offset.max(0) / per + 1;
+    let skip = (offset.max(0) % per) as usize;
+    let mut items: Vec<T> = Vec::new();
+    let mut total: i64;
+    loop {
+        let (mut it, t) = fetch(page, per)?;
+        total = t;
+        let fetched = it.len();
+        // `skip` is always < per, so it can only reach/exceed a SHORT (last)
+        // page — which means the offset sits at or beyond the result set.
+        if skip >= fetched { break; }
+        if skip > 0 { it = it.split_off(skip); }
+        if items.len() < want {
+            let take = (want - items.len()).min(it.len());
+            items.extend(it.into_iter().take(take));
+        }
+        if fetched < per as usize || items.len() >= want { break; }
+        page += 1;
+    }
+    Ok((items, total))
 }
 
 /// Resolve a finding by full id or unique id prefix (same rule as `finding show`).
@@ -760,16 +829,30 @@ async fn run(cli: Cli) -> Result<()> {
     let cmd = cli.cmd.clone();
     match cmd {
         Cmd::Feed(c) => match c {
-            FeedCmd::List { kind, severity, source, product, since, unread, affected, q, limit, json } => {
+            FeedCmd::List { kind, severity, source, product, since, unread, affected, q, limit, offset, json } => {
                 let since_q = match parse_since(&since) { Ok(v) => v, Err(e) => usage_error(e) };
                 let kind = kind.map(|k| validate_enum_filter(&k, FEED_KIND_VALUES, "--kind"));
                 let severity = severity.map(|s| validate_enum_filter(&s, FEED_SEVERITY_VALUES, "--severity"));
-                let (mut items, total) = list_feed(&db, &FeedQuery { event_type: kind, severity, source, product, since: since_q, unread: Some(unread), affected_only: Some(affected), q, per_page: Some(limit), ..Default::default() })?;
+                // Ben#5: `--offset`/`--limit` page through the lib's 1-based
+                // pagination (per_page capped at 200) instead of silently
+                // dropping everything beyond the first page.
+                let (items, total) = fetch_paged(offset, limit, 200, |page, per| {
+                    list_feed(&db, &FeedQuery {
+                        event_type: kind.clone(), severity: severity.clone(), source: source.clone(),
+                        product: product.clone(), since: since_q.clone(), unread: Some(unread),
+                        affected_only: Some(affected), q: q.clone(),
+                        page: Some(page), per_page: Some(per), ..Default::default()
+                    })
+                })?;
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({"items": items, "total": total}))?);
+                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({"items": items, "total": total, "limit": limit, "offset": offset}))?);
                 } else {
-                    println!("{} entries (showing {}) · since {}\n", total, items.len(), since);
-                    for it in items.iter_mut() {
+                    if (offset + items.len() as i64) < total {
+                        println!("{} entries · showing {} of {} (use --offset {} for the next page) · since {}\n", total, items.len(), total, offset + items.len() as i64, since);
+                    } else {
+                        println!("{} entries (showing {}) · since {}\n", total, items.len(), since);
+                    }
+                    for it in &items {
                         let sev = it.severity.clone().unwrap_or_else(|| "unknown".into());
                         let flag = if !it.affected_assets.is_empty() { paint("1;97;41", " AFFECTS YOU ", color) } else { String::new() };
                         let unread_mark = if it.read_at.is_none() { "●" } else { " " };
@@ -778,14 +861,15 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                 }
             }
-            FeedCmd::Sync { source } => {
+            FeedCmd::Sync { source, json } => {
                 let engine = Engine::new(Arc::new(db))?;
                 let known: Vec<String> = engine::list_sources(&engine.db)?.into_iter().map(|s| s.id).collect();
                 let ids: Vec<String> = match source {
                     Some(s) => {
-                        // A mistyped source must fail the command (exit 1) instead
-                        // of printing ✗ and exiting 0 — scripts rely on the exit
-                        // code contract in docs/CLI.md.
+                        // A mistyped source must fail the command instead of
+                        // printing ✗ and exiting 0. It stays exit 1 — the one
+                        // documented exception to the exit-2 value-error rule
+                        // (docs/CLI.md exit codes).
                         if !known.iter().any(|k| k == &s) {
                             return Err(anyhow!("unknown source '{s}' (available: {})", known.join(", ")));
                         }
@@ -793,13 +877,31 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                     None => known,
                 };
+                // Ben#8: with --json the per-source outcomes go to stdout as
+                // one JSON document; the progress lines stay on stderr so
+                // stdout remains machine-readable (stream discipline).
+                let mut results = Vec::new();
+                let mut ok = true;
                 for id in ids {
                     eprintln!("syncing {id} …");
                     match engine.run_source(&id, true).await {
-                        Some(o) if o.ok => eprintln!("  ✓ {id}: {}", o.detail),
-                        Some(o) => eprintln!("  ✗ {id}: {}", o.error.unwrap_or_default()),
-                        None => eprintln!("  … {id} is already syncing"),
+                        Some(o) if o.ok => {
+                            eprintln!("  ✓ {id}: {}", o.detail);
+                            results.push(serde_json::json!({"source": id, "status": "ok", "detail": o.detail}));
+                        }
+                        Some(o) => {
+                            eprintln!("  ✗ {id}: {}", o.error.clone().unwrap_or_default());
+                            ok = false;
+                            results.push(serde_json::json!({"source": id, "status": "error", "error": o.error}));
+                        }
+                        None => {
+                            eprintln!("  … {id} is already syncing");
+                            results.push(serde_json::json!({"source": id, "status": "already_syncing"}));
+                        }
                     }
+                }
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({"ok": ok, "results": results}))?);
                 }
             }
             FeedCmd::Read { all, cve } => {
@@ -823,13 +925,18 @@ async fn run(cli: Cli) -> Result<()> {
                 let ex = cve.as_ref().map(|c| exposure::explain(&db, &c.id)).transpose()?;
                 print_feed_post(&it, cve.as_ref(), ex.as_ref());
             }
-            FeedCmd::Sources => {
+            FeedCmd::Sources { json } => {
                 // P3: the count is the feed entries currently STORED from this
                 // source (all syncs, after retention) — not the per-run fetch
                 // number the sync log reports. Label and legend say so instead
                 // of a bare "items" that reads like the sync count.
+                let sources = engine::list_sources(&db)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&list_envelope(&sources, sources.len() as i64))?);
+                    return Ok(());
+                }
                 println!("{:<18} {:>6} {:<16}  {}", "SOURCE", "EVERY", "LAST RUN", "STATE");
-                for s in engine::list_sources(&db)? {
+                for s in sources {
                     let st = if !s.enabled { "off".into() } else if let Some(e) = &s.last_error { format!("error: {}", trunc(e, 70)) } else { format!("ok · {} items stored", s.items_total) };
                     println!("{:<18} {:>5}m  {:<16}  {}", s.id, s.interval_minutes, s.last_run_at.as_deref().map(|x| &x[..x.len().min(16)]).unwrap_or("never"), st);
                 }
@@ -838,12 +945,21 @@ async fn run(cli: Cli) -> Result<()> {
         },
         Cmd::Vuln(c) => match c {
             VulnCmd::Search { q, limit, json } => {
-                let rows = if let Some(id) = cve::normalize_cve_id(&q) {
-                    let mut r = cve::list_cves(&db, &cve::CveQuery { q: Some(id.clone()), per_page: Some(1), ..Default::default() })?.0;
-                    if r.is_empty() { if let Some(c) = get_cve(&db, &id)? { r.push(c); } }
-                    r
-                } else { cve::search_cves(&db, &q, limit)? };
-                if json { println!("{}", serde_json::to_string_pretty(&rows)?); } else {
+                let (rows, total) = if let Some(id) = cve::normalize_cve_id(&q) {
+                    let (mut r, mut total) = cve::list_cves(&db, &cve::CveQuery { q: Some(id.clone()), per_page: Some(1), ..Default::default() })?;
+                    if r.is_empty() { if let Some(c) = get_cve(&db, &id)? { total = 1; r.push(c); } }
+                    (r, total)
+                } else {
+                    let rows = cve::search_cves(&db, &q, limit)?;
+                    // Ben#3: search_cves ranks and cuts to `limit` without
+                    // reporting the match count; list_cves applies the same
+                    // LIKE predicate (id/title/summary/products/merged ids),
+                    // so its total is the honest pre-limit count for the
+                    // envelope.
+                    let (_, total) = cve::list_cves(&db, &cve::CveQuery { q: Some(q.clone()), per_page: Some(1), ..Default::default() })?;
+                    (rows, total)
+                };
+                if json { println!("{}", serde_json::to_string_pretty(&list_envelope(&rows, total))?); } else {
                     for c in &rows {
                         println!("{} {:<18} {:>5} {} {}{}", sev_label(&c.severity, color), c.id, c.cvss31_score.map(|s| format!("{s:.1}")).unwrap_or_default(), if c.kev { "KEV " } else { "    " }, if c.local_match { "AFFECTS YOU  " } else { "" }, trunc(c.title.as_deref().or(c.summary.as_deref()).unwrap_or(""), 80));
                     }
@@ -896,7 +1012,7 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Project(c) => match c {
             ProjectCmd::List { json } => {
                 let ps = list_projects(&db)?;
-                if json { println!("{}", serde_json::to_string_pretty(&ps)?); return Ok(()); }
+                if json { println!("{}", serde_json::to_string_pretty(&list_envelope(&ps, ps.len() as i64))?); return Ok(()); }
                 if ps.is_empty() { println!("No projects yet. Add one: trace project add <name> --path <dir> --scan"); return Ok(()); }
                 println!("{:<36} {:<10} {:>5} {:>4} {:>4} {:>4}  {}", "ID", "TYPE", "COMPS", "CRIT", "HIGH", "OPEN", "NAME");
                 for p in ps { println!("{:<36} {:<10} {:>5} {:>4} {:>4} {:>4}  {}", p.id, p.source_type, p.components, p.critical_findings, p.high_findings, p.open_findings, p.name); }
@@ -1041,6 +1157,9 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             ProjectCmd::Sbom { project, format, import, output } => {
+                // Ben#7: a mistyped --format is a usage error (exit 2) that
+                // lists the allowed values, not a runtime error (exit 1).
+                let format = validate_enum_filter(&format, SBOM_FORMAT_VALUES, "--format");
                 let project = resolve_project(&db, &project)?;
                 let p = projects::get_project(&db, &project)?.ok_or_else(|| anyhow!("project not found"))?;
                 if let Some(file) = import {
@@ -1080,9 +1199,13 @@ async fn run(cli: Cli) -> Result<()> {
                     Some(w) => Some(resolve_project(&db, w)?),
                 };
                 let c = db.lock();
+                // Ben#3: the list query is capped at 100 rows; the envelope's
+                // `total` counts ALL matching runs so `items.len() < total`
+                // honestly signals truncation.
+                let total: i64 = c.query_row("SELECT COUNT(*) FROM scan_runs r WHERE (?1 IS NULL OR r.project_id = ?1)", rusqlite::params![project_id], |r| r.get(0))?;
                 let rows: Vec<ScanRun> = c.prepare("SELECT r.id, r.project_id, p.name, r.status, r.trigger, r.engines, r.components, r.findings_total, r.findings_new, r.resolved_now, r.verified_now, r.reopened, r.error, r.started_at, r.finished_at, r.duration_ms FROM scan_runs r JOIN projects p ON p.id = r.project_id WHERE (?1 IS NULL OR r.project_id = ?1) ORDER BY r.started_at DESC LIMIT 100")?
                     .query_map(rusqlite::params![project_id], |r| { let e: String = r.get(5)?; Ok(ScanRun { id: r.get(0)?, project_id: r.get(1)?, project_name: r.get(2)?, status: r.get(3)?, trigger: r.get(4)?, engines: serde_json::from_str(&e).unwrap_or_default(), components: r.get(6)?, findings_total: r.get(7)?, findings_new: r.get(8)?, resolved_now: r.get(9)?, verified_now: r.get(10)?, reopened: r.get(11)?, error: r.get(12)?, started_at: r.get(13)?, finished_at: r.get(14)?, duration_ms: r.get(15)? }) })?.collect::<rusqlite::Result<Vec<_>>>()?;
-                if json { println!("{}", serde_json::to_string_pretty(&rows)?); } else if rows.is_empty() {
+                if json { println!("{}", serde_json::to_string_pretty(&list_envelope(&rows, total))?); } else if rows.is_empty() {
                     println!("No scan runs recorded yet.");
                 } else {
                     println!("{:<16}  {:<9} {:<9} {:<22} {:>5} {:>4} {:>8} {:>8} {:>7}", "STARTED", "STATUS", "TRIGGER", "PROJECT", "COMPS", "NEW", "RESOLVED", "VERIFIED", "MS");
@@ -1097,20 +1220,29 @@ async fn run(cli: Cli) -> Result<()> {
             }
         },
         Cmd::Component(c) => match c {
-            ComponentCmd::List { project, q, outdated, vulnerable, limit, json } => {
+            ComponentCmd::List { project, q, outdated, vulnerable, limit, offset, json } => {
                 // --project resolves id, unique id prefix or exact project
                 // name; an unresolvable value fails (exit 1) instead of
                 // silently listing 0 components (same rule as finding list).
                 let project = project.as_deref().map(|p| resolve_project_arg(&db, p)).transpose()?;
-                let (items, total) = projects::list_components(&db, project.as_deref(), q.as_deref(), None, vulnerable, outdated, 1, limit)?;
-                if json { println!("{}", serde_json::to_string_pretty(&serde_json::json!({"items": items, "total": total}))?); } else {
+                // Ben#5: `--offset`/`--limit` page through the lib's 1-based
+                // pagination (per_page capped at 500) instead of silently
+                // dropping everything beyond the first page.
+                let (items, total) = fetch_paged(offset, limit, 500, |page, per| {
+                    projects::list_components(&db, project.as_deref(), q.as_deref(), None, vulnerable, outdated, page, per)
+                })?;
+                if json { println!("{}", serde_json::to_string_pretty(&serde_json::json!({"items": items, "total": total, "limit": limit, "offset": offset}))?); } else {
                     for c in &items {
                         let out = c.version.as_ref().zip(c.latest_version.as_ref()).map(|(v, l)| version::is_older(v, l)).unwrap_or(false);
                         let types = ["apk","deb","rpm","oci","generic","unknown","syft"];
                         if types.contains(&c.ecosystem.as_str()) && c.ecosystem != "oci" { continue; }
                         println!("{:<12} {:<28} {:<16} {}{}{}", c.ecosystem, trunc(&c.name, 28), c.version.clone().unwrap_or_default(), if out { format!("→ {} ", c.latest_version.clone().unwrap_or_default()) } else { String::new() }, if c.open_findings > 0 { format!(" {} open ({})", c.open_findings, c.highest_severity.clone().unwrap_or_default()) } else { String::new() }, if c.is_container { " [container]" } else { "" });
                     }
-                    println!("{total} components");
+                    if (offset + items.len() as i64) < total {
+                        println!("{} components · showing {} of {} (use --offset {} for the next page)", total, items.len(), total, offset + items.len() as i64);
+                    } else {
+                        println!("{total} components");
+                    }
                 }
             }
             ComponentCmd::Fix { id, version, apply } => {
@@ -1218,8 +1350,11 @@ async fn run(cli: Cli) -> Result<()> {
                 // silently listing 0 findings.
                 let project_id = project.as_deref().map(|p| resolve_project_arg(&db, p)).transpose()?;
                 let mut fs = findings::list_findings(&db, &findings::FindingQuery { project_id, status: Some(status.unwrap_or_else(|| "active".into())), severity, q, kev: if kev { Some(true) } else { None }, ..Default::default() })?;
-                fs.truncate(limit as usize);
-                if json { println!("{}", serde_json::to_string_pretty(&fs)?); } else {
+                // Ben#3: the envelope's `total` is the full match count BEFORE
+                // `--limit` truncates the page.
+                let total = fs.len() as i64;
+                fs.truncate(limit.max(0) as usize);
+                if json { println!("{}", serde_json::to_string_pretty(&list_envelope(&fs, total))?); } else {
                     println!("{:<8} {:<8} {:<30} {:<34} {}", "SEV", "STATUS", "CVE/ADVISORY", "PROJECT · COMPONENT", "ID");
                     for f in &fs {
                         let tag = status_tag(&f.status);
@@ -1343,8 +1478,10 @@ async fn run(cli: Cli) -> Result<()> {
             }
         },
         Cmd::Task(c) => match c {
-            TaskCmd::List => {
-                for t in findings::list_tasks(&db)? {
+            TaskCmd::List { json } => {
+                let tasks = findings::list_tasks(&db)?;
+                if json { println!("{}", serde_json::to_string_pretty(&list_envelope(&tasks, tasks.len() as i64))?); return Ok(()); }
+                for t in tasks {
                     let open = t.findings.iter().filter(|f| f.status == "open" || f.status == "in_progress").count();
                     println!("{} {:<9} {:<7} {}  ({} findings, {open} open)", &t.id[..8], t.status, t.priority, t.title, t.findings.len());
                 }
@@ -1357,13 +1494,21 @@ async fn run(cli: Cli) -> Result<()> {
             TaskCmd::Remove { id } => { findings::delete_task(&db, &id)?; println!("removed"); }
         },
         Cmd::Watch(c) => match c {
-            WatchCmd::List => {
-                for l in watchlists::list_watchlists(&db)? {
+            WatchCmd::List { json } => {
+                let lists = watchlists::list_watchlists(&db)?;
+                if json { println!("{}", serde_json::to_string_pretty(&list_envelope(&lists, lists.len() as i64))?); return Ok(()); }
+                for l in lists {
                     println!("{}  {}  ({} items, {} unread matches)", l.id, l.name, l.items.len(), l.unread);
                     for it in &l.items { println!("    {:<8} {}  {}", it.kind, it.value, it.id); }
                 }
             }
-            WatchCmd::Add { value, kind, list, label } => { let it = watchlists::add_watch_item(&db, list.as_deref().unwrap_or("default"), &kind, &value, label.as_deref())?; println!("Watching {} {}", it.kind, it.value); }
+            WatchCmd::Add { value, kind, list, label } => {
+                // Ben#7: a mistyped --kind is a usage error (exit 2) listing
+                // the allowed values, not the lib's runtime error (exit 1).
+                let kind = validate_enum_filter(&kind, WATCH_KIND_VALUES, "--kind");
+                let it = watchlists::add_watch_item(&db, list.as_deref().unwrap_or("default"), &kind, &value, label.as_deref())?;
+                println!("Watching {} {}", it.kind, it.value);
+            }
             WatchCmd::Remove { id } => { watchlists::remove_watch_item(&db, &id)?; println!("removed"); }
             WatchCmd::Show { id, json } => {
                 let items = watchlists::watchlist_feed(&db, &id)?;
@@ -1374,6 +1519,9 @@ async fn run(cli: Cli) -> Result<()> {
             }
         },
         Cmd::Report { scope, format, project, output } => {
+            // Ben#7: a mistyped --format is a usage error (exit 2) listing the
+            // allowed values, not the lib's runtime error (exit 1).
+            let format = validate_enum_filter(&format, REPORT_FORMAT_VALUES, "--format");
             // Resolve the project in the CLI layer (reports::build matches the
             // exact id only): the help promises ID or unique prefix, and an
             // unresolvable project fails with exit 1 instead of exporting all
@@ -1421,7 +1569,7 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("  next scheduled scan: {}", st.next_scan.map(|(n, t)| format!("{n} at {}", &t[..t.len().min(16)])).unwrap_or_else(|| "—".into()));
             }
         }
-        Cmd::Tools => {
+        Cmd::Tools { json } => {
             // The availability table alone could not answer "why is my scan
             // degraded?" — show each engine's outcome in the most recent scan
             // run (the same degraded rule as the scan summary) and an install
@@ -1436,8 +1584,28 @@ async fn run(cli: Cli) -> Result<()> {
                     .map(|engs| engs.into_iter().filter(|e| is_degraded_engine(&e.status)).map(|e| (e.engine, (e.status, e.detail))).collect())
                     .unwrap_or_default()
             };
+            let caps = scanners::capability_report(&db);
+            // Ben#8: --json carries the same information as the table
+            // (state, install hint, last degraded run) as one envelope;
+            // stdout stays machine-readable.
+            if json {
+                let items: Vec<serde_json::Value> = caps.iter().map(|t| {
+                    let state = if !t.enabled { "disabled" } else if !t.available { "missing" } else { "available" };
+                    let mut o = serde_json::json!({
+                        "engine": t.engine, "state": state, "available": t.available,
+                        "enabled": t.enabled, "version": t.version, "role": t.role,
+                    });
+                    if !t.available { o["install_hint"] = serde_json::Value::String(install_hint(&t.engine)); }
+                    if let Some((st, detail)) = last.get(&t.engine) {
+                        o["last_run"] = serde_json::json!({"status": st, "detail": detail});
+                    }
+                    o
+                }).collect();
+                println!("{}", serde_json::to_string_pretty(&list_envelope(&items, items.len() as i64))?);
+                return Ok(());
+            }
             println!("{:<12} {:<10} {:<10} {}", "ENGINE", "STATE", "VERSION", "ROLE");
-            for t in scanners::capability_report(&db) {
+            for t in caps {
                 let state = if !t.enabled { "disabled" } else if !t.available { "missing" } else { "available" };
                 println!("{:<12} {:<10} {:<10} {}", t.engine, state, t.version.clone().unwrap_or_default(), trunc(&t.role, 90));
                 if !t.available {
@@ -1810,6 +1978,122 @@ mod cli_validation_tests {
         let e = resolve_project_arg(&db, "beta-service").unwrap_err().to_string();
         assert!(e.contains("ambiguous project name") && e.contains("matches 2 projects"), "{e}");
         let _ = b;
+    }
+
+    // Ben#3: one --json list envelope for every list command.
+    #[test]
+    fn list_envelope_produces_items_total_shape() {
+        let v = list_envelope(&["a", "b"], 5);
+        assert_eq!(v["total"], 5, "total is the full match count, not the page size");
+        assert_eq!(v["items"].as_array().unwrap().len(), 2);
+        // empty list still carries both keys
+        let e = list_envelope(&Vec::<String>::new(), 0);
+        assert_eq!(e["items"].as_array().unwrap().len(), 0);
+        assert_eq!(e["total"], 0);
+    }
+
+    // Ben#5: the --offset/--limit window rule over the lib's capped pages.
+    #[test]
+    fn fetch_paged_windows_offset_limit_and_cap() {
+        // 765 fake rows; the lib caps a page at `cap` rows (components 500,
+        // feed 200) — fetch_paged must reach every row via --offset.
+        let data: Vec<i64> = (0..765).collect();
+        let paged = |offset: i64, limit: i64, cap: i64| {
+            fetch_paged(offset, limit, cap, |page, per| {
+                let start = (((page - 1) * per) as usize).min(data.len());
+                let end = (start + per as usize).min(data.len());
+                Ok((data[start..end].to_vec(), data.len() as i64))
+            })
+        };
+        // a limit above the cap is fetched page by page — no silent cap
+        let (items, total) = paged(0, 10000, 500).unwrap();
+        assert_eq!(items.len(), 765, "limit 10000 must return all rows, not 500");
+        assert_eq!(total, 765);
+        // offset pages exactly, even when not page-aligned
+        let (items, total) = paged(500, 500, 500).unwrap();
+        assert_eq!(items.len(), 265, "offset 500 skips the first 500 rows");
+        assert_eq!(items[0], 500);
+        assert_eq!(total, 765);
+        let (items, _) = paged(700, 100, 500).unwrap();
+        assert_eq!(items.len(), 65, "offset 700 limit 100 → rows 700..765");
+        assert_eq!(items[0], 700);
+        // offset at/beyond the end yields an empty page with an honest total
+        let (items, total) = paged(765, 10, 500).unwrap();
+        assert!(items.is_empty());
+        assert_eq!(total, 765);
+        let (items, total) = paged(1000, 10, 500).unwrap();
+        assert!(items.is_empty() && total == 765);
+        // small limit stays a single page; the feed cap 200 pages the same way
+        let (items, _) = paged(0, 25, 200).unwrap();
+        assert_eq!(items.len(), 25);
+        let (items, _) = paged(0, 10000, 200).unwrap();
+        assert_eq!(items.len(), 765, "feed cap 200 must also page through all rows");
+        // limit 0 returns no rows but keeps the honest total
+        let (items, total) = paged(0, 0, 500).unwrap();
+        assert!(items.is_empty() && total == 765);
+    }
+
+    // Ben#7: report --format values = the reports::export match arms.
+    #[test]
+    fn report_format_values_accept_documented_and_reject_typo() {
+        for f in ["html", "json", "csv", "feed_csv", "pdf"] {
+            assert!(check_enum_filter(f, REPORT_FORMAT_VALUES).is_ok(), "{f} must be a valid --format");
+        }
+        let e = check_enum_filter("nonsense", REPORT_FORMAT_VALUES).unwrap_err();
+        assert!(e.contains("nonsense") && e.contains("allowed:") && e.contains("feed_csv"), "error names value and allowed list: {e}");
+        // clap parses the command; the CLI layer rejects the value with exit 2
+        // before reports::export would fail with exit 1.
+        assert!(Cli::try_parse_from(["ephemora", "report", "--format", "nonsense"]).is_ok());
+    }
+
+    // Ben#7: project sbom --format values = the export match arms in trace.rs.
+    #[test]
+    fn sbom_format_values_accept_documented_and_reject_typo() {
+        for f in ["cyclonedx", "cdx", "spdx", "vex", "raw"] {
+            assert!(check_enum_filter(f, SBOM_FORMAT_VALUES).is_ok(), "{f} must be a valid sbom --format");
+        }
+        let e = check_enum_filter("nonsense", SBOM_FORMAT_VALUES).unwrap_err();
+        assert!(e.contains("nonsense") && e.contains("allowed:") && e.contains("cyclonedx"), "{e}");
+    }
+
+    // Ben#7: watch add --kind values must match watchlists::add_watch_item's
+    // accepted set exactly — the CLI validates with exit 2 before the lib
+    // would fail with exit 1.
+    #[test]
+    fn watch_kind_values_match_the_lib_contract() {
+        let db = Db::open_in_memory().unwrap();
+        for k in WATCH_KIND_VALUES {
+            assert!(check_enum_filter(k, WATCH_KIND_VALUES).is_ok());
+            // the lib accepts every documented kind on the seeded default list
+            let r = ephemora_core::watchlists::add_watch_item(&db, "default", k, &format!("probe-{k}"), None);
+            assert!(r.is_ok(), "lib must accept documented kind {k}: {:?}", r.err());
+        }
+        // the lib rejects a bogus kind — the CLI now rejects it earlier (exit 2)
+        assert!(ephemora_core::watchlists::add_watch_item(&db, "default", "nonsense", "x", None).is_err());
+        let e = check_enum_filter("nonsense", WATCH_KIND_VALUES).unwrap_err();
+        assert!(e.contains("nonsense") && e.contains("allowed:") && e.contains("keyword"), "{e}");
+    }
+
+    // Ben#5/Ben#8: the new --offset and --json flags parse.
+    #[test]
+    fn new_paging_and_json_flags_parse() {
+        let cli = Cli::try_parse_from(["ephemora", "feed", "list", "--offset", "50", "--limit", "10", "--json"]).unwrap();
+        let Cmd::Feed(FeedCmd::List { offset, limit, json, .. }) = cli.cmd else { panic!("expected feed list") };
+        assert_eq!(offset, 50);
+        assert_eq!(limit, 10);
+        assert!(json);
+        let cli = Cli::try_parse_from(["ephemora", "component", "list", "--offset", "500"]).unwrap();
+        let Cmd::Component(ComponentCmd::List { offset, .. }) = cli.cmd else { panic!("expected component list") };
+        assert_eq!(offset, 500);
+        for args in [
+            vec!["ephemora", "feed", "sync", "--json"],
+            vec!["ephemora", "feed", "sources", "--json"],
+            vec!["ephemora", "task", "list", "--json"],
+            vec!["ephemora", "watch", "list", "--json"],
+            vec!["ephemora", "tools", "--json"],
+        ] {
+            assert!(Cli::try_parse_from(args.clone()).is_ok(), "must parse: {args:?}");
+        }
     }
 }
 
