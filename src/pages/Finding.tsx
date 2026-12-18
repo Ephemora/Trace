@@ -14,12 +14,37 @@ import { CreateTaskModal } from "./Findings";
 
 const PRIORITIES = ["none", "low", "medium", "high", "urgent"];
 
+/**
+ * Tom#5: lockfile-only fix — the manifest was NOT edited. The backend fixers never
+ * rewrite manifests (core/src/fixers.rs reports package.json & co. as "range-based
+ * manifest" skips), so when a preview lists lockfiles in `updated_files` while
+ * `skipped` names a manifest, that manifest still pins the old version and the
+ * next `npm install` reverts the fix silently — VERIFIED would be a lie.
+ * Derived from FixResult fields only (the exact pin read is backend, follow-up).
+ * Returns the manifest file name to warn about, or null when no lockfile change
+ * is in play or every relevant manifest was edited. Containment skips (full paths,
+ * "symbolic link"/"outside the project folder") never match: they are not bare
+ * manifest file names.
+ */
+export function uneditedManifest(fix: Pick<FixResult, "updated_files" | "skipped">): string | null {
+  if (!fix.updated_files.length) return null;
+  const MANUAL_MANIFESTS = new Set(["package.json", "cargo.toml", "pyproject.toml", "go.sum", "poetry.lock", "yarn.lock", "pnpm-lock.yaml", "pipfile.lock", "gemfile", "build.gradle", "directory.packages.props"]);
+  for (const s of fix.skipped ?? []) {
+    const file = s.split(":")[0].trim();
+    const low = file.toLowerCase();
+    if (MANUAL_MANIFESTS.has(low) || low.endsWith(".csproj")) return file;
+  }
+  return null;
+}
+
 export function FindingPage({ id }: { id: string }) {
   const { t } = useI18n();  const { toast, bump } = useStore();
   const { data, loading, error, reload, setData } = useAsync(() => api.finding(id), [id]);
   const [verifyState, setVerifyState] = useState<"idle" | "running" | "done" | "stuck">("idle");
   const [verifyResult, setVerifyResult] = useState<any>(null);
   const [fixResult, setFixResult] = useState<FixResult | null>(null);
+  // Tom#5: manifest not edited while lockfiles were — warn about the revert risk.
+  const manifestWarn = fixResult ? uneditedManifest(fixResult) : null;
   const [fixBusy, setFixBusy] = useState(false);
   const [taskOpen, setTaskOpen] = useState(false);
   const [note, setNote] = useState("");
@@ -289,6 +314,9 @@ export function FindingPage({ id }: { id: string }) {
                           <div className="muted" style={{ fontSize: 12.5, marginTop: 6 }}>{t("fd.previewNoEdit")}</div>
                         )}
                         <div style={{ marginTop: 8 }}><CodeLine command={fixResult.command} /></div>
+                        {/* Tom#5: lockfile-only fix — the manifest still pins the old
+                            version and the next `npm install` would revert the fix. */}
+                        {manifestWarn ? <div className="banner warn" role="status" style={{ marginTop: 8 }}>{t("ui2.pinWarning", { file: manifestWarn })}</div> : null}
                         {fixResult.skipped?.length ? <div className="muted" style={{ fontSize: 12.5, marginTop: 8 }}><b>{t("assets.manualSteps")}</b><ul className="prose" style={{ margin: "4px 0 0", paddingLeft: 16 }}>{fixResult.skipped.map((s: string, i: number) => <li key={i}>{s}</li>)}</ul></div> : null}
                         {fixResult.manual ? <div className="muted" style={{ fontSize: 12.5, marginTop: 8 }}>{t("fd.noLockfile", { name: f.component_name })}</div> : null}
                         <div className="row gap-8 wrap" style={{ marginTop: 10 }}>
@@ -315,6 +343,9 @@ export function FindingPage({ id }: { id: string }) {
                           <Button variant="primary" icon={<ShieldCheck />} onClick={runVerify} busy={verifyState === "running"}>{t("fd.verifyByRescan")}</Button>
                           <Button icon={<Terminal />} variant="ghost" onClick={() => setFixResult(null)}>{t("fd.showOptionsAgain")}</Button>
                         </div>
+                        {/* Tom#5: the warning stays visible after applying — verifying
+                            against a reverted manifest would be a false VERIFIED. */}
+                        {manifestWarn ? <div className="banner warn" role="status" style={{ marginTop: 8 }}>{t("ui2.pinWarning", { file: manifestWarn })}</div> : null}
                         <div className="muted" style={{ fontSize: 12.5, marginTop: 8 }}>{t("fd.verifyExplains")}</div>
                       </div>
                     )}

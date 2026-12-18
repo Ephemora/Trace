@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { translate, type MessageKey } from "./i18n";
-import { degradedEngines, engineStatusLabel, isDegradedRunStatus, runChipTooltip, runStatusLabel, runStatusTone, triggerLabel } from "./scanStatus";
+import { degradedEngines, engineStatusLabel, isDegradedRunStatus, okRunGaps, runChipTooltip, runStatusLabel, runStatusTone, triggerLabel } from "./scanStatus";
 import type { ScanRun } from "./types";
 
 // Live translator (en is the default language in the test env). A missing key would come
@@ -59,6 +59,25 @@ describe("degradedEngines", () => {
   });
 });
 
+describe("okRunGaps (Sandra#3)", () => {
+  it("names exactly the not-installed engines of an ok run — the silent coverage gap", () => {
+    // Sandra's real case: trivy never installed, run still "ok" (the backend does
+    // not degrade for missing optional tools, core aggregate_scan_status).
+    const r = run({ status: "ok", engines: [
+      { engine: "trivy", status: "not-installed", version: null as unknown as string, detail: "", findings: 0, duration_ms: 0 },
+      { engine: "grype", status: "ok", version: "0.74.0", detail: "", findings: 4, duration_ms: 900 },
+      { engine: "osv-scanner", status: "skipped", version: null as unknown as string, detail: "", findings: 0, duration_ms: 0 },
+    ] });
+    expect(okRunGaps(r).map((e) => e.engine)).toEqual(["trivy"]);
+  });
+  it("is empty for healthy runs, runs without engine rows, and null", () => {
+    expect(okRunGaps(run({ status: "ok" }))).toEqual([]); // fixture has no not-installed engine
+    expect(okRunGaps(run({ engines: [] }))).toEqual([]);
+    expect(okRunGaps(null)).toEqual([]);
+    expect(okRunGaps(undefined)).toEqual([]);
+  });
+});
+
 describe("runChipTooltip", () => {
   it("names the degraded engines of a partial run, with translated statuses, and omits healthy ones", () => {
     const tip = runChipTooltip(t, "partial", run());
@@ -85,6 +104,27 @@ describe("runChipTooltip", () => {
   it("shows no tooltip when the run has neither an error nor degraded engines (no empty claims)", () => {
     const healthy: ScanRun = run({ status: "partial", engines: [{ engine: "grype", status: "ok", version: "0.74.0", detail: "", findings: 4, duration_ms: 900 }] });
     expect(runChipTooltip(t, "partial", healthy)).toBeUndefined();
+  });
+
+  it("Sandra#3: an ok run with a not-installed engine names the gap instead of staying silent", () => {
+    const r = run({ status: "ok", engines: [
+      { engine: "trivy", status: "not-installed", version: null as unknown as string, detail: "", findings: 0, duration_ms: 0 },
+      { engine: "grype", status: "ok", version: "0.74.0", detail: "", findings: 4, duration_ms: 900 },
+    ] });
+    const tip = runChipTooltip(t, "ok", r);
+    expect(tip).toBeTruthy();
+    expect(tip).toContain("trivy · " + translate("engSt.not-installed"));
+    expect(tip).not.toContain("grype"); // the ok engine is not claimed as a gap
+    // The hint points at the actionable place (System → Scanners / trace doctor).
+    expect(tip).toContain("trace doctor");
+  });
+
+  it("an ok run whose only non-ok engines are skipped/disabled stays quiet (justified states)", () => {
+    const r = run({ status: "ok", engines: [
+      { engine: "cargo-audit", status: "skipped", version: null as unknown as string, detail: "", findings: 0, duration_ms: 0 },
+      { engine: "grype", status: "ok", version: "0.74.0", detail: "", findings: 4, duration_ms: 900 },
+    ] });
+    expect(runChipTooltip(t, "ok", r)).toBeUndefined();
   });
 });
 
