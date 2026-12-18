@@ -281,7 +281,17 @@ pub fn explain(db: &Db, cve_id: &str) -> Result<Explanation> {
         s.push(format!("CISA lists it in the Known Exploited Vulnerabilities catalogue{} — exploitation in the wild is known.", cve.kev_date_added.as_ref().map(|d| format!(" (added {d})")).unwrap_or_default()));
     }
     if let Some(e) = cve.epss_score {
-        s.push(format!("EPSS estimates a {:.1}% probability of exploitation in the next 30 days (percentile {:.0}).", e * 100.0, cve.epss_percentile.unwrap_or(0.0) * 100.0));
+        // Root cause of the "percentile 0" finding (F1): `epss_percentile` is
+        // only ever written by the FIRST.org daily dump (sources/epss.rs).
+        // Scanner/OSV ingest fills `epss_score` WITHOUT a percentile, so until
+        // the next dump re-scores the advisory the column is NULL — rendering
+        // NULL as "percentile 0" would claim the bottom of the scale next to
+        // a real probability. The percentile clause is only printed when the
+        // field is actually present; otherwise it is left out (not guessed).
+        match cve.epss_percentile {
+            Some(p) => s.push(format!("EPSS estimates a {:.1}% probability of exploitation in the next 30 days (percentile {:.0}).", e * 100.0, p * 100.0)),
+            None => s.push(format!("EPSS estimates a {:.1}% probability of exploitation in the next 30 days.", e * 100.0)),
+        }
     }
     if !cve.has_exploit && !cve.kev {
         s.push("No confirmed external exploit of your installation has been identified.".into());
@@ -436,7 +446,37 @@ mod tests {
         assert_eq!(e.recommendation, "No action required for your recorded assets.");
     }
 
-    /// B5 guard: ignored findings must not override an active one — the open
+    /// F1: the EPSS sentence must never print "percentile 0" for a missing
+/// percentile. A CVE row scored by scanner/OSV ingest carries `epss_score`
+/// without `epss_percentile` (only the FIRST.org daily dump writes the
+/// percentile) — until then the clause is omitted, not guessed as 0.
+#[test]
+fn epss_sentence_omits_percentile_when_field_is_null() {
+    let db = Db::open_in_memory().unwrap();
+    seed_asset(&db, "zbus_names", "4.3.5");
+    seed_finding(&db, "f1", "CVE-2026-0101", "open", "[]", None);
+    let ts = crate::db::now();
+    {
+        let c = db.lock();
+        // scanner-shaped CVE row: epss_score set, epss_percentile NULL
+        c.execute("INSERT INTO cves (id, severity, epss_score, epss_percentile, created_at, updated_at) VALUES ('CVE-2026-0101','high',0.56,NULL,?1,?1)", params![ts]).unwrap();
+    }
+    let e = explain(&db, "CVE-2026-0101").unwrap();
+    let epss_sentence = e.sentences.iter().find(|s| s.contains("EPSS estimates")).expect("an EPSS sentence exists").clone();
+    assert!(epss_sentence.contains("56.0%"), "the probability must be printed, got: {epss_sentence}");
+    assert!(!epss_sentence.contains("percentile"), "no percentile clause when the field is NULL, got: {epss_sentence}");
+
+    // the daily-dump row (percentile present) keeps the clause
+    {
+        let c = db.lock();
+        c.execute("UPDATE cves SET epss_percentile = 0.93 WHERE id = 'CVE-2026-0101'", []).unwrap();
+    }
+    let e = explain(&db, "CVE-2026-0101").unwrap();
+    let epss_sentence = e.sentences.iter().find(|s| s.contains("EPSS estimates")).expect("an EPSS sentence exists").clone();
+    assert!(epss_sentence.contains("(percentile 93)"), "a real percentile is printed, got: {epss_sentence}");
+}
+
+/// B5 guard: ignored findings must not override an active one — the open
     /// form stays authoritative when both exist.
     #[test]
     fn ignored_findings_do_not_override_active_ones() {

@@ -134,6 +134,10 @@ fn list_projects_where(db: &Db, r#where: &str, args: impl rusqlite::Params) -> R
 
 /// Same as `list_projects` but on an existing connection (no locking).
 pub fn list_projects_conn(c: &rusqlite::Connection, r#where: &str, args: impl rusqlite::Params) -> Result<Vec<Project>> {
+    // F2 (Diana): the buckets are disjoint — `resolved_findings` counts ONLY
+    // `resolved`, the new `ignored_findings` counts ONLY `ignored`. Before
+    // this split an ignored finding landed in the resolved bucket, so the
+    // UI's awaiting-verification number was inflated by every ignore.
     let sql = format!(
         "SELECT p.id, p.name, p.kind, p.source_type, p.source_uri, p.local_path, p.description, p.created_at, p.updated_at, p.tags,
                 (SELECT COUNT(*) FROM components c WHERE c.project_id = p.id),
@@ -142,7 +146,8 @@ pub fn list_projects_conn(c: &rusqlite::Connection, r#where: &str, args: impl ru
                 (SELECT COUNT(*) FROM findings f WHERE f.project_id = p.id AND f.status IN ('open','in_progress') AND f.severity = 'high'),
                 (SELECT COUNT(*) FROM findings f WHERE f.project_id = p.id AND f.status IN ('open','in_progress') AND f.severity = 'medium'),
                 (SELECT COUNT(*) FROM findings f WHERE f.project_id = p.id AND f.status IN ('open','in_progress') AND f.severity = 'low'),
-                (SELECT COUNT(*) FROM findings f WHERE f.project_id = p.id AND f.status IN ('resolved','ignored')),
+                (SELECT COUNT(*) FROM findings f WHERE f.project_id = p.id AND f.status = 'resolved'),
+                (SELECT COUNT(*) FROM findings f WHERE f.project_id = p.id AND f.status = 'ignored'),
                 0,
                 (SELECT started_at FROM scan_runs r WHERE r.project_id = p.id ORDER BY started_at DESC LIMIT 1),
                 (SELECT status FROM scan_runs r WHERE r.project_id = p.id ORDER BY started_at DESC LIMIT 1),
@@ -153,15 +158,15 @@ pub fn list_projects_conn(c: &rusqlite::Connection, r#where: &str, args: impl ru
     let mut stmt = c.prepare(&sql)?;
     let rows = stmt
         .query_map(args, |r| {
-            let enabled: i64 = r.get(20)?;
+            let enabled: i64 = r.get(21)?;
             Ok(Project {
                 id: r.get(0)?, name: r.get(1)?, kind: r.get(2)?, source_type: r.get(3)?, source_uri: r.get(4)?, local_path: r.get(5)?,
                 description: r.get(6)?, created_at: r.get(7)?, updated_at: r.get(8)?, tags: json_vec(r.get(9)?),
                 components: r.get(10)?, open_findings: r.get(11)?, critical_findings: r.get(12)?, high_findings: r.get(13)?,
-                medium_findings: r.get(14)?, low_findings: r.get(15)?, resolved_findings: r.get(16)?,
-                outdated_components: 0, last_scan_at: r.get::<_, Option<String>>(18)?, last_scan_status: r.get::<_, Option<String>>(19)?,
-                schedule: Some(ScanSchedule { enabled: enabled != 0, interval_minutes: r.get(21)?, next_run_at: r.get(22)? }),
-                exclude_patterns: json_vec::<String>(Some(r.get::<_, String>(23)?)),
+                medium_findings: r.get(14)?, low_findings: r.get(15)?, resolved_findings: r.get(16)?, ignored_findings: r.get(17)?,
+                outdated_components: 0, last_scan_at: r.get::<_, Option<String>>(19)?, last_scan_status: r.get::<_, Option<String>>(20)?,
+                schedule: Some(ScanSchedule { enabled: enabled != 0, interval_minutes: r.get(22)?, next_run_at: r.get(23)? }),
+                exclude_patterns: json_vec::<String>(Some(r.get::<_, String>(24)?)),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -692,5 +697,33 @@ mod tests {
         store_inventory(&db, &p.id, None, &[mk(Some("Apache-2.0"))], &[], Some("test")).unwrap();
         let lic: Option<String> = { let c = db.lock(); c.query_row("SELECT license FROM components WHERE id = 'c1'", [], |r| r.get(0)).unwrap() };
         assert_eq!(lic.as_deref(), Some("Apache-2.0"));
+    }
+
+    /// F2 (Diana): the buckets are disjoint — `resolved_findings` counts ONLY
+    /// `resolved`, the new `ignored_findings` counts ONLY `ignored`. Before
+    /// the fix an ignored finding landed in the resolved bucket, so the UI's
+    /// "awaiting verification" number was inflated by every ignore.
+    #[test]
+    fn resolved_and_ignored_buckets_are_disjoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("trace.db")).unwrap();
+        let p = create_project(&db, &NewProject { name: "buckets".into(), ..Default::default() }).unwrap();
+        let ts = crate::db::now();
+        {
+            let c = db.lock();
+            c.execute("INSERT INTO components (id, project_id, name, version, ecosystem, created_at, updated_at) VALUES ('c1',?1,'lodash','4.17.20','npm',?2,?2)", params![p.id, ts]).unwrap();
+            for (id, status) in [("f_open", "open"), ("f_res", "resolved"), ("f_res2", "resolved"), ("f_ign", "ignored"), ("f_ver", "verified")] {
+                c.execute("INSERT INTO findings (id, project_id, component_id, vuln_id, engine, status, first_seen, last_seen, status_changed_at) VALUES (?1,?2,'c1',?3,'test',?4,?5,?5,?5)",
+                    params![id, p.id, format!("CVE-2024-{id}"), status, ts]).unwrap();
+            }
+        }
+        let stored = get_project(&db, &p.id).unwrap().unwrap();
+        assert_eq!(stored.resolved_findings, 2, "only resolved counts — ignored/verified stay out");
+        assert_eq!(stored.ignored_findings, 1, "the new field counts only ignored");
+        assert_eq!(stored.open_findings, 1, "open/in_progress bucket unchanged");
+        // and the fields serialize into the API row
+        let v = serde_json::to_value(&stored).unwrap();
+        assert_eq!(v["resolved_findings"], serde_json::json!(2));
+        assert_eq!(v["ignored_findings"], serde_json::json!(1));
     }
 }

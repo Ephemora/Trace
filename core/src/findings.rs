@@ -209,11 +209,22 @@ pub fn event_hash(prev_hash: &str, id: i64, created_at: &str, finding_id: &str, 
 /// events that verified; `broken_at` is the row id of the first event whose
 /// stored link or hash does not match (`None` when the chain holds, including
 /// the empty and legacy-only cases).
+///
+/// F4 (Ben): `total_events` and `unchained` make the scope visible — a trail
+/// with `ok: true, checked: 0` now also says how many events exist at all and
+/// how many of them are outside the chain (legacy/engine rows), so scripts
+/// can see that nothing was actually verified instead of reading a green
+/// `ok` into empty space. Semantics of `ok` are unchanged.
 #[derive(Debug, Clone, Serialize)]
 pub struct ChainVerification {
     pub ok: bool,
     pub checked: u64,
     pub broken_at: Option<i64>,
+    /// Every event row in scope, chained or not (`checked + unchained == total_events`).
+    pub total_events: u64,
+    /// Rows without a hash — the legacy prefix and engine events written
+    /// directly by scan.rs. They pass unchecked by design.
+    pub unchained: u64,
 }
 
 /// Verify the tamper-evident hash chain over `finding_events` (P1.7), scoped
@@ -247,6 +258,8 @@ pub fn verify_event_chain(db: &Db, project_id: Option<&str>) -> Result<ChainVeri
         None => c.prepare(sql)?.query_map([], map)?.collect::<rusqlite::Result<Vec<_>>>()?,
     };
     drop(c);
+    let total_events = rows.len() as u64;
+    let unchained = rows.iter().filter(|r| r.7.is_none()).count() as u64;
     let mut current_finding: Option<String> = None;
     let mut last_hash: Option<String> = None; // last chained row of the current finding
     let mut checked: u64 = 0;
@@ -259,12 +272,12 @@ pub fn verify_event_chain(db: &Db, project_id: Option<&str>) -> Result<ChainVeri
         let expected_prev = last_hash.clone().unwrap_or_default();
         let expected_hash = event_hash(&expected_prev, id, &created_at, &current_finding.clone().unwrap_or_default(), &action, &actor, &detail);
         if prev_hash.as_deref() != Some(expected_prev.as_str()) || hash != expected_hash {
-            return Ok(ChainVerification { ok: false, checked, broken_at: Some(id) });
+            return Ok(ChainVerification { ok: false, checked, broken_at: Some(id), total_events, unchained });
         }
         last_hash = Some(hash);
         checked += 1;
     }
-    Ok(ChainVerification { ok: true, checked, broken_at: None })
+    Ok(ChainVerification { ok: true, checked, broken_at: None, total_events, unchained })
 }
 
 /// Distinguish "field absent" (no change) from "field explicitly null" (clear it).
@@ -315,10 +328,12 @@ pub fn update_finding_actor(db: &Db, id: &str, patch: &FindingPatch, actor: &str
                         // from ignored this is an un-ignore; otherwise the status was
                         // merely set back to open (e.g. in_progress → open).
                         tx.execute("UPDATE findings SET status = 'open', resolved_at = NULL, resolved_in_scan = NULL, status_changed_at = ?2 WHERE id = ?1", params![id, ts])?;
+                        // F7 (Diana): the actor must be the call context, never a hardcoded
+                        // "user" — the serve process passes `api`, the CLI `cli`.
                         match existing.status.as_str() {
-                            "resolved" | "verified" => log_event(tx, id, "reopened", "Reopened by user", "user")?,
-                            "ignored" => log_event(tx, id, "unignored", "Un-ignored by user (tracking resumed)", "user")?,
-                            _ => log_event(tx, id, "status", "Status set to open", "user")?,
+                            "resolved" | "verified" => log_event(tx, id, "reopened", "Reopened by user", actor)?,
+                            "ignored" => log_event(tx, id, "unignored", "Un-ignored by user (tracking resumed)", actor)?,
+                            _ => log_event(tx, id, "status", "Status set to open", actor)?,
                         }
                     }
                     "in_progress" => {
@@ -958,5 +973,59 @@ mod tests {
         // an unrelated advisory has no ignore info
         assert!(ignore_info(&db, "p1", "GHSA-other", None).unwrap().is_none());
         assert!(ignore_info(&db, "p-other", "GHSA-x", None).unwrap().is_none());
+    }
+
+    /// F7: the actor in reopen/unignore/status events is the call context —
+    /// `api` from the serve process, `cli` from the CLI — never the
+    /// hardcoded "user" of the old code.
+    #[test]
+    fn reopen_events_carry_the_call_context_actor() {
+        let db = Db::open_in_memory().unwrap();
+        seed_two_findings(&db);
+        {
+            let c = db.lock();
+            c.execute("UPDATE findings SET status = 'resolved' WHERE id = 'f1'", []).unwrap();
+            c.execute("UPDATE findings SET status = 'ignored' WHERE id = 'f2'", []).unwrap();
+        }
+        // api context: reopen of a resolved finding and an un-ignore
+        update_finding_actor(&db, "f1", &FindingPatch { status: Some("open".into()), ..Default::default() }, ACTOR_API).unwrap();
+        update_finding_actor(&db, "f2", &FindingPatch { status: Some("open".into()), ..Default::default() }, ACTOR_API).unwrap();
+        // cli context: a plain status reset (in_progress → open)
+        {
+            let c = db.lock();
+            c.execute("UPDATE findings SET status = 'in_progress' WHERE id = 'f1'", []).unwrap();
+        }
+        update_finding(&db, "f1", &FindingPatch { status: Some("open".into()), ..Default::default() }).unwrap();
+        let actors = |fid: &str, action: &str| -> Vec<String> {
+            let c = db.lock();
+            let mut stmt = c.prepare("SELECT actor FROM finding_events WHERE finding_id = ?1 AND action = ?2 ORDER BY id").unwrap();
+            stmt.query_map(params![fid, action], |r| r.get(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        assert_eq!(actors("f1", "reopened"), vec![ACTOR_API.to_string()], "api reopen must record actor api");
+        assert_eq!(actors("f2", "unignored"), vec![ACTOR_API.to_string()], "api un-ignore must record actor api");
+        assert_eq!(actors("f1", "status"), vec![ACTOR_CLI.to_string()], "cli status reset must record actor cli");
+    }
+
+    /// F4: total_events/unchained expose the scope of the verification — a
+    /// green `checked: 0` now shows how many rows exist and how many sit
+    /// outside the chain instead of reading as "everything verified".
+    #[test]
+    fn chain_verification_reports_total_and_unchained_counts() {
+        let db = Db::open_in_memory().unwrap();
+        seed_two_findings(&db);
+        raw_event(&db, "f1", "detected"); // unchained engine/legacy row
+        {
+            let c = db.lock();
+            log_event(&c, "f1", "priority", "Priority set to high", ACTOR_CLI).unwrap();
+            log_event(&c, "f2", "comment", "note", ACTOR_API).unwrap();
+        }
+        let v = verify_event_chain(&db, None).unwrap();
+        assert!(v.ok);
+        assert_eq!(v.checked, 2);
+        assert_eq!(v.unchained, 1, "the raw engine row is outside the chain");
+        assert_eq!(v.total_events, 3, "checked + unchained must equal the row count");
+        // empty scope verifies trivially with zero counts
+        let v = verify_event_chain(&db, Some("p-missing")).unwrap();
+        assert!(v.ok && v.checked == 0 && v.total_events == 0 && v.unchained == 0);
     }
 }

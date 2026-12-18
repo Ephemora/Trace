@@ -5,7 +5,7 @@ The engine exposes a small JSON API on loopback. The desktop shell starts it on 
 - Base path: `/api`
 - Content type: `application/json` (Report downloads: `text/html`, `text/csv`, `application/pdf`)
 - Errors: non-2xx with `{"error": "message"}` (`404` for unknown ids **and unknown paths**, `405` for a known path with an unsupported method, `400` for invalid input, `503` when an endpoint needs the engine and it is not running)
-- Authentication: every request needs the session token — header `X-Ephemora-Token: <token>`, or `?token=…` for SSE and downloads. The desktop app injects its per-launch token automatically; `trace serve` prints its token at startup (override with `EPHEMORA_API_TOKEN`). Without a valid token the API answers `401`, from a non-allowlisted origin `403`.
+- Authentication: every request needs the session token — header `X-Ephemora-Token: <token>`, or `?token=…` for SSE and downloads. The desktop app injects its per-launch token automatically; `trace serve` prints its token at startup (override with `EPHEMORA_API_TOKEN`). Without a valid token the API answers `401`; from a non-allowlisted origin `403` with an explanatory body — `{"error": "cross-origin request rejected — allowed UI origins: 127.0.0.1:5178, 127.0.0.1:47820, desktop app (allowlist: …)"}` — so the UI can build a real message from it. The allowlist itself is unchanged
 - The listener is bound to loopback only and is intended for the local UI and scripts on the same machine.
 
 ```bash
@@ -71,7 +71,7 @@ curl -s -H "X-Ephemora-Token: $TOKEN" http://127.0.0.1:47820/api/status | jq
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/projects` | `Project[]` with aggregate counts, last scan, schedule, tags |
+| GET | `/projects` | `Project[]` with aggregate counts, last scan, schedule, tags. The finding buckets are disjoint: `resolved_findings` counts ONLY `resolved`, `ignored_findings` counts ONLY `ignored` — an ignored finding no longer inflates the resolved (awaiting-verification) number |
 | POST | `/projects` | `{name, source_type: "local"\|"git"\|"image"\|"sbom", local_path?, source_uri?, description?, tags?, scan?: bool}` → `Project` (scan runs in the background when `scan` is true) |
 | GET | `/projects/{id}` | `{project, findings, runs, components, scan_progress}` — `scan_progress` is non-null while a scan runs (`step`, `detail`, `updated_at`) |
 | PATCH | `/projects/{id}` | `{name?, description?, tags?, local_path?, source_uri?, schedule?}` |
@@ -82,13 +82,13 @@ curl -s -H "X-Ephemora-Token: $TOKEN" http://127.0.0.1:47820/api/status | jq
 | GET | `/projects/{id}/graph` | `{nodes[], edges[], note}` — nodes: `project:*`, `comp:*`, `cve:*`; edge kinds: `direct`, `dependency`, `vulnerability` |
 | GET | `/projects/{id}/sbom?format=cyclonedx\|spdx\|vex\|raw` | Recorded SBOM of the last scan; `404` `{"error": "no scan recorded yet"}` until a scan has recorded an SBOM for the project. `vex` returns a conformant **CycloneDX 1.5 VEX document** (see [VEX export](#vex-export)) |
 | GET | `/projects/{id}/scan-diff?from=<scan_id\|timestamp>&to=<scan_id\|timestamp>` | What changed between two scans of the project (see [Scan diff](#scan-diff)) |
-| GET | `/projects/{id}/audit-verify` | Verify the tamper-evident hash chain over the project's finding events (see [Audit chain](#audit-chain)) → `{ok, checked, broken_at}`; `404` for unknown projects |
+| GET | `/projects/{id}/audit-verify` | Verify the tamper-evident hash chain over the project's finding events (see [Audit chain](#audit-chain)) → `{ok, checked, broken_at, total_events, unchained}`; `404` for unknown projects. `total_events`/`unchained` make the scope visible: a green `checked: 0` now says how many events exist and how many sit outside the chain (legacy/engine rows), so `ok` is not read into empty space |
 | GET | `/projects/{id}/components?q=&outdated_only=true&vulnerable_only=true` | Components of the project |
 | GET | `/components?project_id=&q=&outdated_only=true&vulnerable_only=true&page=&per_page=` | Inventory across projects → `{items[], total}` |
 | GET | `/components/{id}` | `{component, findings, depends_on, required_by}` |
 | POST | `/components/{id}/fix` | **Apply gate**: `{version?, apply?: bool}` — without `apply` (or `apply: false`) this is a pure preview: nothing is written and the response lists the files that *would* change → `{version, updated_files, skipped, command, manual, dry_run: true, applied: false}`. With `apply: true` the fix is written in place (supported lockfiles only, restricted to the project's local folder; symlinks are never followed — outside-project paths come back in `skipped`) → `{…, dry_run: false, applied: true}`; no automatic verification rescan is queued. `version` must be a semantic version and a real upgrade over the installed one (downgrades and free text → `400`); without `version` the smallest single upgrade that satisfies every open finding on the component is used (same rule as the CLI — not the plain minimum over all recorded fix branches). The preview only lists lockfiles that actually pin the component. The old `command` body field is ignored. |
-| GET | `/scans?project_id=` | Scan history (most recent 200 runs) |
-| GET | `/scans/{id}` | Scan detail with per-engine outcomes |
+| GET | `/scans?project_id=` | Scan history (most recent 200 runs). A run whose inventory shrank while project exclude patterns were active carries an engine-agnostic scope note in its `engines` list: one extra entry `{engine: "scope", status: "ok", detail: "N component(s) excluded by project patterns (…) — their findings left the inventory with the components"}` — the drop reads as scoping, not as a plain success. The note never degrades the run status (`ok`); runs without a drop or without patterns carry no such entry |
+| GET | `/scans/{id}` | Scan detail with per-engine outcomes (including the `scope` note when present) |
 | POST | `/scans/{id}/cancel` | Mark a queued/running scan cancelled |
 | POST | `/scans/cancel` | Cancel whatever scan is currently running (no id; the route the web UI calls) |
 
@@ -96,11 +96,11 @@ curl -s -H "X-Ephemora-Token: $TOKEN" http://127.0.0.1:47820/api/status | jq
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/findings` | Query: `project_id`, `status` (comma separated: `open,in_progress,resolved,verified,ignored`; default all), `severity`, `kev=true`, `q` → `Finding[]` |
+| GET | `/findings` | Query: `project_id`, `status` (comma separated: `open,in_progress,resolved,verified,ignored`; `active` = open/in_progress/resolved, `all` = no filter; default all), `severity` (comma separated: `critical,high,medium,low,unknown`; `all` = no filter), `kev=true`, `q` → `Finding[]`. **Every filter value is validated** (same vocabulary as the CLI): a bogus value — including one bad part of a comma list — is `400` `{"error": "invalid status value '…' (allowed: …)"}`, never a silent `200 []` |
 | GET | `/findings/{id}` | `{finding, events, evidence, cve, explanation, suggested_fix, ignore}` — `ignore` is the finding's ignore decision from `ignored_vulns` (`{reason, review_by, expires_at, ignored_at}`, all nullable except `ignored_at`) or `null` when the advisory is not ignored in the project; the row keyed by the finding's `vuln_id` wins over the one keyed by its `cve_id` |
 | PATCH | `/findings/{id}` | `{status?, priority?, notes?, task_id?}` — `status` only accepts `open`, `in_progress`, `ignored`; resolution is driven by scans |
 | POST | `/findings/{id}/comment` | `{text}` → adds an activity event |
-| POST | `/findings/{id}/verify` | Runs a synchronous verification rescan of the project (network on) → `{verified, finding, evidence, run}`; if the finding is already verified → `{verified: true, evidence, note}` |
+| POST | `/findings/{id}/verify` | Runs a synchronous verification rescan of the project (network on) → `{verified, finding, evidence, run}`; if the finding is already verified → `{verified: true, evidence, note}`. **Audit trail**: every attempt writes a `verification_started` event (actor `api`) at the click; the outcome lands as the engine's `verified` event — which now carries the scan reference (`· scan <run id>`) — or as a `verification_failed` event naming the run id / the failure. A finding removed by the rescan itself (exclude pattern) has its events cascaded and gets none |
 | GET | `/findings/{id}/aipack` | `{pack}` — canonical Markdown AI brief (finding, component, vulnerability, evidence, task; `technical_details` capped at 1500 chars, at most 5 references). Assembled from local data only, no network. `404` for unknown ids |
 | POST | `/findings/{id}/ai-advise` | `{prompt?: "impact"\|"plan"\|"ticket"\|custom instruction, text?: extra context}` → `{answer, sent_to}` — sends the pack as the system prompt to the configured OpenAI-compatible endpoint (`ai_base_url`, default local Ollama; 120 s timeout). `400` `{"error": "AI is not configured — enable it under Settings → AI and choose a model."}` while `ai_enabled` is off. Every request is manual |
 | POST | `/ai/test` | Probe an AI endpoint for the Settings → AI "Test connection" button: optional `{base_url?, model?, api_key?}` (empty `base_url`/`model` fall back to the stored settings, then to the built-in Ollama default) → `{ok, models, base_url, latency_ms, model_known, error}`. Does not require `ai_enabled`; never echoes the API key. **Security**: only an `api_key` supplied in the request body is ever sent (as Bearer) — the stored `ai_api_key` is never used by this endpoint; without `ai_enabled` the target is restricted to `https` (any host) or plain `http` on loopback (`127.0.0.1`, `localhost`, `::1`) — anything else is refused with `400`; redirects are not followed |
@@ -125,11 +125,11 @@ Schema per vulnerability entry:
 
 - `id` — canonical advisory id (CVE when present, otherwise GHSA/RUSTSEC/…), `source.name` — the engine that found it
 - `ratings[]` — `{severity, score?}` from the stored severity/CVSS score (no score → severity only; `unknown` severity passes through, a valid CycloneDX enum value)
-- `analysis.state` — CycloneDX enum: `open` → `exploitable`, `in_progress` → `in_triage`, `ignored` → `not_affected`, `resolved` + verified → `resolved`, `resolved` unverified → `in_triage` (an unverified fix must not claim `resolved` externally)
+- `analysis.state` — CycloneDX enum: `open` → `exploitable`, `in_progress` → `in_triage`, `ignored` with a reason/notes → `not_affected`, `ignored` **without any detail** → `in_triage` (an ignore without a reason claims nothing externally — nothing is asserted without a justification), `resolved` + verified → `resolved`, `resolved` unverified → `in_triage` (an unverified fix must not claim `resolved` externally)
 - `analysis.detail` — the **ignore reason** from `ignored_vulns` (matched by `vuln_id` or `cve_id`) for ignored findings; otherwise the user's notes. No `analysis.justification` is ever emitted — a CycloneDX justification enum cannot be derived from free-text reasons, and an empty string would violate the spec
 - `recommendation` — `Upgrade to <fix versions>` when fixes are recorded; `workaround` when present; `description` — the advisory title when present
 - `affects[].ref` — the affected component's `bom-ref`; the referenced components are included in the document's `components` array (unaffected components stay out)
-- `properties` — `ephemora:status` (raw status), `ephemora:engine`, `ephemora:verified` — the EPHEMORA-internal state beyond the spec
+- `properties` — `ephemora:status` (raw status), `ephemora:engine`, `ephemora:verified` — the EPHEMORA-internal state beyond the spec; plus the ignore governance dates when set: `ephemora:review-by` and `ephemora:expires` (from the `ignored_vulns` row, so external consumers see when the acceptance is due for review or expires)
 
 Compatibility: this is a **clean format switch**. No consumer of the old fields exists in the repo (the UI downloads the file, it does not parse it); the remediation state the old `ephemora` object carried is preserved as `ephemora:*` properties. The CLI `trace project sbom --format vex` emits the same document.
 
@@ -191,17 +191,17 @@ Every event a finding's audit trail receives through the application is chained 
 prev_hash ∥ id ∥ created_at ∥ finding_id ∥ action ∥ actor ∥ detail
 ```
 
-`id` is the row id (decimal), a NULL `detail` and the chain genesis hash as the empty string, and the digest is lowercase hex. The `actor` records the call context: `cli` for CLI actions, `api` for actions through this HTTP API, `engine` for events the scan engine writes directly. Events written before the chain existed (actor `user`) keep their stored values — existing rows are never rewritten.
+`id` is the row id (decimal), a NULL `detail` and the chain genesis hash as the empty string, and the digest is lowercase hex. The `actor` records the call context: `cli` for CLI actions, `api` for actions through this HTTP API — every serve-side path, including reopen/un-ignore, records `api` consistently — `engine` for events the scan engine writes directly. Events written before the chain existed (actor `user`) keep their stored values — existing rows are never rewritten.
 
 `GET /api/projects/{id}/audit-verify` recomputes the chain over the project's findings and returns:
 
 ```jsonc
 // GET /api/projects/{id}/audit-verify
-{ "ok": true, "checked": 2, "broken_at": null }   // honest trail: 2 chained events verified
-{ "ok": false, "checked": 1, "broken_at": 42 }    // event row 42's content or link no longer matches
+{ "ok": true, "checked": 2, "broken_at": null, "total_events": 3, "unchained": 1 }   // honest trail: 2 chained events verified, 1 legacy/engine row outside the chain
+{ "ok": false, "checked": 1, "broken_at": 42, "total_events": 5, "unchained": 2 }    // event row 42's content or link no longer matches
 ```
 
-- `checked` counts the chained (hashed) events that verified; `broken_at` is the row id of the first mismatch and `null` when the chain holds.
+- `checked` counts the chained (hashed) events that verified; `broken_at` is the row id of the first mismatch and `null` when the chain holds. `total_events` counts every event row in scope and `unchained` how many of them sit outside the chain — `checked + unchained == total_events`, so a green `checked: 0` is readable as "no chained events exist", not as "everything verified"
 - Events without a hash are outside the chain and pass unchecked: the legacy prefix written before P1.7 and engine events written directly by the scanner. The chain starts at a finding's first hashed event and continues across unchained rows with the last known hash — the legacy segment start is valid by definition.
 - Deleting a chained middle row breaks the next row's link and is detected (`broken_at` = the following row). Deleting trailing rows, whole unchained rows or a whole finding (its events cascade with it) is not detectable — a hash chain cannot prove the absence of an append-only log's tail.
 - `404` for unknown projects; unknown paths answer `404`, a wrong method on this GET-only route `405` — both with the documented `{"error": …}` body.
