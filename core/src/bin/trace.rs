@@ -154,8 +154,10 @@ enum ProjectCmd {
     /// patterns are printed. Patterns take effect on the next scan.
     Exclude {
         id: String,
-        /// Replace the pattern list with these (repeatable)
-        #[arg(long = "set")] set: Vec<String>,
+        /// Replace the pattern list with these — space- or flag-separated
+        /// (`--set a b`, `--set a --set b`)
+        #[arg(long = "set", num_args = 1..)]
+        set: Vec<String>,
         /// Remove all patterns
         #[arg(long)] clear: bool,
     },
@@ -172,8 +174,15 @@ enum ProjectCmd {
     },
     /// Dependency graph as JSON (nodes/edges from the recorded SBOM)
     Graph { id: String },
-    /// Scan history
-    History { #[arg(long)] project: Option<String>, #[arg(long)] json: bool },
+    /// Scan history (all projects, or one project by positional ID / --project)
+    History {
+        /// Project ID or unique id prefix — positional alternative to --project
+        id: Option<String>,
+        /// Project ID or unique id prefix (same as the positional ID; pass only one)
+        #[arg(long, conflicts_with = "id")]
+        project: Option<String>,
+        #[arg(long)] json: bool,
+    },
     /// Remove a project
     Remove { id: String },
 }
@@ -722,10 +731,26 @@ async fn run(cli: Cli) -> Result<()> {
                 match output { Some(o) => { std::fs::write(&o, &text)?; eprintln!("Wrote {}", o.display()); }, None => println!("{text}") }
             }
             ProjectCmd::Graph { id } => { println!("{}", serde_json::to_string_pretty(&projects::dependency_graph(&db, &id)?)?); }
-            ProjectCmd::History { project, json } => {
+            ProjectCmd::History { id, project, json } => {
+                // Resolve the wanted project the same way the finding commands
+                // resolve ids: exact id first, then the first project whose id
+                // starts with the given prefix (unique-prefix rule). Unknown
+                // ids fail instead of silently listing nothing.
+                let wanted = id.or(project);
+                let project_id = match wanted.as_deref() {
+                    None => None,
+                    Some(w) if projects::get_project(&db, w)?.is_some() => Some(w.to_string()),
+                    Some(w) => {
+                        let ps = projects::list_projects(&db)?;
+                        match ps.iter().find(|p| p.id.starts_with(w)) {
+                            Some(p) => Some(p.id.clone()),
+                            None => return Err(anyhow!("project not found: {w}")),
+                        }
+                    }
+                };
                 let c = db.lock();
                 let rows: Vec<ScanRun> = c.prepare("SELECT r.id, r.project_id, p.name, r.status, r.trigger, r.engines, r.components, r.findings_total, r.findings_new, r.resolved_now, r.verified_now, r.reopened, r.error, r.started_at, r.finished_at, r.duration_ms FROM scan_runs r JOIN projects p ON p.id = r.project_id WHERE (?1 IS NULL OR r.project_id = ?1) ORDER BY r.started_at DESC LIMIT 100")?
-                    .query_map(rusqlite::params![project], |r| { let e: String = r.get(5)?; Ok(ScanRun { id: r.get(0)?, project_id: r.get(1)?, project_name: r.get(2)?, status: r.get(3)?, trigger: r.get(4)?, engines: serde_json::from_str(&e).unwrap_or_default(), components: r.get(6)?, findings_total: r.get(7)?, findings_new: r.get(8)?, resolved_now: r.get(9)?, verified_now: r.get(10)?, reopened: r.get(11)?, error: r.get(12)?, started_at: r.get(13)?, finished_at: r.get(14)?, duration_ms: r.get(15)? }) })?.collect::<rusqlite::Result<Vec<_>>>()?;
+                    .query_map(rusqlite::params![project_id], |r| { let e: String = r.get(5)?; Ok(ScanRun { id: r.get(0)?, project_id: r.get(1)?, project_name: r.get(2)?, status: r.get(3)?, trigger: r.get(4)?, engines: serde_json::from_str(&e).unwrap_or_default(), components: r.get(6)?, findings_total: r.get(7)?, findings_new: r.get(8)?, resolved_now: r.get(9)?, verified_now: r.get(10)?, reopened: r.get(11)?, error: r.get(12)?, started_at: r.get(13)?, finished_at: r.get(14)?, duration_ms: r.get(15)? }) })?.collect::<rusqlite::Result<Vec<_>>>()?;
                 if json { println!("{}", serde_json::to_string_pretty(&rows)?); } else {
                     for r in rows { println!("{}  {:<9} {:<9} {:<22} comps {:>4}  new {:>3}  resolved {:>3}  verified {:>3}  {}ms", &r.started_at[..r.started_at.len().min(16)], r.status, r.trigger, trunc(&r.project_name, 22), r.components, r.findings_new, r.resolved_now, r.verified_now, r.duration_ms.unwrap_or(0)); }
                 }
@@ -842,19 +867,47 @@ async fn run(cli: Cli) -> Result<()> {
                 let f = findings::get_finding(&db, &id)?.or_else(|| findings::list_findings(&db, &findings::FindingQuery { status: Some("all".into()), ..Default::default() }).ok().and_then(|v| v.into_iter().find(|f| f.id.starts_with(&id)))).ok_or_else(|| anyhow!("finding not found"))?;
                 let ev = evidence::load(&db, &f.id);
                 let events = findings::finding_events(&db, &f.id)?;
-                if json { println!("{}", serde_json::to_string_pretty(&serde_json::json!({"finding": f, "evidence": ev, "events": events}))?); } else {
+                // docs/CLI.md promises title/summary, KEV, EPSS and the
+                // explanation on `finding show` (the API detail endpoint
+                // returns the same pieces). The finding row already joins
+                // cves.title/summary; KEV dates and the plain-language
+                // explanation come from the cves row / the explanation engine.
+                let vuln_id = f.cve_id.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| f.vuln_id.clone());
+                let ex = exposure::explain(&db, &vuln_id)?;
+                let sfix = findings::suggested_fix(&f);
+                let kev_dates = if f.kev { cve::get_cve(&db, &vuln_id).ok().flatten() } else { None };
+                if json { println!("{}", serde_json::to_string_pretty(&serde_json::json!({"finding": f, "evidence": ev, "events": events, "explanation": ex, "suggested_fix": sfix}))?); } else {
                     println!("{} {}  {}", sev_label(&f.severity, color), f.status.to_uppercase(), f.canonical_id());
+                    if let Some(t) = f.cve_title.as_deref().map(str::trim).filter(|t| !t.is_empty()) { println!("  title        {t}"); }
                     println!("  project      {} ({})", f.project_name, f.project_id);
                     println!("  component    {} {}", f.component_name, f.component_version.clone().unwrap_or_default());
                     println!("  severity     {} (stored: {})", severity_display(&f.severity), f.severity);
                     println!("  engine       {}  ({})", f.engine, f.matched_rule.clone().unwrap_or_default());
                     if !f.aliases.is_empty() { println!("  aliases      {}", f.aliases.join(", ")); }
+                    if f.kev {
+                        // KEV badge with the catalog dates when the advisory row is stored.
+                        let dates = kev_dates.as_ref().map(|c| {
+                            let added = c.kev_date_added.as_deref().map(|d| format!("added {}", &d[..d.len().min(10)]));
+                            let due = c.kev_due_date.as_deref().map(|d| format!("due {}", &d[..d.len().min(10)]));
+                            [added, due].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+                        }).filter(|d| !d.is_empty()).map(|d| format!(" ({d})")).unwrap_or_default();
+                        println!("  kev          CISA KEV — listed in the Known Exploited Vulnerabilities catalog{dates}");
+                    }
+                    if let Some(e) = f.epss { println!("  epss         {:.1}%  (chance of exploitation in the next 30 days)", e * 100.0); }
                     println!("  fix          {} [{}]", f.fix_versions.join(", "), f.fix_state.clone().unwrap_or_default());
                     println!("  priority     {}", f.priority);
                     if let Some(n) = &f.notes { println!("  notes        {n}"); }
                     if let Some(w) = &f.workaround { println!("  workaround   {w}"); }
                     println!("  first seen   {}", f.first_seen);
                     if let Some(t) = &f.task_id { println!("  task         {t}"); }
+                    if let Some(s) = f.cve_summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        println!("\nSummary:");
+                        println!("  {}", trunc(s, 600));
+                    }
+                    println!("\nPlain-language assessment:");
+                    println!("  {}", ex.headline);
+                    for s in &ex.sentences { println!("  • {s}"); }
+                    println!("  → {}", ex.recommendation);
                     if let Some(e) = &ev {
                         // S10: evidence exists from the first touch / a rescan even
                         // when the finding was never verified — say so instead of
@@ -1119,6 +1172,22 @@ mod cli_validation_tests {
         assert!(parse_since("yesterday").is_err());
         assert!(parse_since("7").is_err());
         assert!(parse_since("").is_err());
+    }
+
+    #[test]
+    fn project_history_takes_positional_id_and_rejects_both() {
+        // positional id (8-char prefix form) parses
+        let cli = Cli::try_parse_from(["ephemora", "project", "history", "94b14a9f"]).unwrap();
+        let Cmd::Project(ProjectCmd::History { id, project, .. }) = cli.cmd else { panic!("expected project history") };
+        assert_eq!(id.as_deref(), Some("94b14a9f"));
+        assert!(project.is_none());
+        // the --project flag keeps working
+        let cli = Cli::try_parse_from(["ephemora", "project", "history", "--project", "abc"]).unwrap();
+        let Cmd::Project(ProjectCmd::History { id, project, .. }) = cli.cmd else { panic!("expected project history") };
+        assert!(id.is_none());
+        assert_eq!(project.as_deref(), Some("abc"));
+        // both together is a usage error, not an ambiguous query
+        assert!(Cli::try_parse_from(["ephemora", "project", "history", "abc", "--project", "def"]).is_err(), "positional id and --project conflict");
     }
 }
 

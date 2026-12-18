@@ -52,13 +52,18 @@ trace project list [--json]
 trace project add <NAME> [--type local|git|image|sbom] [--path DIR] [--git URL] [--image REF] [--sbom FILE] [--machine] [--description TEXT] [--scan]
 trace project scan <ID> [--trigger cli] [--json]
 trace project schedule <ID> --enable|--disable [--every MINUTES]
+trace project exclude <ID> [--set PAT…] [--clear]
 trace project graph <ID>                 # JSON nodes/edges (project, comp:*, cve:*)
 trace project sbom <PROJECT> [--format cyclonedx|spdx|vex|raw] [--import FILE] [-o, --output FILE]
-trace project history [--project ID] [--json]
+trace project history [<ID>] [--project ID] [--json]
 trace project remove <ID>
 ```
 
 `project scan` resolves the project source (local folder, git clone/update, image pull, SBOM file), runs enabled scanners and the built-in engine, updates the component inventory, correlates findings, resolves findings that are no longer reported, verifies fixes against recorded evidence and prints a summary.
+
+`project exclude` shows, replaces or clears the project's scan exclude patterns (WP4). `--set` takes the new patterns — space-separated in one flag (`--set examples 'examples/**'`) or by repeating the flag — and **replaces** the whole list; `--clear` removes all patterns; without either flag the current patterns are printed. A pattern is a directory/file name or glob taken out of every scan of this project — e.g. `examples`, `examples/**`, `*.spec.js` (also accepted by `project add --exclude`). Changes take effect on the next scan of the project.
+
+`project history` lists the last 100 scan runs — all projects when no ID is given, otherwise one project by positional `<ID>` or `--project ID` (passing both is a usage error). Project IDs may be abbreviated to a unique prefix, same rule as the finding commands; an unknown ID fails with exit 1.
 
 `trace project add --machine` (no name, path or URL needed) creates the special **This computer** project — an installed-software inventory of this machine — and is idempotent: a repeated call finds and returns the existing project instead of creating a second one. Add `--scan` to scan it right away.
 
