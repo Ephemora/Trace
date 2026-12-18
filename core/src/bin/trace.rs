@@ -64,9 +64,11 @@ enum Cmd {
         /// html | json | csv | feed_csv | pdf
         #[arg(long, default_value = "html")]
         format: String,
+        /// Project ID or unique id prefix — scopes the report to that one project
         #[arg(long)]
         project: Option<String>,
-        /// Output file (stdout when omitted, except for binary formats)
+        /// Output file. Without it: json/csv/feed_csv print to stdout; html/pdf
+        /// are written to ./ephemora-trace-<scope>-<timestamp>.<html|pdf> in the current directory
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
@@ -89,6 +91,7 @@ enum Cmd {
 enum FeedCmd {
     /// List feed entries
     List {
+        /// Feed entry type: new_cve, cve_update, vendor_advisory, exploit, epss, advisory, patch, kev (comma list = OR, all = no filter)
         #[arg(long)] kind: Option<String>,
         #[arg(long)] severity: Option<String>,
         #[arg(long)] source: Option<String>,
@@ -162,8 +165,18 @@ enum ProjectCmd {
     },
     /// Scan a project now
     Scan { id: String, #[arg(long, default_value = "cli")] trigger: String, #[arg(long)] json: bool },
-    /// Enable/disable scheduled rescans
-    Schedule { id: String, #[arg(long)] enable: bool, #[arg(long)] disable: bool, #[arg(long)] every: Option<i64> },
+    /// Enable/disable scheduled rescans (without flags: show the schedule status)
+    Schedule {
+        /// Project ID or unique id prefix
+        id: String,
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        #[arg(long)]
+        disable: bool,
+        /// Rescan interval: plain minutes (90) or suffixed 30m / 6h / 1d
+        #[arg(long)]
+        every: Option<String>,
+    },
     /// SBOM: export (cyclonedx, spdx, vex, raw) or import (--import file)
     Sbom {
         project: String,
@@ -198,6 +211,7 @@ enum ComponentCmd {
 enum FindingCmd {
     /// List findings
     List {
+        /// Project ID, unique id prefix or exact project name
         #[arg(long)] project: Option<String>,
         #[arg(long)] status: Option<String>,
         #[arg(long)] severity: Option<String>,
@@ -207,25 +221,33 @@ enum FindingCmd {
         #[arg(long)] json: bool,
     },
     /// Detail with evidence and history
-    Show { id: String, #[arg(long)] json: bool },
+    Show { /// Finding ID or unique id prefix
+        id: String, #[arg(long)] json: bool },
     /// Change status (open, in_progress, ignored) — resolution happens through rescans
-    Status { id: String, status: String },
+    Status { /// Finding ID or unique id prefix
+        id: String, status: String },
     /// Set the priority (none, low, medium, high, urgent)
-    Priority { id: String, priority: String },
+    Priority { /// Finding ID or unique id prefix
+        id: String, priority: String },
     /// Set a note
-    Note { id: String, text: String },
+    Note { /// Finding ID or unique id prefix
+        id: String, text: String },
     /// Rescan the project and show whether the finding is verified
-    Verify { id: String, #[arg(long)] json: bool },
+    Verify { /// Finding ID or unique id prefix
+        id: String, #[arg(long)] json: bool },
     /// Show the verification evidence
-    Evidence { id: String, #[arg(long)] json: bool },
+    Evidence { /// Finding ID or unique id prefix
+        id: String, #[arg(long)] json: bool },
     /// Build the canonical AI context pack (Markdown) for a finding — feed it to any LLM
-    Aipack { id: String },
+    Aipack { /// Finding ID or unique id prefix
+        id: String },
     /// Ask the configured AI about this finding. Requires AI setup first (Settings → AI in the
     /// desktop app, or CLI: `trace settings set ai_enabled true`, `trace settings set
     /// ai_model <model>`, optional `ai_base_url` (default http://127.0.0.1:11434) and
     /// `ai_api_key`). Uses any OpenAI-compatible /chat/completions endpoint (Ollama, LM Studio,
     /// OpenAI, vLLM).
     Advise {
+        /// Finding ID or unique id prefix
         id: String,
         /// impact | plan | ticket, or a custom instruction sent verbatim
         #[arg(long, default_value = "impact")]
@@ -324,6 +346,14 @@ const FINDING_SEVERITY_VALUES: &[&str] =
 const FEED_SEVERITY_VALUES: &[&str] =
     &["critical", "high", "medium", "low", "unknown", "all"];
 
+/// Event types stored in `feed_items.event_type` — exactly what the sources
+/// write (sources/*.rs) and what `feed stats by_type` groups by — plus `all`
+/// (no filter: the lib's comma-splitter drops `all` parts). Validated in the
+/// CLI layer so a mistyped `--kind` fails with exit 2 instead of degrading
+/// into a silent `0 entries` (docs/CLI.md `feed list`).
+const FEED_KIND_VALUES: &[&str] =
+    &["new_cve", "cve_update", "vendor_advisory", "exploit", "epss", "advisory", "patch", "kev", "all"];
+
 /// Validate a comma-separated enum filter (`--status`, `--severity`):
 /// every non-empty part must be one of `allowed`. Pure function so the
 /// rules are unit-testable; the CLI wrapper turns a violation into a
@@ -353,6 +383,110 @@ fn resolve_finding(db: &Db, id: &str) -> Result<Finding> {
             .and_then(|v| v.into_iter().find(|f| f.id.starts_with(id)))
     })
     .ok_or_else(|| anyhow!("finding not found: {id}"))
+}
+
+/// `--project` resolution for the list commands (`finding list`): the shared
+/// id-or-prefix rule (resolve_project), then an exact case-insensitive
+/// project-name fallback. An ambiguous name fails naming the matches; an
+/// unresolvable argument is the caller's error (exit 1) — never a silently
+/// empty list (docs/CLI.md `finding list`).
+fn resolve_project_arg(db: &Db, arg: &str) -> Result<String> {
+    match resolve_project(db, arg) {
+        Ok(id) => Ok(id),
+        Err(prefix_err) => {
+            let arg = arg.trim();
+            let by_name: Vec<ephemora_core::models::Project> = projects::list_projects(db)?
+                .into_iter()
+                .filter(|p| p.name.trim().eq_ignore_ascii_case(arg))
+                .collect();
+            match by_name.len() {
+                1 => Ok(by_name[0].id.clone()),
+                0 => Err(prefix_err),
+                _ => {
+                    let listed = by_name.iter().take(5).map(|p| format!("{} ({})", &p.id[..p.id.len().min(8)], p.name)).collect::<Vec<_>>().join(", ");
+                    Err(anyhow!("ambiguous project name '{arg}' — matches {} projects: {listed}{}", by_name.len(), if by_name.len() > 5 { ", …" } else { "" }))
+                }
+            }
+        }
+    }
+}
+
+/// Parse the `--every` value of `project schedule`: a plain number is minutes
+/// (the historical unit), `m`/`h`/`d` suffixes are accepted — `--every 6h` =
+/// 360 minutes. Pure function so the rule is unit-testable; the CLI wrapper
+/// turns a violation into a usage error (exit 2).
+fn parse_every(s: &str) -> Result<i64, String> {
+    let t = s.trim().to_lowercase();
+    let (num, mult) = if let Some(x) = t.strip_suffix('d') { (x, 1440) }
+        else if let Some(x) = t.strip_suffix('h') { (x, 60) }
+        else if let Some(x) = t.strip_suffix('m') { (x, 1) }
+        else { (t.as_str(), 1) };
+    let v: i64 = num.trim().parse().map_err(|_| format!("invalid --every value '{s}' (allowed: plain minutes like 90, or suffixed 30m / 6h / 1d)"))?;
+    if v <= 0 { return Err(format!("--every must be a positive amount of time, got '{s}'")); }
+    Ok(v * mult)
+}
+
+/// Human interval for schedule messages: 1440 → "1 d", 360 → "6 h",
+/// 90 → "90 m". Whole units only, minutes as the fallback — mirrors the
+/// `--every` suffixes the parser accepts.
+fn fmt_interval(minutes: i64) -> String {
+    if minutes > 0 && minutes % 1440 == 0 { format!("{} d", minutes / 1440) }
+    else if minutes > 0 && minutes % 60 == 0 { format!("{} h", minutes / 60) }
+    else { format!("{minutes} m") }
+}
+
+/// Days a CISA KEV remediation deadline (`YYYY-MM-DD`) is overdue relative to
+/// `today`: `Some(0)` = due today, `None` = unparseable date or not yet due.
+/// Pure function so the rule is unit-testable with a fixed today.
+fn kev_overdue_days(due: &str, today: chrono::NaiveDate) -> Option<i64> {
+    let d = chrono::NaiveDate::parse_from_str(due.trim(), "%Y-%m-%d").ok()?;
+    let n = (today - d).num_days();
+    (n >= 0).then_some(n)
+}
+
+/// Red escalation suffix for a printed KEV due date:
+/// " — KEV deadline overdue (4 d)" (or "due today" on the deadline itself).
+fn kev_due_suffix(due: Option<&str>, color: bool) -> String {
+    let Some(due) = due else { return String::new() };
+    match kev_overdue_days(due, chrono::Utc::now().date_naive()) {
+        Some(0) => format!(" — {}", paint("1;33", "KEV deadline: due today", color)),
+        Some(n) => format!(" — {}", paint("1;97;41", &format!("KEV deadline overdue ({n} d)"), color)),
+        None => String::new(),
+    }
+}
+
+/// `vuln show` header texts: the title line falls back to the summary, and the
+/// summary paragraph is suppressed when it would repeat the title verbatim —
+/// NVD records often store title == summary and the reader saw the title
+/// twice (display only; the stored record is untouched).
+fn title_and_summary(title: Option<&str>, summary: Option<&str>) -> (Option<String>, Option<String>) {
+    let t = title.map(str::trim).filter(|t| !t.is_empty()).or_else(|| summary.map(str::trim).filter(|s| !s.is_empty()));
+    let s = summary.map(str::trim).filter(|s| !s.is_empty()).filter(|s| t.as_deref() != Some(*s));
+    (t.map(str::to_string), s.map(str::to_string))
+}
+
+/// Display dedupe for affected products: advisories often store vendor ==
+/// product ("Vite Vite") — print it once. Display only, stored data untouched.
+fn product_display(vendor: &str, product: &str) -> String {
+    let (v, p) = (vendor.trim(), product.trim());
+    if !v.is_empty() && v.eq_ignore_ascii_case(p) { p.to_string() } else { format!("{v} {p}").trim().to_string() }
+}
+
+/// Install hint for a missing scanner engine (brew name; the EPHEMORA_*_PATH
+/// env override works when the binary lives outside the PATH).
+fn install_hint(engine: &str) -> String {
+    let brew = match engine {
+        "trivy" => Some("brew install trivy"),
+        "grype" => Some("brew install grype"),
+        "syft" => Some("brew install syft"),
+        "osv-scanner" => Some("brew install osv-scanner"),
+        _ => None,
+    };
+    let env = format!("EPHEMORA_{}_PATH", engine.to_uppercase().replace('-', "_"));
+    match brew {
+        Some(b) => format!("{b} — or set {env} to the binary path"),
+        None => format!("set {env} to the binary path"),
+    }
 }
 
 /// P2.11: one project-id resolution rule for every project-taking command
@@ -477,7 +611,7 @@ fn status_tag(status: &str) -> &'static str {
 const PROJECT_LIST_LEGEND: &str = "legend: comps = components · crit/high = open findings with that severity · open = all open findings";
 
 /// Legend line under `finding list` — spells out the STATUS tags and the id column.
-const FINDING_LIST_LEGEND: &str = "legend: STATUS — OPEN = open · WIP = in progress · RES = resolved · VERIFIED = confirmed by a rescan · IGN = ignored · ID = short finding id (prefix works for finding show/verify)";
+const FINDING_LIST_LEGEND: &str = "legend: STATUS — OPEN = open · WIP = in progress · RES = resolved · VERIFIED = confirmed by a rescan · IGN = ignored · ID = short finding id (a unique prefix works for every finding subcommand)";
 
 /// Legend line under `project history` — spells out the count columns.
 const PROJECT_HISTORY_LEGEND: &str = "legend: NEW/RESOLVED/VERIFIED = finding changes made by this scan · MS = scan duration";
@@ -561,6 +695,16 @@ fn print_feed_post(item: &FeedItem, cve: Option<&Cve>, explain: Option<&exposure
 
 #[tokio::main]
 async fn main() {
+    // A bare `trace` (no arguments at all) is a help request, not a usage
+    // error — clap would print the help with exit 2 (docs/CLI.md: exit 2 =
+    // bad usage). Print the help on stdout and exit 0. Every real usage error
+    // (bad flag, missing subcommand after other args) keeps clap's exit 2.
+    if std::env::args().count() <= 1 {
+        use clap::CommandFactory;
+        let _ = Cli::command().print_help();
+        println!();
+        std::process::exit(0);
+    }
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(e) => {
@@ -616,6 +760,7 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Feed(c) => match c {
             FeedCmd::List { kind, severity, source, product, since, unread, affected, q, limit, json } => {
                 let since_q = match parse_since(&since) { Ok(v) => v, Err(e) => usage_error(e) };
+                let kind = kind.map(|k| validate_enum_filter(&k, FEED_KIND_VALUES, "--kind"));
                 let severity = severity.map(|s| validate_enum_filter(&s, FEED_SEVERITY_VALUES, "--severity"));
                 let (mut items, total) = list_feed(&db, &FeedQuery { event_type: kind, severity, source, product, since: since_q, unread: Some(unread), affected_only: Some(affected), q, per_page: Some(limit), ..Default::default() })?;
                 if json {
@@ -708,16 +853,26 @@ async fn run(cli: Cli) -> Result<()> {
                 let c = cve_detail(&db, &id)?.or_else(|| cve::other_timeline(&db, &id).ok().filter(|c| !c.timeline.is_empty())).ok_or_else(|| anyhow!("{id} is not in the local store (run `trace feed sync nvd`)"))?;
                 if json { println!("{}", serde_json::to_string_pretty(&c)?); return Ok(()); }
                 println!("{} {}  CVSS {}{}{}", sev_label(&c.severity, color), c.id, c.cvss31_score.map(|s| format!("{s:.1}")).unwrap_or("—".into()), if c.kev { "  ·  CISA KEV" } else { "" }, c.epss_score.map(|e| format!("  ·  EPSS {:.2}%", e * 100.0)).unwrap_or_default());
-                println!("\n{}", c.title.clone().or_else(|| c.summary.clone()).unwrap_or_default());
-                if let Some(s) = &c.summary { println!("\n{s}"); }
+                // Title/summary are deduplicated at the display layer: NVD
+                // records often store title == summary, which printed the
+                // title twice (title_and_summary falls back title → summary).
+                let (title, summary) = title_and_summary(c.title.as_deref(), c.summary.as_deref());
+                if let Some(t) = &title { println!("\n{t}"); }
+                if let Some(s) = &summary { println!("\n{s}"); }
                 if let Some(v) = &c.cvss31_vector { println!("\nCVSS v3.1 vector: {v}"); }
                 if let Some(v) = &c.cvss40_vector { println!("CVSS v4.0 vector: {v}   score: {}", c.cvss40_score.map(|s| format!("{s:.1}")).unwrap_or("—".into())); }
                 if !c.cwes.is_empty() { println!("Weakness: {}", c.cwes.join(", ")); }
                 if !c.fix_versions.is_empty() { println!("Fix versions: {}", c.fix_versions.join(", ")); }
                 if !c.workarounds.is_empty() { println!("Workarounds: {}", c.workarounds.join(" | ")); }
-                if let Some(a) = &c.kev_required_action { println!("KEV required action: {} (due {})", trunc(a, 200), c.kev_due_date.clone().unwrap_or_default()); }
+                if let Some(a) = &c.kev_required_action {
+                    println!("KEV required action: {} (due {}){}", trunc(a, 200), c.kev_due_date.as_deref().unwrap_or_default(), kev_due_suffix(c.kev_due_date.as_deref(), color));
+                } else if c.kev {
+                    // KEV listed without a stored required action: the deadline
+                    // escalation must not depend on that field being present.
+                    println!("CISA KEV deadline: due {}{}", c.kev_due_date.as_deref().unwrap_or_default(), kev_due_suffix(c.kev_due_date.as_deref(), color));
+                }
                 println!("\nAffected products ({}):", c.affected_products.len());
-                for p in c.affected_products.iter().take(15) { println!("  - {} {}  [{}]", p.vendor, p.product, trunc(&p.versions, 90)); }
+                for p in c.affected_products.iter().take(15) { println!("  - {}  [{}]", product_display(&p.vendor, &p.product), trunc(&p.versions, 90)); }
                 println!("\nYour assets ({}):", c.asset_hits.len());
                 for h in &c.asset_hits { println!("  - {} — {} {} [{}] {}", h.project_name, h.component_name, h.component_version.clone().unwrap_or_default(), h.severity, h.status); }
                 println!("\nTimeline ({} events):", c.timeline.len());
@@ -781,6 +936,16 @@ async fn run(cli: Cli) -> Result<()> {
             }
             ProjectCmd::Scan { id, trigger, json } => {
                 let id = resolve_project(&db, &id)?;
+                // A scan can take minutes — announce the start on STDERR
+                // before it runs, so the user sees that something is happening.
+                // stderr keeps the --json stdout contract intact (the summary
+                // and the engine table stay exactly as before).
+                if let Ok(p) = projects::get_project(&db, &id) {
+                    // available + enabled external scanners, plus the built-in
+                    // manifests engine that every scan runs
+                    let engines = scanners::capability_report(&db).iter().filter(|t| t.available && t.enabled).count() + 1;
+                    if let Some(p) = p { eprintln!("Scanning {} with {} engines…", p.name, engines); }
+                }
                 let engine = Engine::new(Arc::new(db))?;
                 let run = engine.run_scan_now(&id, &trigger, None).await?;
                 warn_degraded_scan(&run);
@@ -819,8 +984,49 @@ async fn run(cli: Cli) -> Result<()> {
                 let id = resolve_project(&db, &id)?;
                 let p = projects::get_project(&db, &id)?.ok_or_else(|| anyhow!("project not found"))?;
                 let cur = p.schedule.clone().unwrap_or_default();
-                projects::set_schedule(&db, &id, enable && !disable, every.unwrap_or(if cur.interval_minutes == 0 { 60 } else { cur.interval_minutes }))?;
-                println!("Schedule updated for {}", p.name);
+                // `--every` accepts plain minutes (the historical unit) and the
+                // suffixed forms 30m / 6h / 1d; an invalid value is a usage
+                // error (exit 2), never a silent fallback.
+                let minutes = every.as_deref().map(|e| parse_every(e).unwrap_or_else(|err| usage_error(err)));
+                // The global gate the background loop actually checks
+                // (engine.rs run_loop): automatic rescans are off by default.
+                let gate_on = db.setting_bool_strict("auto_scans", false);
+                if !enable && !disable {
+                    // Bare call: STATUS, never a write. `--every` alone changes
+                    // only the interval and keeps the on/off state.
+                    let shown = if cur.interval_minutes == 0 { 60 } else { cur.interval_minutes };
+                    if let Some(m) = minutes {
+                        projects::set_schedule(&db, &id, cur.enabled, m)?;
+                        println!("Interval for {} set to {}.", p.name, fmt_interval(m));
+                    } else if cur.enabled {
+                        println!("Schedule for {}: enabled · every {}", p.name, fmt_interval(shown));
+                        if gate_on {
+                            if let Some(t) = &cur.next_run_at { println!("  next run: {}", &t[..t.len().min(16)]); }
+                            println!("Automatic rescans are on (auto_scans).");
+                        } else {
+                            println!("Nothing will run: automatic rescans are off in the settings (auto_scans).");
+                        }
+                    } else {
+                        println!("Schedule for {}: disabled", p.name);
+                        println!("Enable with: trace project schedule {id} --enable [--every 6h]  (30m / 6h / 1d or plain minutes)");
+                    }
+                    return Ok(());
+                }
+                let enabling = enable && !disable;
+                let m = minutes.unwrap_or(if cur.interval_minutes == 0 { 60 } else { cur.interval_minutes });
+                projects::set_schedule(&db, &id, enabling, m)?;
+                if enabling {
+                    if gate_on {
+                        println!("Saved — rescanning {} every {}.", p.name, fmt_interval(m));
+                    } else {
+                        // Honest answer: the schedule is stored, but the global
+                        // gate decides whether anything ever runs.
+                        println!("Saved — schedule for {} is on (every {}).", p.name, fmt_interval(m));
+                        println!("Runs only once automatic rescans are enabled in the settings (auto_scans is currently off).");
+                    }
+                } else {
+                    println!("Schedule disabled for {}.", p.name);
+                }
             }
             ProjectCmd::Sbom { project, format, import, output } => {
                 let project = resolve_project(&db, &project)?;
@@ -991,7 +1197,11 @@ async fn run(cli: Cli) -> Result<()> {
                 // loudly (exit 2) instead of silently matching nothing.
                 let status = status.map(|s| validate_enum_filter(&s, FINDING_STATUS_VALUES, "--status"));
                 let severity = severity.map(|s| validate_enum_filter(&s, FINDING_SEVERITY_VALUES, "--severity"));
-                let mut fs = findings::list_findings(&db, &findings::FindingQuery { project_id: project, status: Some(status.unwrap_or_else(|| "active".into())), severity, q, kev: if kev { Some(true) } else { None }, ..Default::default() })?;
+                // `--project` resolves id, unique id prefix or exact project
+                // name; an unresolvable value fails (exit 1) instead of
+                // silently listing 0 findings.
+                let project_id = project.as_deref().map(|p| resolve_project_arg(&db, p)).transpose()?;
+                let mut fs = findings::list_findings(&db, &findings::FindingQuery { project_id, status: Some(status.unwrap_or_else(|| "active".into())), severity, q, kev: if kev { Some(true) } else { None }, ..Default::default() })?;
                 fs.truncate(limit as usize);
                 if json { println!("{}", serde_json::to_string_pretty(&fs)?); } else {
                     println!("{:<8} {:<8} {:<30} {:<34} {}", "SEV", "STATUS", "CVE/ADVISORY", "PROJECT · COMPONENT", "ID");
@@ -1004,7 +1214,7 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             FindingCmd::Show { id, json } => {
-                let f = findings::get_finding(&db, &id)?.or_else(|| findings::list_findings(&db, &findings::FindingQuery { status: Some("all".into()), ..Default::default() }).ok().and_then(|v| v.into_iter().find(|f| f.id.starts_with(&id)))).ok_or_else(|| anyhow!("finding not found"))?;
+                let f = resolve_finding(&db, &id)?;
                 let ev = evidence::load(&db, &f.id);
                 let events = findings::finding_events(&db, &f.id)?;
                 // docs/CLI.md promises title/summary, KEV, EPSS and the
@@ -1031,7 +1241,7 @@ async fn run(cli: Cli) -> Result<()> {
                             let due = c.kev_due_date.as_deref().map(|d| format!("due {}", &d[..d.len().min(10)]));
                             [added, due].into_iter().flatten().collect::<Vec<_>>().join(" · ")
                         }).filter(|d| !d.is_empty()).map(|d| format!(" ({d})")).unwrap_or_default();
-                        println!("  kev          CISA KEV — listed in the Known Exploited Vulnerabilities catalog{dates}");
+                        println!("  kev          CISA KEV — listed in the Known Exploited Vulnerabilities catalog{dates}{}", kev_due_suffix(kev_dates.as_ref().and_then(|c| c.kev_due_date.as_deref()), color));
                     }
                     if let Some(e) = f.epss { println!("  epss         {:.1}%  (chance of exploitation in the next 30 days)", e * 100.0); }
                     println!("  fix          {} [{}]", f.fix_versions.join(", "), f.fix_state.clone().unwrap_or_default());
@@ -1067,11 +1277,11 @@ async fn run(cli: Cli) -> Result<()> {
                     for e in events.iter().rev() { println!("  {}  {:<10} {}  — {}", &e.created_at[..e.created_at.len().min(16)], e.actor, e.action, e.detail.clone().unwrap_or_default()); }
                 }
             }
-            FindingCmd::Status { id, status } => { let f = findings::update_finding(&db, &id, &findings::FindingPatch { status: Some(status), ..Default::default() })?; println!("{} → {}", f.id, f.status); }
-            FindingCmd::Priority { id, priority } => { let f = findings::update_finding(&db, &id, &findings::FindingPatch { priority: Some(priority), ..Default::default() })?; println!("{} priority {}", f.id, f.priority); }
-            FindingCmd::Note { id, text } => { findings::update_finding(&db, &id, &findings::FindingPatch { notes: Some(Some(text)), ..Default::default() })?; println!("note saved"); }
+            FindingCmd::Status { id, status } => { let f = resolve_finding(&db, &id)?; let f = findings::update_finding(&db, &f.id, &findings::FindingPatch { status: Some(status), ..Default::default() })?; println!("{} → {}", f.id, f.status); }
+            FindingCmd::Priority { id, priority } => { let f = resolve_finding(&db, &id)?; let f = findings::update_finding(&db, &f.id, &findings::FindingPatch { priority: Some(priority), ..Default::default() })?; println!("{} priority {}", f.id, f.priority); }
+            FindingCmd::Note { id, text } => { let f = resolve_finding(&db, &id)?; findings::update_finding(&db, &f.id, &findings::FindingPatch { notes: Some(Some(text)), ..Default::default() })?; println!("note saved for {}", &f.id[..8]); }
             FindingCmd::Verify { id, json } => {
-                let f = findings::get_finding(&db, &id)?.ok_or_else(|| anyhow!("finding not found"))?;
+                let f = resolve_finding(&db, &id)?;
                 let engine = Engine::new(Arc::new(Db::open(&db_path(&cli))?))?;
                 let run = engine.run_scan_now(&f.project_id, "verify", None).await?;
                 warn_degraded_scan(&run);
@@ -1087,7 +1297,8 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             FindingCmd::Evidence { id, json } => {
-                let ev = evidence::load(&db, &id).ok_or_else(|| anyhow!("no evidence recorded yet for {id}"))?;
+                let f = resolve_finding(&db, &id)?;
+                let ev = evidence::load(&db, &f.id).ok_or_else(|| anyhow!("no evidence recorded yet for {}", &f.id[..f.id.len().min(8)]))?;
                 if json { println!("{}", serde_json::to_string_pretty(&ev)?); } else {
                     println!("before: version {} fix_ok={} ids={:?}", ev.before_version.clone().unwrap_or("?".into()), ev.before_fix_ok, ev.before_ids);
                     println!("after:  version {} fix_ok={} ids={:?}", ev.after_version.clone().unwrap_or("?".into()), ev.after_fix_ok, ev.after_ids);
@@ -1147,6 +1358,11 @@ async fn run(cli: Cli) -> Result<()> {
             }
         },
         Cmd::Report { scope, format, project, output } => {
+            // Resolve the project in the CLI layer (reports::build matches the
+            // exact id only): the help promises ID or unique prefix, and an
+            // unresolvable project fails with exit 1 instead of exporting all
+            // projects.
+            let project = project.as_deref().map(|p| resolve_project(&db, p)).transpose()?;
             let (name, bytes, _ct) = reports::export(&db, &scope, &format, project.as_deref())?;
             match output { Some(o) => { std::fs::write(&o, &bytes)?; eprintln!("Wrote {} ({})", o.display(), name); }, None => { if format == "pdf" || format == "html" { let p = std::env::current_dir()?.join(&name); std::fs::write(&p, &bytes)?; eprintln!("Wrote {}", p.display()); } else { std::io::stdout().write_all(&bytes)?; } } }
         }
@@ -1154,6 +1370,21 @@ async fn run(cli: Cli) -> Result<()> {
             let e = exposure::exposure(&db)?;
             if json { println!("{}", serde_json::to_string_pretty(&e)?); } else {
                 println!("MY EXPOSURE — {}", e.scope_note);
+                // Escalate overdue CISA KEV remediation deadlines: the
+                // vulnerability views mark them per CVE; the summary makes the
+                // count impossible to miss (display only, records untouched).
+                let overdue: Vec<(String, i64)> = {
+                    let c = db.lock();
+                    let rows: Vec<(String, String)> = c.prepare("SELECT id, kev_due_date FROM cves WHERE kev = 1 AND kev_due_date IS NOT NULL AND TRIM(kev_due_date) != ''")?
+                        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    let today = chrono::Utc::now().date_naive();
+                    rows.into_iter().filter_map(|(id, due)| kev_overdue_days(&due, today).filter(|n| *n > 0).map(|n| (id, n))).collect()
+                };
+                if !overdue.is_empty() {
+                    let listed = overdue.iter().take(4).map(|(id, n)| format!("{id} ({n} d)")).collect::<Vec<_>>().join(", ");
+                    println!("\n  {}", paint("1;97;41", &format!("KEV deadline overdue — {} vulnerabilit{} past the CISA remediation deadline: {}{}", overdue.len(), if overdue.len() == 1 { "y" } else { "ies" }, listed, if overdue.len() > 4 { ", …" } else { "" }), color));
+                }
                 println!("\n  Projects {:<4}  Components {:<5}  Affected assets {:<4}  Critical {:<3}  High {:<3}  Open {:<4}  Verified {:<3}", e.projects_total, e.components_total, e.affected_assets, e.critical_findings, e.high_findings, e.open_findings, e.verified_findings);
                 if !e.projects.is_empty() { println!("\n  {:<30} {:>8} {:>6} {:>7} {:>8}", "Project", "Critical", "High", "Medium", "Open"); for p in &e.projects { println!("  {:<30} {:>8} {:>6} {:>7} {:>8}", trunc(&p.name, 30), p.critical, p.high, p.medium, p.open_total); } }
                 if !e.top_risks.is_empty() { println!("\n  Top risks"); for r in &e.top_risks { println!("  {} {:<18} {:<22} {} · {}", sev_label(&r.severity, color), r.cve_id, trunc(&r.project_name, 22), trunc(&r.component, 30), trunc(&r.title, 60)); } }
@@ -1175,7 +1406,31 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Tools => {
-            for t in scanners::capability_report(&db) { println!("{:<12} {:<9} {:<10} {}", t.engine, if t.available { "available" } else { "missing" }, t.version.unwrap_or_default(), trunc(&t.role, 90)); }
+            // The availability table alone could not answer "why is my scan
+            // degraded?" — show each engine's outcome in the most recent scan
+            // run (the same degraded rule as the scan summary) and an install
+            // hint for missing tools.
+            let last: std::collections::HashMap<String, (String, String)> = {
+                let c = db.lock();
+                let rows: Vec<String> = c.prepare("SELECT engines FROM scan_runs ORDER BY started_at DESC LIMIT 1")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows.first()
+                    .and_then(|e| serde_json::from_str::<Vec<EngineOutcome>>(e).ok())
+                    .map(|engs| engs.into_iter().filter(|e| is_degraded_engine(&e.status)).map(|e| (e.engine, (e.status, e.detail))).collect())
+                    .unwrap_or_default()
+            };
+            println!("{:<12} {:<10} {:<10} {}", "ENGINE", "STATE", "VERSION", "ROLE");
+            for t in scanners::capability_report(&db) {
+                let state = if !t.enabled { "disabled" } else if !t.available { "missing" } else { "available" };
+                println!("{:<12} {:<10} {:<10} {}", t.engine, state, t.version.clone().unwrap_or_default(), trunc(&t.role, 90));
+                if !t.available {
+                    println!("  install: {}", install_hint(&t.engine));
+                } else if let Some((st, detail)) = last.get(&t.engine) {
+                    println!("  last run: {st} — {}", trunc(detail, 100));
+                }
+            }
+            println!("legend: STATE — available = installed and on · missing = not installed (install hint below) · disabled = switched off in the settings (engines) · last run = degraded outcome of an engine in the most recent scan (trace project history for details)");
         }
         Cmd::Mcp => {
             // Read-only MCP stdio server: no network listener, no engine loop.
@@ -1416,6 +1671,129 @@ mod cli_validation_tests {
         let cli = Cli::try_parse_from(["ephemora", "feed", "list", "--severity", "critical,high"]).unwrap();
         let Cmd::Feed(FeedCmd::List { severity, .. }) = cli.cmd else { panic!("expected feed list") };
         assert_eq!(severity.as_deref(), Some("critical,high"));
+    }
+
+    #[test]
+    fn feed_list_kind_accepts_documented_values() {
+        // exactly the event types the sources write (verified against
+        // sources/*.rs and feed stats by_type), plus `all` = no filter
+        for k in ["new_cve", "cve_update", "vendor_advisory", "exploit", "epss", "advisory", "patch", "kev", "all"] {
+            assert!(check_enum_filter(k, FEED_KIND_VALUES).is_ok(), "{k} must be a valid --kind value");
+        }
+        assert!(check_enum_filter("kev,exploit", FEED_KIND_VALUES).is_ok(), "comma list = OR");
+        assert!(Cli::try_parse_from(["ephemora", "feed", "list", "--kind", "kev"]).is_ok());
+    }
+
+    #[test]
+    fn feed_list_kind_rejects_typo_with_value_and_allowed_list() {
+        // same class as --severity: a mistyped --kind must fail loudly (exit
+        // 2 at the CLI layer), not degrade into a silent 0-entry list
+        let e = check_enum_filter("nonsense", FEED_KIND_VALUES).unwrap_err();
+        assert!(e.contains("nonsense"), "error names the bad value: {e}");
+        assert!(e.contains("allowed:") && e.contains("new_cve") && e.contains("kev"), "error lists allowed values: {e}");
+        assert!(check_enum_filter("kev,bananas", FEED_KIND_VALUES).is_err(), "one bad part invalidates the whole list");
+        assert!(check_enum_filter("KEV", FEED_KIND_VALUES).is_err(), "stored values are lowercase; matching is strict");
+    }
+
+    #[test]
+    fn bare_trace_is_a_help_request_not_a_usage_error() {
+        // main() turns exactly this no-argument case into help + exit 0;
+        // every other parse error keeps clap's exit code 2 (usage error).
+        let e = match Cli::try_parse_from(["ephemora"]) { Err(e) => e, Ok(_) => panic!("bare invocation must fail parsing") };
+        // clap prints the full help but exits 2 for the no-argument case —
+        // main() turns exactly this into help + exit 0; every other parse
+        // error keeps clap's exit code 2 (usage error).
+        assert_eq!(e.kind(), clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand, "bare invocation: {e}");
+        assert!(Cli::try_parse_from(["ephemora", "--db", "x.db"]).is_err(), "other args without subcommand stay a usage error");
+    }
+
+    #[test]
+    fn schedule_every_accepts_minutes_and_suffixed_units() {
+        assert_eq!(parse_every("90").unwrap(), 90, "plain number = minutes (historical unit)");
+        assert_eq!(parse_every("30m").unwrap(), 30);
+        assert_eq!(parse_every("6h").unwrap(), 360);
+        assert_eq!(parse_every("1d").unwrap(), 1440);
+        assert_eq!(parse_every("2D").unwrap(), 2880, "suffix matching is case-insensitive");
+        assert!(parse_every("0").is_err(), "zero interval must not be accepted");
+        assert!(parse_every("-6h").is_err());
+        assert!(parse_every("bananas").is_err());
+        assert!(parse_every("").is_err());
+        // the error names the value and the allowed forms
+        let e = parse_every("weekly").unwrap_err();
+        assert!(e.contains("weekly") && e.contains("6h") && e.contains("minutes"), "{e}");
+    }
+
+    #[test]
+    fn schedule_every_conflicts_with_enable_disable_pairing() {
+        // --enable and --disable together are a usage error (exit 2)
+        assert!(Cli::try_parse_from(["ephemora", "project", "schedule", "abc", "--enable", "--disable"]).is_err());
+        assert!(Cli::try_parse_from(["ephemora", "project", "schedule", "abc", "--every", "6h"]).is_ok());
+    }
+
+    #[test]
+    fn fmt_interval_named_units_match_every_suffixes() {
+        assert_eq!(fmt_interval(1440), "1 d");
+        assert_eq!(fmt_interval(360), "6 h");
+        assert_eq!(fmt_interval(30), "30 m");
+        assert_eq!(fmt_interval(90), "90 m", "non-whole hours stay in minutes");
+    }
+
+    #[test]
+    fn kev_overdue_rule_relative_to_today() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        assert_eq!(kev_overdue_days("2026-12-14", today), Some(4), "past due date = days overdue");
+        assert_eq!(kev_overdue_days("2026-12-18", today), Some(0), "due today = 0, not yet overdue");
+        assert_eq!(kev_overdue_days("2026-12-25", today), None, "future due date = not overdue");
+        assert_eq!(kev_overdue_days("not-a-date", today), None, "unparseable = no claim");
+    }
+
+    #[test]
+    fn title_and_summary_never_prints_the_title_twice() {
+        // NVD records often store title == summary: the reader saw it twice
+        let (t, s) = title_and_summary(Some("Vite vulnerability"), Some("Vite vulnerability"));
+        assert_eq!(t.as_deref(), Some("Vite vulnerability"));
+        assert_eq!(s, None, "summary identical to the title is suppressed");
+        // distinct texts both print
+        let (t, s) = title_and_summary(Some("Short title"), Some("A longer summary text"));
+        assert_eq!(t.as_deref(), Some("Short title"));
+        assert_eq!(s.as_deref(), Some("A longer summary text"));
+        // missing title falls back to the summary — which then must not
+        // repeat as its own paragraph
+        let (t, s) = title_and_summary(None, Some("Only summary"));
+        assert_eq!(t.as_deref(), Some("Only summary"));
+        assert_eq!(s, None);
+        // empty values print nothing
+        assert_eq!(title_and_summary(Some("  "), Some("")), (None, None));
+    }
+
+    #[test]
+    fn product_display_dedupes_vendor_equals_product() {
+        assert_eq!(product_display("Vite", "Vite"), "Vite", "'Vite Vite' prints once");
+        assert_eq!(product_display("vite", "Vite"), "Vite", "case-insensitive dedupe");
+        assert_eq!(product_display("Microsoft", "Exchange Server"), "Microsoft Exchange Server", "distinct vendor/product keeps both");
+        assert_eq!(product_display("", "Product"), "Product");
+    }
+
+    #[test]
+    fn resolve_project_arg_accepts_id_prefix_and_name() {
+        // `--project` for finding list: id, unique prefix AND exact name —
+        // an unresolvable value is an error, never a silently empty list
+        use ephemora_core::projects::NewProject;
+        let db = Db::open_in_memory().unwrap();
+        let mk = |name: &str| NewProject { name: name.into(), source_type: "local".into(), source_uri: None, local_path: None, description: None, tags: vec![], exclude_patterns: vec![] };
+        let a = ephemora_core::projects::create_project(&db, &mk("alpha-service")).unwrap();
+        let b = ephemora_core::projects::create_project(&db, &mk("beta-service")).unwrap();
+        assert_eq!(resolve_project_arg(&db, &a.id).unwrap(), a.id, "exact id");
+        assert_eq!(resolve_project_arg(&db, &a.id[..8]).unwrap(), a.id, "unique prefix");
+        assert_eq!(resolve_project_arg(&db, "alpha-service").unwrap(), a.id, "exact name");
+        assert_eq!(resolve_project_arg(&db, "ALPHA-SERVICE").unwrap(), a.id, "name matching is case-insensitive");
+        let e = resolve_project_arg(&db, "no-such-project").unwrap_err().to_string();
+        assert!(e.contains("project not found"), "unresolvable must fail, not silently list nothing: {e}");
+        // an ambiguous name fails naming the matches
+        ephemora_core::projects::create_project(&db, &mk("beta-service")).unwrap();
+        let e = resolve_project_arg(&db, "beta-service").unwrap_err().to_string();
+        assert!(e.contains("ambiguous project name") && e.contains("matches 2 projects"), "{e}");
+        let _ = b;
     }
 }
 
