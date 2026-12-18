@@ -1507,8 +1507,13 @@ struct FixBody { version: Option<String>, apply: Option<bool> }
 ///
 /// Version rule: a client-supplied `version` must parse as a semantic version
 /// AND be a real upgrade over the installed version — downgrades and free
-/// strings are rejected with 400. Without `version`, the smallest recorded fix
-/// version that upgrades the installed one is used (same rule as the CLI).
+/// strings are rejected with 400. Without `version`, the target is the
+/// smallest single upgrade that covers EVERY finding on the component: per
+/// finding the smallest applicable fix above the installed one (explanation
+/// engine's `version::pick_applicable_fix`, fed by
+/// `findings::fix_candidates`), then the highest of those per-finding fixes —
+/// the same rule as the CLI (B9; a union-min would pick one stale branch fix,
+/// e.g. vite 5.4.21 → 6.4.2 instead of the covering 6.4.6).
 async fn component_fix(State(st): State<AppState>, Path(id): Path<String>, Json(b): Json<FixBody>) -> ApiResult {
     let Some((comp, findings)) = crate::projects::component_detail(&st.db, &id)? else { return Err(ApiError(StatusCode::NOT_FOUND, "component not found".into())); };
     let version = match b.version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1528,10 +1533,14 @@ async fn component_fix(State(st): State<AppState>, Path(id): Path<String>, Json(
             let mut vs: Vec<String> = findings.iter().flat_map(|f| f.fix_versions.iter().cloned()).filter(|v| v != "*" && !v.trim().is_empty()).collect();
             vs.sort_by(|a, b| crate::version::compare(a, b));
             vs.dedup();
+            // B9: same target rule as the CLI — the smallest single upgrade
+            // that covers EVERY finding (highest per-finding applicable fix),
+            // never a union-min over all candidates that would pick one stale
+            // branch fix.
             let pick = if installed.trim().is_empty() {
                 vs.first().cloned() // no installed version recorded: smallest recorded fix
             } else {
-                vs.iter().find(|v| crate::version::compare(v, &installed) == std::cmp::Ordering::Greater).cloned()
+                crate::version::component_fix_target(&installed, &crate::findings::fix_candidates(&st.db, &findings))
             };
             let Some(v) = pick else { return Err(bad("No fix version is recorded for this component that upgrades the installed one. Check the vendor advisory.")); };
             v
@@ -1556,7 +1565,12 @@ async fn component_fix(State(st): State<AppState>, Path(id): Path<String>, Json(
             };
             if let Ok(res) = res {
                 if res.changed { updated_files.push(res.path); }
-                for s in res.skipped { skipped.push(s); }
+                // B9 preview: manual hints only for manifests of the component's
+                // own ecosystem (a Cargo.toml hint is noise for an npm finding);
+                // apply stays unchanged and keeps the raw skips.
+                if apply || crate::fixers::manifest_matches_ecosystem(&m, &comp.ecosystem) {
+                    for s in res.skipped { skipped.push(s); }
+                }
             }
         }
     }
@@ -2046,6 +2060,54 @@ mod fix_route_tests {
             assert!(files[0].as_str().unwrap().ends_with("package-lock.json"), "{body}");
             assert_eq!(std::fs::read_to_string(&lockfile).unwrap(), before, "preview must not write the lockfile");
         }
+    }
+
+    /// B9: with several findings carrying different per-CVE fix versions, the
+    /// preview targets the smallest upgrade covering EVERY finding — the
+    /// highest per-finding applicable fix — never a union-min over all
+    /// candidates (which would pick the stale lower branch fix).
+    #[tokio::test]
+    async fn fix_preview_targets_the_finding_covering_upgrade() {
+        let st = test_state(None);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("package-lock.json"), r#"{"name":"app","lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/lodash":{"version":"4.17.19"}}}"#).unwrap();
+        let comp = seed_component_in(&st.db, dir.path(), "lodash", "4.17.19", Some("4.17.21"));
+        // second finding with a stale branch fix 4.17.20 (above the installed
+        // 4.17.19, below the covering 4.17.21) — the union-min trap of B9
+        let ts = crate::db::now();
+        {
+            let c = st.db.lock();
+            c.execute("INSERT INTO cves (id, severity, fix_versions, created_at, updated_at) VALUES ('CVE-2026-b9test','high','[\"4.17.21\",\"4.17.20\"]',?1,?1)", rusqlite::params![ts]).unwrap();
+            c.execute("INSERT INTO findings (id, project_id, component_id, cve_id, vuln_id, engine, status, fix_versions, first_seen, last_seen, status_changed_at) VALUES ('f-b9-2', (SELECT project_id FROM components WHERE id = ?1), ?1, 'CVE-2026-b9test', 'GHSA-b9-2', 'test', 'open', '[\"4.17.20\"]', ?2, ?2, ?2)", rusqlite::params![comp, ts]).unwrap();
+        }
+        let app = router(st);
+        let (code, body) = post_fix(app, &comp, "{}").await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["version"], json!("4.17.21"), "target must cover every finding, not the stale union-min 4.17.20: {body}");
+    }
+
+    /// B9: preview manual hints are scoped to the component's ecosystem — a
+    /// Cargo.toml next to an npm component produces no hint. `--apply` (the
+    /// apply gate) keeps the raw, unfiltered hints (unchanged behaviour).
+    #[tokio::test]
+    async fn fix_preview_hints_stay_within_the_component_ecosystem() {
+        let st = test_state(None);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("package-lock.json"), r#"{"name":"app","lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/lodash":{"version":"4.17.20"}}}"#).unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+        let comp = seed_component_in(&st.db, dir.path(), "lodash", "4.17.20", Some("4.17.21"));
+        let app = router(st);
+        let (code, body) = post_fix(app.clone(), &comp, "{}").await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let skipped = body["skipped"].as_array().cloned().unwrap_or_default();
+        assert!(!skipped.iter().any(|s| s.as_str().unwrap_or_default().contains("Cargo.toml")), "no cargo hint for an npm finding: {skipped:?}");
+        let files = body["updated_files"].as_array().expect("updated_files array");
+        assert_eq!(files.len(), 1, "only the lockfile that pins the component: {body}");
+        // apply keeps the raw hints for the same tree (unchanged behaviour)
+        let (code, body) = post_fix(app, &comp, r#"{"apply":true}"#).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let skipped = body["skipped"].as_array().cloned().unwrap_or_default();
+        assert!(skipped.iter().any(|s| s.as_str().unwrap_or_default().contains("Cargo.toml")), "apply keeps the raw cargo hint: {skipped:?}");
     }
 
     /// M-02: `apply: true` is the only way the route writes — the lockfile is

@@ -172,19 +172,11 @@ fn ignore_reason_and_date(c: &rusqlite::Connection, vuln: &str) -> Option<(Strin
     }
 }
 
-/// The smallest fix version above the installed one — the upgrade target.
-/// Finding-level fix versions (scanner view) and the CVE's branch list are
-/// one candidate set; versions at or below the installed one are not
-/// applicable (S18).
-fn pick_applicable_fix(installed: Option<&str>, finding_fixes: &[String], cve_fixes: &[String]) -> Option<String> {
-    let installed = installed?;
-    let mut candidates: Vec<&str> = finding_fixes.iter().chain(cve_fixes.iter()).map(|s| s.as_str())
-        .filter(|f| *f != "*" && !f.trim().is_empty() && crate::version::compare(installed, f) == std::cmp::Ordering::Less)
-        .collect();
-    candidates.sort_by(|a, b| crate::version::compare(a, b));
-    candidates.dedup();
-    candidates.first().map(|f| (*f).to_string())
-}
+/// The smallest fix version above the installed one — the upgrade target —
+/// lives on the shared version utility layer since B9: the `component fix`
+/// preview (CLI + API) reuses the exact same selection as this explanation
+/// engine instead of duplicating it. See `version::pick_applicable_fix`.
+use crate::version::pick_applicable_fix;
 
 /// Plain-language risk explanation for a CVE, built only from evidence held
 /// in the local database.

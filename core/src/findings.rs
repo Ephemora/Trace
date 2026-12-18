@@ -339,6 +339,23 @@ pub fn suggested_fix(f: &Finding) -> Option<String> {
     f.fix_versions.iter().find(|v| **v != "*").cloned()
 }
 
+/// Per finding, the fix-version candidate pair (finding fix_versions, the
+/// CVE's branch fix list) that feeds `version::pick_applicable_fix` /
+/// `version::component_fix_target` — the same two sources the explanation
+/// engine unions (S18, B9). The CVE row is looked up by `cve_id`, falling
+/// back to the advisory id; a missing CVE row simply contributes no extra
+/// candidates.
+pub fn fix_candidates(db: &Db, findings: &[Finding]) -> Vec<(Vec<String>, Vec<String>)> {
+    findings.iter().map(|f| {
+        let cve_fixes = f.cve_id.as_deref()
+            .or(Some(f.vuln_id.as_str()))
+            .and_then(|id| crate::cve::get_cve(db, id).ok().flatten())
+            .map(|c| c.fix_versions)
+            .unwrap_or_default();
+        (f.fix_versions.clone(), cve_fixes)
+    }).collect()
+}
+
 pub fn evidence_for(db: &Db, id: &str) -> Option<crate::evidence::FindingEvidence> {
     crate::evidence::load(db, id)
 }
@@ -385,6 +402,30 @@ mod tests {
         drop(c);
         assert_eq!(n, 1, "evidence row must not duplicate");
         assert_eq!(events, 2, "two successful assignments logged, failed one leaves no event");
+    }
+
+    /// B9: fix_candidates pairs each finding's fix_versions with its CVE's
+    /// branch fix list — the exact input of the explanation engine's
+    /// pick_applicable_fix. A missing CVE row contributes no extra candidates.
+    #[test]
+    fn fix_candidates_pairs_finding_fixes_with_cve_branch_list() {
+        let db = Db::open_in_memory().unwrap();
+        let ts = crate::db::now();
+        {
+            let c = db.lock();
+            c.execute("INSERT INTO projects (id, name, kind, source_type, created_at, updated_at) VALUES ('p1','P','repo','local',?1,?1)", params![ts]).unwrap();
+            c.execute("INSERT INTO components (id, project_id, name, version, ecosystem, created_at, updated_at) VALUES ('c1','p1','vite','5.4.21','npm',?1,?1)", params![ts]).unwrap();
+            c.execute("INSERT INTO cves (id, severity, fix_versions, created_at, updated_at) VALUES ('CVE-2026-39365','high','[\"8.0.5\",\"7.3.2\",\"6.4.2\"]',?1,?1)", params![ts]).unwrap();
+            c.execute("INSERT INTO findings (id, project_id, component_id, cve_id, vuln_id, engine, status, fix_versions, first_seen, last_seen, status_changed_at) VALUES ('f1','p1','c1','CVE-2026-39365','GHSA-4w7w-66w2-5vf9','test','open','[\"6.4.2\"]',?1,?1,?1)", params![ts]).unwrap();
+            c.execute("INSERT INTO findings (id, project_id, component_id, cve_id, vuln_id, engine, status, fix_versions, first_seen, last_seen, status_changed_at) VALUES ('f2','p1','c1','CVE-2026-no-cve-row','GHSA-no-row','test','open','[\"6.4.6\"]',?1,?1,?1)", params![ts]).unwrap();
+        }
+        let fs = findings_query(&db.lock(), "f.component_id = 'c1'", rusqlite::params![]).unwrap();
+        let cands = fix_candidates(&db, &fs);
+        assert_eq!(cands.len(), 2);
+        assert_eq!(cands[0], (vec!["6.4.2".to_string()], vec!["8.0.5".to_string(), "7.3.2".to_string(), "6.4.2".to_string()]), "finding fixes + CVE branch list");
+        assert_eq!(cands[1], (vec!["6.4.6".to_string()], Vec::<String>::new()), "missing CVE row: no extra candidates");
+        // and the component target over both findings is the covering max
+        assert_eq!(crate::version::component_fix_target("5.4.21", &cands).as_deref(), Some("6.4.6"));
     }
 
     #[test]
