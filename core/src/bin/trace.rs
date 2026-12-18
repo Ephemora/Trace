@@ -6,13 +6,11 @@ use ephemora_core::api::{self, AppState};
 use ephemora_core::db::Db;
 use ephemora_core::engine::Engine;
 use ephemora_core::models::*;
-use ephemora_core::scan::{ScanRequest};
 use ephemora_core::*;
 use ephemora_core::feed::{FeedQuery, list_feed, mark_all_feed_read, get_feed_item};
 use ephemora_core::cve::{get_cve, cve_detail};
 use ephemora_core::projects::list_projects;
 use ephemora_core::exclude;
-use ephemora_core::findings::list_findings;
 use ephemora_core::engine::Status;
 use std::io::Write;
 use std::path::PathBuf;
@@ -147,7 +145,7 @@ enum ProjectCmd {
         #[arg(long = "exclude")] exclude: Vec<String>,
         #[arg(long)] scan: bool,
     },
-    /// Show or set the project's scan exclude patterns (WP4)
+    /// Show or set the project's scan exclude patterns
     ///
     /// With --set, the given patterns (repeatable) REPLACE the whole list;
     /// with --clear all patterns are removed; without either the current
@@ -287,8 +285,12 @@ fn open(cli: &Cli) -> Result<Db> {
 }
 
 /// Setting keys whose values are secrets and must never print in cleartext.
+/// `api_token` (the HTTP API session token) is in the same list as the API's
+/// SECRET_SETTINGS (api.rs): `settings list`/`get` show it masked. The real
+/// token stays available through the existing mechanism — `trace serve`
+/// prints it once at startup — not through the settings read-back.
 fn is_secret_setting(key: &str) -> bool {
-    matches!(key, "ai_api_key" | "nvd_api_key" | "github_token")
+    matches!(key, "ai_api_key" | "nvd_api_key" | "github_token" | "api_token")
 }
 
 /// Exit code 2 with a clap-formatted usage error. Used for invalid enum
@@ -381,6 +383,12 @@ fn trunc(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n - 1).collect::<String>()) }
 }
 
+/// The engine outcomes that degrade a scan (same rule as core's
+/// `aggregate_scan_status`, which turns them into run status `partial`).
+fn is_degraded_engine(status: &str) -> bool {
+    status == "error" || status == "unavailable" || status == "partial"
+}
+
 /// Bug B1: a degraded scan (run status `partial`, set by the engine when one
 /// engine ended on `error`, `unavailable` or `partial`) must never read as
 /// "Scan ok". Prints the responsible engines with their condensed details as
@@ -388,11 +396,68 @@ fn trunc(s: &str, n: usize) -> String {
 fn warn_degraded_scan(run: &ScanRun) {
     if run.status != "partial" { return; }
     let degraded: Vec<String> = run.engines.iter()
-        .filter(|e| e.status == "error" || e.status == "unavailable" || e.status == "partial")
+        .filter(|e| is_degraded_engine(&e.status))
         .map(|e| format!("{} [{}] {}", e.engine, e.status, trunc(&e.detail, 80)))
         .collect();
     if !degraded.is_empty() { eprintln!("warning: scan incomplete — {} engine(s) degraded: {}", degraded.len(), degraded.join(" · ")); }
 }
+
+/// Stdout counterpart of `warn_degraded_scan`: the summary line names the
+/// same degraded-engine count, so the `Scan partial` status and the stderr
+/// warning tell one story (P2.9). Empty for a healthy run.
+fn scan_status_note(run: &ScanRun) -> String {
+    if run.status == "partial" {
+        let n = run.engines.iter().filter(|e| is_degraded_engine(&e.status)).count();
+        format!(" · {n} engine(s) degraded (see warning)")
+    } else {
+        String::new()
+    }
+}
+
+/// Findings part of the scan summary, stated so the numbers add up (P2.9):
+/// every engine's `findings` count is its share of the correlated matches
+/// (core deduplicates cross-engine reports to ONE finding per
+/// component × advisory before reconciling), and `findings_total` is the
+/// number of open findings after the scan. Empty match count → plain count,
+/// exactly the previous wording.
+fn scan_findings_note(run: &ScanRun) -> String {
+    let matches: i64 = run.engines.iter().map(|e| e.findings).sum();
+    if matches > 0 {
+        format!(" · {matches} engine matches → {} open findings (dedup: one per component × advisory — multi-engine reports merged)", run.findings_total)
+    } else {
+        format!(" · {} open findings", run.findings_total)
+    }
+}
+
+/// True when the manifest parser had to skip manifests (their reason sits in
+/// the engine detail: usually no pinned versions, sometimes a parse error).
+/// The summary then explains the term instead of leaving it unexplained.
+fn has_skipped_manifests(run: &ScanRun) -> bool {
+    run.engines.iter().any(|e| e.engine == "ephemora-manifests" && e.detail.contains("skipped"))
+}
+
+/// Short STATUS tag of the `finding list` table (padded to 8 characters by
+/// the row format). The legend line under the table spells the tags out.
+fn status_tag(status: &str) -> &'static str {
+    match status { "open" => "OPEN", "in_progress" => "WIP", "resolved" => "RES", "verified" => "VERIFIED", "ignored" => "IGN", _ => "" }
+}
+
+/// Legend line under `project list` — spells out the abbreviated columns.
+const PROJECT_LIST_LEGEND: &str = "legend: comps = components · crit/high = open findings with that severity · open = all open findings";
+
+/// Legend line under `finding list` — spells out the STATUS tags and the id column.
+const FINDING_LIST_LEGEND: &str = "legend: STATUS — OPEN = open · WIP = in progress · RES = resolved · VERIFIED = confirmed by a rescan · IGN = ignored · ID = short finding id (prefix works for finding show/verify)";
+
+/// Legend line under `project history` — spells out the count columns.
+const PROJECT_HISTORY_LEGEND: &str = "legend: NEW/RESOLVED/VERIFIED = finding changes made by this scan · MS = scan duration";
+
+/// Legend line under `feed sources` — what the stored-entries number really
+/// measures (P3): everything kept locally from this source across all syncs
+/// after retention, NOT the per-run fetch count `feed sync` reports.
+const FEED_SOURCES_LEGEND: &str = "legend: entries stored = feed entries currently kept locally from this source (all syncs, after retention) — not the per-run fetch count `feed sync` reports; epss/cisa_kev mostly enrich the local CVE store and insert only new events";
+
+/// Note printed after the scan engine table when manifests were skipped.
+const SKIPPED_MANIFEST_NOTE: &str = "  note: \"skipped\" = manifest not inventoried — reason in the engine details above (typically no pinned versions: a manifest whose lockfile is missing, e.g. package.json without package-lock.json, or a file that failed to parse)";
 
 fn paint(code: &str, s: &str, color: bool) -> String {
     if color { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_string() }
@@ -493,7 +558,7 @@ async fn run(cli: Cli) -> Result<()> {
     let color = is_tty();
     match &cli.cmd {
         Cmd::Init => {
-            let db = open(&cli)?;
+            open(&cli)?; // creates the database and seeds sources/settings as a side effect
             eprintln!("Database ready at {}", db_path(&cli).display());
             eprintln!("Now run: trace feed sync   (or trace serve for the API)");
             return Ok(());
@@ -580,10 +645,16 @@ async fn run(cli: Cli) -> Result<()> {
                 print_feed_post(&it, cve.as_ref(), ex.as_ref());
             }
             FeedCmd::Sources => {
+                // P3: the count is the feed entries currently STORED from this
+                // source (all syncs, after retention) — not the per-run fetch
+                // number the sync log reports. Label and legend say so instead
+                // of a bare "items" that reads like the sync count.
+                println!("{:<18} {:>6} {:<16}  {}", "SOURCE", "EVERY", "LAST RUN", "STATE");
                 for s in engine::list_sources(&db)? {
-                    let st = if !s.enabled { "off".into() } else if let Some(e) = &s.last_error { format!("error: {}", trunc(e, 70)) } else { format!("ok · {} items", s.items_total) };
-                    println!("{:<18} every {:>5}m  last {}  {}", s.id, s.interval_minutes, s.last_run_at.as_deref().map(|x| &x[..x.len().min(16)]).unwrap_or("never"), st);
+                    let st = if !s.enabled { "off".into() } else if let Some(e) = &s.last_error { format!("error: {}", trunc(e, 70)) } else { format!("ok · {} entries stored", s.items_total) };
+                    println!("{:<18} {:>5}m  {:<16}  {}", s.id, s.interval_minutes, s.last_run_at.as_deref().map(|x| &x[..x.len().min(16)]).unwrap_or("never"), st);
                 }
+                println!("{FEED_SOURCES_LEGEND}");
             }
         },
         Cmd::Vuln(c) => match c {
@@ -637,8 +708,10 @@ async fn run(cli: Cli) -> Result<()> {
             ProjectCmd::List { json } => {
                 let ps = list_projects(&db)?;
                 if json { println!("{}", serde_json::to_string_pretty(&ps)?); return Ok(()); }
-                if ps.is_empty() { println!("No projects yet. Add one: trace project add <name> --path <dir> --scan"); }
-                for p in ps { println!("{:<36} {:<10} comps {:>4}  crit {:>2} high {:>2} open {:>3}  {}", p.id, p.source_type, p.components, p.critical_findings, p.high_findings, p.open_findings, p.name); }
+                if ps.is_empty() { println!("No projects yet. Add one: trace project add <name> --path <dir> --scan"); return Ok(()); }
+                println!("{:<36} {:<10} {:>5} {:>4} {:>4} {:>4}  {}", "ID", "TYPE", "COMPS", "CRIT", "HIGH", "OPEN", "NAME");
+                for p in ps { println!("{:<36} {:<10} {:>5} {:>4} {:>4} {:>4}  {}", p.id, p.source_type, p.components, p.critical_findings, p.high_findings, p.open_findings, p.name); }
+                println!("{PROJECT_LIST_LEGEND}");
             }
             ProjectCmd::Add { name, r#type, path, git, image, sbom, machine, description, exclude, scan } => {
                 // --machine: idempotent "This computer" project, no path/URL.
@@ -651,7 +724,7 @@ async fn run(cli: Cli) -> Result<()> {
                         let engine = Engine::new(Arc::new(db))?;
                         let run = engine.run_scan_now(&p.id, "cli", None).await?;
                         warn_degraded_scan(&run);
-                        println!("Scan {} · {} components · {} open findings ({} new, {} resolved, {} verified)", run.status, run.components, run.findings_total, run.findings_new, run.resolved_now, run.verified_now);
+                        println!("Scan {}{} · {} components · {} open findings ({} new, {} resolved, {} verified)", run.status, scan_status_note(&run), run.components, run.findings_total, run.findings_new, run.resolved_now, run.verified_now);
                         for e in &run.engines { println!("  {:<16} {:<14} {}", e.engine, e.status, e.detail); }
                     }
                     return Ok(());
@@ -679,9 +752,14 @@ async fn run(cli: Cli) -> Result<()> {
                 let run = engine.run_scan_now(&id, &trigger, None).await?;
                 warn_degraded_scan(&run);
                 if json { println!("{}", serde_json::to_string_pretty(&run)?); } else {
-                    println!("Scan {} · {} components · open findings {} · new {} · resolved {} · verified {} · reopened {}", run.status, run.components, run.findings_total, run.findings_new, run.resolved_now, run.verified_now, run.reopened);
-                    for e in &run.engines { println!("  {:<18} {:<14} {:>4}  {}", e.engine, e.status, e.findings, trunc(&e.detail, 100)); }
+                    // P2.9: the summary explains itself — degraded engines tie
+                    // the "Scan partial" status to the stderr warning, the
+                    // matches → open findings arrow shows the dedup rule, and
+                    // skipped manifests get their reason spelled out.
+                    println!("Scan {}{} · {} components{} · new {} · resolved {} · verified {} · reopened {}", run.status, scan_status_note(&run), run.components, scan_findings_note(&run), run.findings_new, run.resolved_now, run.verified_now, run.reopened);
+                    for e in &run.engines { println!("  {:<18} {:<14} {:>4}  {}", e.engine, e.status, e.findings, trunc(&e.detail, 160)); }
                     if let Some(err) = &run.error { println!("  error: {err}"); }
+                    if has_skipped_manifests(&run) { println!("{SKIPPED_MANIFEST_NOTE}"); }
                 }
             }
             ProjectCmd::Exclude { id, set, clear } => {
@@ -751,8 +829,12 @@ async fn run(cli: Cli) -> Result<()> {
                 let c = db.lock();
                 let rows: Vec<ScanRun> = c.prepare("SELECT r.id, r.project_id, p.name, r.status, r.trigger, r.engines, r.components, r.findings_total, r.findings_new, r.resolved_now, r.verified_now, r.reopened, r.error, r.started_at, r.finished_at, r.duration_ms FROM scan_runs r JOIN projects p ON p.id = r.project_id WHERE (?1 IS NULL OR r.project_id = ?1) ORDER BY r.started_at DESC LIMIT 100")?
                     .query_map(rusqlite::params![project_id], |r| { let e: String = r.get(5)?; Ok(ScanRun { id: r.get(0)?, project_id: r.get(1)?, project_name: r.get(2)?, status: r.get(3)?, trigger: r.get(4)?, engines: serde_json::from_str(&e).unwrap_or_default(), components: r.get(6)?, findings_total: r.get(7)?, findings_new: r.get(8)?, resolved_now: r.get(9)?, verified_now: r.get(10)?, reopened: r.get(11)?, error: r.get(12)?, started_at: r.get(13)?, finished_at: r.get(14)?, duration_ms: r.get(15)? }) })?.collect::<rusqlite::Result<Vec<_>>>()?;
-                if json { println!("{}", serde_json::to_string_pretty(&rows)?); } else {
-                    for r in rows { println!("{}  {:<9} {:<9} {:<22} comps {:>4}  new {:>3}  resolved {:>3}  verified {:>3}  {}ms", &r.started_at[..r.started_at.len().min(16)], r.status, r.trigger, trunc(&r.project_name, 22), r.components, r.findings_new, r.resolved_now, r.verified_now, r.duration_ms.unwrap_or(0)); }
+                if json { println!("{}", serde_json::to_string_pretty(&rows)?); } else if rows.is_empty() {
+                    println!("No scan runs recorded yet.");
+                } else {
+                    println!("{:<16}  {:<9} {:<9} {:<22} {:>5} {:>4} {:>8} {:>8} {:>7}", "STARTED", "STATUS", "TRIGGER", "PROJECT", "COMPS", "NEW", "RESOLVED", "VERIFIED", "MS");
+                    for r in rows { println!("{:<16}  {:<9} {:<9} {:<22} {:>5} {:>4} {:>8} {:>8} {:>7}", &r.started_at[..r.started_at.len().min(16)], r.status, r.trigger, trunc(&r.project_name, 22), r.components, r.findings_new, r.resolved_now, r.verified_now, r.duration_ms.unwrap_or(0)); }
+                    println!("{PROJECT_HISTORY_LEGEND}");
                 }
             }
             ProjectCmd::Remove { id } => {
@@ -864,7 +946,7 @@ async fn run(cli: Cli) -> Result<()> {
                 if !fixable { println!("  No lockfile could be updated automatically. Run your package manager, e.g.:");
                     println!("    {}", match comp.ecosystem.as_str() { "npm" => format!("npm install {}@{}", comp.name, target), "pypi" => format!("pip install '{}>={}'", comp.name, target), "cargo" => format!("cargo update -p {} --precise {}", comp.name, target), "go" => format!("go get {}@{}", comp.name, target), _ => format!("update {} to {}", comp.name, target) });
                 }
-                if apply { println!("Then verify: ephemora project scan {}", comp.project_id); }
+                if apply { println!("Then verify: trace project scan {}", comp.project_id); }
             }
         },
         Cmd::Finding(c) => match c {
@@ -876,10 +958,12 @@ async fn run(cli: Cli) -> Result<()> {
                 let mut fs = findings::list_findings(&db, &findings::FindingQuery { project_id: project, status: Some(status.unwrap_or_else(|| "active".into())), severity, q, kev: if kev { Some(true) } else { None }, ..Default::default() })?;
                 fs.truncate(limit as usize);
                 if json { println!("{}", serde_json::to_string_pretty(&fs)?); } else {
+                    println!("{:<8} {:<8} {:<30} {:<34} {}", "SEV", "STATUS", "CVE/ADVISORY", "PROJECT · COMPONENT", "ID");
                     for f in &fs {
-                        let tag = match f.status.as_str() { "open" => "OPEN", "in_progress" => "WIP", "resolved" => "RES", "verified" => "VERIFIED", "ignored" => "IGN", _ => "" };
-                        println!("{} {:<8} {:<30} {:<34} {}:{}{}", sev_label(&f.severity, color), tag, trunc(&f.cve_id.clone().unwrap_or(f.vuln_id.clone()), 30), trunc(&format!("{} · {} {}", f.project_name, f.component_name, f.component_version.clone().unwrap_or_default()), 34), &f.id[..8], if f.fix_versions.is_empty() { String::new() } else { format!(" fix {}", f.fix_versions.first().cloned().unwrap_or_default()) }, if f.kev { " KEV" } else { "" });
+                        let tag = status_tag(&f.status);
+                        println!("{} {:<8} {:<30} {:<34} {} {}{}", sev_label(&f.severity, color), tag, trunc(&f.cve_id.clone().unwrap_or(f.vuln_id.clone()), 30), trunc(&format!("{} · {} {}", f.project_name, f.component_name, f.component_version.clone().unwrap_or_default()), 34), &f.id[..8], if f.fix_versions.is_empty() { String::new() } else { format!(" fix {}", f.fix_versions.first().cloned().unwrap_or_default()) }, if f.kev { " KEV" } else { "" });
                     }
+                    println!("{FINDING_LIST_LEGEND}");
                     println!("{} findings", fs.len());
                 }
             }
@@ -958,7 +1042,7 @@ async fn run(cli: Cli) -> Result<()> {
                 let after = findings::get_finding(&db, &f.id)?.ok_or_else(|| anyhow!("finding not found"))?;
                 let ev = evidence::load(&db, &f.id);
                 if json { println!("{}", serde_json::to_string_pretty(&serde_json::json!({"finding": after, "evidence": ev, "run": run}))?); } else {
-                    println!("Rescan done: {} components, {} new, {} resolved, {} verified", run.components, run.findings_new, run.resolved_now, run.verified_now);
+                    println!("Rescan done: {} components, {} new, {} resolved, {} verified{}", run.components, run.findings_new, run.resolved_now, run.verified_now, scan_status_note(&run));
                     println!("{} is now: {}{}", f.cve_id.clone().unwrap_or(f.vuln_id.clone()), after.status.to_uppercase(), if after.verified_at.is_some() { " (verified)" } else { "" });
                     if let Some(e) = &ev {
                         let unverified = if after.verified_at.is_none() { " — not verified yet (fix still present)" } else { "" };
@@ -1208,6 +1292,90 @@ mod cli_validation_tests {
         assert_eq!(project.as_deref(), Some("abc"));
         // both together is a usage error, not an ambiguous query
         assert!(Cli::try_parse_from(["ephemora", "project", "history", "abc", "--project", "def"]).is_err(), "positional id and --project conflict");
+    }
+}
+
+/// Output-shape tests for the readability package (P2.x): summary notes,
+/// table legends and secret masking — pure functions, no DB needed.
+#[cfg(test)]
+mod cli_output_tests {
+    use super::*;
+    use ephemora_core::models::{EngineOutcome, ScanRun};
+
+    fn run(status: &str, engines: &[(&str, &str, i64, &str)], findings_total: i64) -> ScanRun {
+        ScanRun {
+            status: status.into(),
+            engines: engines.iter().map(|(e, s, f, d)| EngineOutcome { engine: (*e).into(), status: (*s).into(), detail: (*d).into(), findings: *f, ..Default::default() }).collect(),
+            findings_total,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn scan_status_note_matches_the_stderr_warning_rule() {
+        let ok = run("ok", &[("osv-scanner", "ok", 4, "fine"), ("grype", "not-installed", 0, "missing tool")], 4);
+        assert_eq!(scan_status_note(&ok), "", "an ok run carries no degraded note (not-installed is not degraded)");
+        let partial = run("partial", &[("osv-scanner", "ok", 4, "fine"), ("grype", "error", 2, "crashed")], 6);
+        assert_eq!(scan_status_note(&partial), " · 1 engine(s) degraded (see warning)");
+        // the note counts exactly the engines the stderr warning names
+        let degraded: Vec<String> = partial.engines.iter().filter(|e| is_degraded_engine(&e.status)).map(|e| e.engine.clone()).collect();
+        assert_eq!(degraded, vec!["grype".to_string()]);
+    }
+
+    #[test]
+    fn scan_findings_note_states_the_dedup_rule() {
+        let r = run("ok", &[("osv-scanner", "ok", 4, "fine"), ("grype", "ok", 2, "fine")], 6);
+        let note = scan_findings_note(&r);
+        assert!(note.contains("6 engine matches → 6 open findings"), "engine shares and total in one arrow: {note}");
+        assert!(note.contains("dedup: one per component × advisory"), "dedup rule spelled out: {note}");
+        let zero = run("partial", &[("grype", "unavailable", 0, "no engine")], 9);
+        assert_eq!(scan_findings_note(&zero), " · 9 open findings", "no matches → plain open-findings count, previous wording");
+    }
+
+    #[test]
+    fn skipped_manifest_note_only_for_the_manifest_engine() {
+        let manifests = run("partial", &[("ephemora-manifests", "partial", 0, "5 packages parsed from 6 manifests · skipped: app/Cargo.toml")], 0);
+        assert!(has_skipped_manifests(&manifests));
+        // a justified engine skip (SBOM input handed to Grype/OSV) is not a skipped manifest
+        let grype = run("ok", &[("grype", "skipped", 0, "skipped — SBOM input is matched by Grype/OSV-Scanner")], 0);
+        assert!(!has_skipped_manifests(&grype));
+        let clean = run("ok", &[("ephemora-manifests", "ok", 0, "6 packages parsed from 6 manifests")], 0);
+        assert!(!has_skipped_manifests(&clean));
+    }
+
+    #[test]
+    fn finding_status_tags_and_legend_stay_in_sync() {
+        assert_eq!(status_tag("open"), "OPEN");
+        assert_eq!(status_tag("in_progress"), "WIP");
+        assert_eq!(status_tag("resolved"), "RES");
+        assert_eq!(status_tag("verified"), "VERIFIED");
+        assert_eq!(status_tag("ignored"), "IGN");
+        assert_eq!(status_tag("something-new"), "", "unknown statuses print empty, not a wrong tag");
+        for tag in ["OPEN", "WIP", "RES", "VERIFIED", "IGN"] {
+            assert!(FINDING_LIST_LEGEND.contains(tag), "legend must explain {tag}: {FINDING_LIST_LEGEND}");
+        }
+    }
+
+    #[test]
+    fn table_legends_exist_and_explain_their_columns() {
+        assert!(PROJECT_LIST_LEGEND.contains("comps") && PROJECT_LIST_LEGEND.contains("crit") && PROJECT_LIST_LEGEND.contains("open"));
+        assert!(PROJECT_HISTORY_LEGEND.contains("NEW") && PROJECT_HISTORY_LEGEND.contains("MS"));
+        assert!(FEED_SOURCES_LEGEND.contains("entries stored") && FEED_SOURCES_LEGEND.contains("not the per-run fetch count"));
+    }
+
+    #[test]
+    fn api_token_is_masked_like_the_other_secrets() {
+        assert!(is_secret_setting("api_token"), "the HTTP API session token must never print via settings list/get");
+        assert!(is_secret_setting("ai_api_key"));
+        assert!(is_secret_setting("nvd_api_key"));
+        assert!(is_secret_setting("github_token"));
+        assert!(!is_secret_setting("data_dir"));
+    }
+
+    #[test]
+    fn degraded_engine_rule_is_exactly_core_aggregation() {
+        for s in ["error", "unavailable", "partial"] { assert!(is_degraded_engine(s), "{s} degrades the scan"); }
+        for s in ["ok", "not-installed", "skipped", ""] { assert!(!is_degraded_engine(s), "{s} keeps the scan ok"); }
     }
 }
 

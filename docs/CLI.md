@@ -18,14 +18,25 @@ Every command accepts `--db <PATH>` (shown as a global option on each subcommand
 | `trace doctor` | Check database, scanners, exposure totals and source state. Transient upstream problems (rate limits, HTTP 5xx responses, timeouts, DNS failures, connection refused/reset) are warnings; real errors exit with code 2 |
 | `trace tools` | List external scanners with availability, version and role |
 | `trace serve [--addr 127.0.0.1:47820]` | Run the HTTP API, SSE and the background loop (source syncs, scheduled scans) in the foreground |
-| `trace settings list \| get <key> \| set <key> <value>` | Read or write settings (values parsed as JSON, falling back to string) |
+| `trace settings list \| get <key> \| set <key> <value>` | Read or write settings (values parsed as JSON, falling back to string). Secret keys (`ai_api_key`, `nvd_api_key`, `github_token`, `api_token`) print masked (`••••` + last 4); the real `api_token` is printed once by `trace serve` at startup |
 | `trace exposure [--json]` | My Exposure summary |
 | `trace mcp` | Run the read-only MCP server for AI assistants (JSON-RPC over stdio) — see [MCP server](#mcp-server-ai-assistants) |
+
+## List output: columns and legends
+
+The list commands print a header line and a one-line legend under the table, so the abbreviated columns are readable without this document (`--json` output is unchanged):
+
+| Command | Columns | Legend |
+| --- | --- | --- |
+| `project list` | ID, TYPE, COMPS, CRIT, HIGH, OPEN, NAME | `comps` = components · `crit`/`high` = open findings with that severity · `open` = all open findings |
+| `finding list` | SEV, STATUS, CVE/ADVISORY, PROJECT · COMPONENT, ID | STATUS tags: `OPEN` = open, `WIP` = in progress, `RES` = resolved, `VERIFIED` = confirmed by a rescan, `IGN` = ignored · `ID` = short finding id (a unique prefix works for `finding show`/`verify`) |
+| `project history` | STARTED, STATUS, TRIGGER, PROJECT, COMPS, NEW, RESOLVED, VERIFIED, MS | `NEW`/`RESOLVED`/`VERIFIED` = finding changes made by that scan · `MS` = scan duration |
+| `feed sources` | SOURCE, EVERY, LAST RUN, STATE | `entries stored` = feed entries currently kept locally from this source (all syncs, after retention) — not the per-run fetch count `feed sync` reports |
 
 ## Live feed
 
 ```bash
-trace feed sources                       # sources, last run, next run, errors, stored items
+trace feed sources                       # sources, interval, last run, state — "entries stored" = locally kept feed entries, not the per-run fetch count
 trace feed sync [SOURCE]                 # sync one source now (or all): nvd, cisa_kev, epss, osv, github_advisories, nvd_keyword, exploit_intel, patch_updates — an unknown source fails with exit 1
 trace feed list [--kind K] [--severity S] [--source S] [--product P] [--since 24h|7d|30d|90d|ISO] [--unread] [--affected] [--q TEXT] [--limit N] [--json]
 trace feed show <ID> [--post] [--json]   # one entry with X-post text
@@ -59,9 +70,9 @@ trace project history [<ID>] [--project ID] [--json]
 trace project remove <ID>
 ```
 
-`project scan` resolves the project source (local folder, git clone/update, image pull, SBOM file), runs enabled scanners and the built-in engine, updates the component inventory, correlates findings, resolves findings that are no longer reported, verifies fixes against recorded evidence and prints a summary.
+`project scan` resolves the project source (local folder, git clone/update, image pull, SBOM file), runs enabled scanners and the built-in engine, updates the component inventory, correlates findings, resolves findings that are no longer reported, verifies fixes against recorded evidence and prints a summary. The summary explains itself: `Scan partial · N engine(s) degraded (see warning)` ties the status to the stderr warning with the same engine count; `M engine matches → K open findings (dedup: one per component × advisory — multi-engine reports merged)` shows how the per-engine match counts relate to the findings total (several scanners reporting the same vulnerability for the same component are ONE finding); and when the manifest parser had to skip manifests, a note spells out what `skipped` means (typically no pinned versions: a manifest whose lockfile is missing, e.g. package.json without package-lock.json, or a file that failed to parse).
 
-`project exclude` shows, replaces or clears the project's scan exclude patterns (WP4). `--set` takes the new patterns — space-separated in one flag (`--set examples 'examples/**'`) or by repeating the flag — and **replaces** the whole list; `--clear` removes all patterns; without either flag the current patterns are printed. A pattern is a directory/file name or glob taken out of every scan of this project — e.g. `examples`, `examples/**`, `*.spec.js` (also accepted by `project add --exclude`). Changes take effect on the next scan of the project.
+`project exclude` shows, replaces or clears the project's scan exclude patterns. `--set` takes the new patterns — space-separated in one flag (`--set examples 'examples/**'`) or by repeating the flag — and **replaces** the whole list; `--clear` removes all patterns; without either flag the current patterns are printed. A pattern is a directory/file name or glob taken out of every scan of this project — e.g. `examples`, `examples/**`, `*.spec.js` (also accepted by `project add --exclude`). Changes take effect on the next scan of the project.
 
 `project history` lists the last 100 scan runs — all projects when no ID is given, otherwise one project by positional `<ID>` or `--project ID` (passing both is a usage error). Project IDs may be abbreviated to a unique prefix, same rule as the finding commands; an unknown ID fails with exit 1.
 
