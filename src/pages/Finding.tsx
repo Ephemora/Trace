@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, ArrowLeft, ArrowRight, BadgeCheck, Check, CircleDot, ClipboardCopy, Clock, Copy, ExternalLink, FileCode2, History, ListPlus, Loader2, Pause, Play, RefreshCw, Send, ShieldCheck, SkipForward, Sparkles, Terminal, Wrench, X, XCircle } from "lucide-react";
 import { api, openExternal, type AiPrompt } from "../lib/api";
-import { findingIgnoreFrom, ignoreGovernanceText, submitProjectIgnore, toIgnoreBody, validateIgnoreInput, type IgnoreFormErrors } from "../lib/ignoreGovernance";
+import { findingIgnoreFrom, ignoreGovernanceText, justificationKey, submitProjectIgnore, toIgnoreBody, validateIgnoreInput, VEX_JUSTIFICATIONS, type IgnoreFormErrors } from "../lib/ignoreGovernance";
 import { afterScanMeasured, deriveFixState, minFixVersion } from "../lib/fixFlow";
 import { absTime, cls, dayStamp, duration, ecosystemLabel, eventLabel, priorityLabel, pct, relativeTime, shortDate, statusLabel, trunc } from "../lib/format";
 import { useI18n } from "../lib/i18n";
@@ -58,6 +58,8 @@ export function FindingPage({ id }: { id: string }) {
   const [ignoreReason, setIgnoreReason] = useState("");
   const [ignoreReviewBy, setIgnoreReviewBy] = useState("");
   const [ignoreExpiresAt, setIgnoreExpiresAt] = useState("");
+  // K4/Diana#7: optional CycloneDX VEX justification ("" = not chosen, never sent)
+  const [ignoreJustification, setIgnoreJustification] = useState("");
   const [ignoreBusy, setIgnoreBusy] = useState(false);
   const [ignoreErrors, setIgnoreErrors] = useState<IgnoreFormErrors>({});
 
@@ -144,9 +146,9 @@ export function FindingPage({ id }: { id: string }) {
   // F2: ignore with governance — the only ignore path (the old one-click
   // status-only ignore is gone). Validation mirrors the backend rules.
   const openIgnore = () => { setIgnoreErrors({}); setIgnoreOpen(true); };
-  const closeIgnore = () => { setIgnoreOpen(false); setIgnoreReason(""); setIgnoreReviewBy(""); setIgnoreExpiresAt(""); setIgnoreErrors({}); };
+  const closeIgnore = () => { setIgnoreOpen(false); setIgnoreReason(""); setIgnoreReviewBy(""); setIgnoreExpiresAt(""); setIgnoreJustification(""); setIgnoreErrors({}); };
   const submitIgnore = async () => {
-    const input = { reason: ignoreReason, review_by: ignoreReviewBy, expires_at: ignoreExpiresAt };
+    const input = { reason: ignoreReason, review_by: ignoreReviewBy, expires_at: ignoreExpiresAt, justification: ignoreJustification };
     const errors = validateIgnoreInput(input);
     setIgnoreErrors(errors);
     if (Object.keys(errors).length) return;
@@ -559,6 +561,20 @@ export function FindingPage({ id }: { id: string }) {
             </div>
           </div>
           <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>{t("ignDialog.dateHint")}</div>
+          {/* K4/Diana#7: optional CycloneDX VEX justification — sent ONLY when a
+              value is picked (normalizeJustification in lib/ignoreGovernance.ts
+              drops empty/unknown input, so nothing invalid reaches the wire).
+              Older engines ignore the unknown field; S1 adds acceptance. */}
+          <div className="field" style={{ marginTop: 8 }}>
+            <label htmlFor="ign-justification">{t("justif.label")} <span className="faint">{t("w.optional")}</span></label>
+            <select id="ign-justification" className="select" value={ignoreJustification} onChange={(e) => setIgnoreJustification(e.target.value)}>
+              <option value="">{t("justif.none")}</option>
+              {VEX_JUSTIFICATIONS.map((v) => {
+                const key = justificationKey(v);
+                return <option key={v} value={v}>{key ? t(key) : v}</option>;
+              })}
+            </select>
+          </div>
           <div className="row gap-8" style={{ marginTop: 12 }}>
             <Button variant="primary" busy={ignoreBusy} onClick={submitIgnore}>{t("ignDialog.submit")}</Button>
             <Button variant="ghost" onClick={closeIgnore}>{t("w.cancel")}</Button>

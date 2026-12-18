@@ -4,6 +4,7 @@ import { api } from "../lib/api";
 import { bytes, cls, duration, relativeTime, shortDate, uptime } from "../lib/format";
 import { useI18n, translate, type MessageKey } from "../lib/i18n";
 import { useAsync, useStore } from "../lib/store";
+import { renderSyncResult } from "../lib/syncResults";
 import { useQueryState } from "../lib/router";
 import type { EngineTimer, SourceStatus, ToolCapability } from "../lib/types";
 import { Banner, Button, ChartSpark, Chip, Empty, PageHead, SectionHead, Skeleton, Switch, Tabs } from "../components/ui";
@@ -80,7 +81,7 @@ function EngineTab() {
                       <td className="mono" style={{ fontSize: 12 }}>{timer.interval_minutes >= 60 && timer.interval_minutes % 60 === 0 ? t("sys.intervalHours", { n: Math.round(timer.interval_minutes / 60) }) : t("sys.intervalMinutes", { n: timer.interval_minutes })}</td>
                       <td className="muted" title={timer.last_run_at ?? ""}>{timer.last_run_at ? relativeTime(timer.last_run_at) : t("rt.never")}</td>
                       <td className="mono muted" style={{ fontSize: 12 }}>{timer.last_duration_ms != null ? duration(timer.last_duration_ms) : "—"}</td>
-                      <td>{timer.last_error ? <span className="red" style={{ fontSize: 12.5 }}>{timer.last_error}</span> : <span className="muted" style={{ fontSize: 12.5 }}>{timer.last_result ?? "—"}</span>}</td>
+                      <td>{timer.last_error ? <span className="red" style={{ fontSize: 12.5 }}>{timer.last_error}</span> : <span className="muted" style={{ fontSize: 12.5 }}>{timer.last_result ? renderSyncResult(timer.last_result, t) : "—"}</span>}</td>
                     </tr>
                   ))}
                 </tbody>

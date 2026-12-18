@@ -247,7 +247,10 @@ export const api = {
   projectSchedule: (id: string, enabled: boolean, interval_minutes: number) => request<{ ok: boolean }>("PUT", `/projects/${id}/schedule`, { enabled, interval_minutes }),
   projectGraph: (id: string) => request<Graph>("GET", `/projects/${id}/graph`),
   projectSbomUrl: (id: string, format: string) => `${apiBase()}/api/projects/${id}/sbom?format=${format}`,
-  projectIgnore: (id: string, vuln_id: string, reason?: string, review_by?: string | null, expires_at?: string | null) => request<{ ignored: number }>("POST", `/projects/${id}/ignore`, { vuln_id, reason, review_by, expires_at }),
+  // S5 (K4/Diana#7): optional CycloneDX VEX justification — sent ONLY when set;
+  // the engine's IgnoreBody (core/src/api.rs) ignores unknown fields today
+  // (no deny_unknown_fields), so older engines safely drop it until S1 lands.
+  projectIgnore: (id: string, vuln_id: string, reason?: string, review_by?: string | null, expires_at?: string | null, justification?: string | null) => request<{ ignored: number }>("POST", `/projects/${id}/ignore`, { vuln_id, reason, review_by, expires_at, ...(justification ? { justification } : {}) }),
   projectVerification: (id: string) => request<{ items: { finding: Finding; evidence: VerificationEvidence | null }[] }>("GET", `/projects/${id}/verification`),
 
   components: (p: Record<string, unknown>) => request<{ items: Component[]; total: number }>("GET", `/components${qs(p)}`),
