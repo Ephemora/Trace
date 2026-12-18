@@ -98,15 +98,17 @@ export function bytes(mb?: number | null): string {
 
 export function duration(ms?: number | null): string {
   if (ms == null) return "—";
-  if (ms < 1000) return `${ms} ms`;
+  if (ms < 1000) return translate("dur.ms", { n: ms });
   const raw = ms / 1000;
   // Round FIRST, then split: rounding the remainder alone produced "1m 60s"
   // (119.7 s → m=1, round(59.7)=60). Rounding the total keeps seconds < 60 and
   // also turns "60 s" into "1m 0s" at the minute boundary (Yuki#5).
   const s = Math.round(raw);
-  if (s < 60) return `${raw.toFixed(raw < 10 ? 1 : 0)} s`;
+  if (s < 60) return translate("dur.sec", { n: raw.toFixed(raw < 10 ? 1 : 0) });
   const m = Math.floor(s / 60);
-  return `${m}m ${s - m * 60}s`;
+  // Wave 6 (Yuki#3): language-bound units — JA "1分19秒" instead of "1m 19s".
+  // EN output stays byte-identical to the pre-i18n implementation.
+  return translate("dur.minSec", { m, s: s - m * 60 });
 }
 
 export function uptime(sec?: number | null): string {
@@ -114,9 +116,9 @@ export function uptime(sec?: number | null): string {
   const d = Math.floor(sec / 86400);
   const h = Math.floor((sec % 86400) / 3600);
   const m = Math.floor((sec % 3600) / 60);
-  if (d > 0) return `${d}d ${h}h`;
-  if (h > 0) return `${h}h ${m}m`;
-  return `${m}m`;
+  if (d > 0) return translate("dur.daysHours", { d, h });
+  if (h > 0) return translate("dur.hoursMinutes", { h, m });
+  return translate("dur.minutes", { m });
 }
 
 export function trunc(s: string | null | undefined, n: number): string {
@@ -192,6 +194,50 @@ export function ecosystemLabel(eco: string): string {
 
 export function cls(...parts: (string | false | null | undefined)[]): string {
   return parts.filter(Boolean).join(" ");
+}
+
+/**
+ * ExplainBox signals (core/src/exposure.rs `explain`): the backend composes
+ * [label, value] pairs as English strings. The UI cannot recompose the sentences
+ * (they aggregate ALL projects of a CVE — that data is not in the UI payload),
+ * but the fixed vocabulary of the signal block can be translated here:
+ * known labels and values map to cd.* keys; numbers, dates, version lists and
+ * project names pass through raw; anything unrecognized stays raw (honest
+ * fallback — never guess at composed text).
+ */
+const SIGNAL_KEYS: Record<string, MessageKey> = {
+  "Known exploit": "cd.sigExploit",
+  "Affected assets": "cd.sigAssets",
+  "Fix": "cd.sigFix",
+};
+
+const SIGNAL_VALUES: Record<string, MessageKey> = {
+  "listed": "cd.listed",
+  "none identified": "cd.valNoExploit",
+  "public reporting": "cd.valPublicReporting",
+  "none": "cd.valNone",
+  "verified remediated": "cd.valVerifiedRemediated",
+  "ignored (accepted risk)": "cd.valIgnoredAccepted",
+  "not available": "cd.valNotAvailable",
+};
+
+/** Translate a backend signal label ("Known exploit" → localized); unknown labels pass through. */
+export function signalKey(k: string): string {
+  const key = SIGNAL_KEYS[k];
+  return key ? translate(key) : k;
+}
+
+/** Translate a backend signal value; unrecognized/composed strings pass through raw. */
+export function signalValue(v: string): string {
+  const key = SIGNAL_VALUES[v];
+  if (key) return translate(key);
+  // CVSS signal: "9.8 (Critical)" — translate only the severity word in parentheses.
+  const cvss = v.match(/^([\d.]+) \((Critical|High|Medium|Low|Unknown)\)$/);
+  if (cvss) return `${cvss[1]} (${translate(`sev.${cvss[2].toLowerCase()}` as MessageKey)})`;
+  // Affected-assets signal: "3 finding(s) in proj-a, proj-b".
+  const findings = v.match(/^(\d+) finding\(s\) in (.+)$/);
+  if (findings) return translate("cd.valFindingsIn", { n: findings[1], projects: findings[2] });
+  return v;
 }
 
 export function scoreClass(score?: number | null): string {

@@ -66,8 +66,11 @@ function WatchlistRow({ l, active, onClick, onDelete }: { l: Watchlist; active: 
     <div className={cls("wl-row", active && "on")} onClick={onClick} role="button" tabIndex={0} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onClick(); } }}>
       <Star size={15} className={active ? "red" : "faint"} />
       <div className="grow">
-        <div style={{ fontWeight: 600, fontSize: 14 }}>{l.name}</div>
-        <div className="muted" style={{ fontSize: 12.5 }}>{l.description || `${l.items.length} ${t(l.items.length === 1 ? "w.item" : "w.items")}`} · {l.items.length === 1 ? t("wl.watchItemsOne") : t("wl.watchItemsMany", { n: l.items.length })}</div>
+        {/* Yuki#9: the seeded default list is stored with an English name/description
+            in the DB (core/src/db.rs) and can never be renamed — show the localized
+            name for id "default" instead of the stored English string. */}
+        <div style={{ fontWeight: 600, fontSize: 14 }}>{l.id === "default" ? t("wl.defaultName") : l.name}</div>
+        <div className="muted" style={{ fontSize: 12.5 }}>{l.id === "default" ? t("wl.defaultDesc") : l.description || `${l.items.length} ${t(l.items.length === 1 ? "w.item" : "w.items")}`} · {l.items.length === 1 ? t("wl.watchItemsOne") : t("wl.watchItemsMany", { n: l.items.length })}</div>
       </div>
       {l.unread > 0 ? <Chip tone="red"><Bell size={11} />{t("wl.nNew", { n: l.unread })}</Chip> : null}
       {l.id === "default" ? (
