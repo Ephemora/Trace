@@ -716,6 +716,24 @@ fn aggregate_scan_status(engines: &[EngineOutcome]) -> String {
     if degraded { "partial".into() } else { "ok".into() }
 }
 
+/// F9 (Sandra#2): the engine-agnostic scope note for a run whose inventory
+/// shrank while exclude patterns were active — "N components excluded by
+/// project patterns". It rides on the run row as one extra (non-degrading,
+/// `status: "ok"`) outcome entry, because the run record cannot grow a new
+/// struct field without touching the CLI's ScanRun literals (trace.rs).
+/// A per-finding audit event cannot survive here either: the findings
+/// cascade-delete with their component (ON DELETE CASCADE), so the run row
+/// is the only durable trace. `None` when nothing was dropped or no patterns
+/// are compiled — such runs read exactly as before.
+fn excluded_scope_outcome(dropped: i64, excl: &crate::exclude::Excludes) -> Option<EngineOutcome> {
+    if dropped <= 0 || excl.is_empty() { return None; }
+    Some(EngineOutcome {
+        engine: "scope".into(), status: "ok".into(), version: None,
+        detail: format!("{} component(s) excluded by project patterns ({}) — their findings left the inventory with the components", dropped, excl.as_list().join(", ")),
+        findings: 0, duration_ms: 0,
+    })
+}
+
 /// Distill a scanner's raw, possibly multi-line stderr into one concise,
 /// single-line detail for the EngineOutcome (bug B1): the decisive message
 /// is usually the last line; progress chatter above it is dropped,
@@ -869,8 +887,15 @@ async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRe
     // Container image scanning by Syft marks the image itself as a component; it is the subject, not a dependency.
     let comps: Vec<Component> = if is_image { comps.into_iter().filter(|c| c.ecosystem != "oci").collect() } else { comps };
     let edge_ids: Vec<(String, String)> = parsed.edges.clone();
+    // F9: count the inventory before the replace, so an exclude-scoped rescan
+    // that drops components can be marked on the run row afterwards.
+    let comps_before: i64 = {
+        let c = db.lock();
+        c.query_row("SELECT COUNT(*) FROM components WHERE project_id = ?1", params![project.id], |r| r.get(0)).unwrap_or(0)
+    };
     let (ncomp, _ne) = crate::projects::store_inventory(db, &project.id, Some(&prepared.sbom_text), &comps, &edge_ids, Some(&prepared.generated_by)).map_err(|e| (run.clone(), e))?;
     run.components = ncomp as i64;
+    let dropped = (comps_before - ncomp as i64).max(0);
 
     // --- Correlate raw findings with components ---
     set_step(db, &project.id, &run.id, "correlate", "correlating findings with components");
@@ -906,6 +931,11 @@ async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRe
     for e in run.engines.iter_mut() {
         if let Some(n) = per_engine.get(&e.engine) { e.findings = *n; }
         if e.status == "ok" && e.findings == 0 { e.detail = format!("{} · no findings linked to recorded components", e.detail); }
+    }
+    // F9: the scope note goes in AFTER the per-engine marking loop, so it does
+    // not collect the "no findings linked" suffix (it is not an engine).
+    if let Some(note) = excluded_scope_outcome(dropped, &prepared.excl) {
+        run.engines.push(note);
     }
     let _ = crate::projects::schedule_ran(db, &project.id);
     Ok(run)
@@ -1159,7 +1189,9 @@ pub fn reconcile_findings(db: &Db, project_id: &str, run_id: &str, correlated: &
                         "INSERT INTO findings (id, project_id, component_id, vuln_id, cve_id, engine, severity, score, epss, kev, status, fix_versions, fix_state, matched_rule, aliases, first_seen, last_seen, status_changed_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'open',?11,?12,?13,?14,?15,?15,?15)",
                         params![id, project_id, cor.component_id, raw.vuln_id, raw.primary_cve(), raw.engine, sev, score, epss, kev as i64, fix_json, fix_state, raw.matched_rule, to_json(&finding_aliases(raw)), ts],
                     )?;
-                    tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'detected', ?2, 'engine', ?3)", params![id, format!("Detected by {} · severity {}", raw.engine, sev), ts])?;
+                    // Diana#10: the UI titles this action "Detected by scan" — the detail must
+                    // not repeat "Detected", only name scanner + severity.
+                    tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'detected', ?2, 'engine', ?3)", params![id, format!("{} · severity {}", raw.engine, sev), ts])?;
                     new_finding_ids.push(id.clone());
                     stats.new += 1;
                     if kev || sev == "critical" || sev == "high" {
@@ -1183,7 +1215,8 @@ pub fn reconcile_findings(db: &Db, project_id: &str, run_id: &str, correlated: &
                     if status == "resolved" {
                         if fix_state.as_deref() == Some("fixed") {
                             tx.execute("UPDATE findings SET status = 'verified', verified_at = ?2, verified_in_scan = ?3, status_changed_at = ?2, last_seen = ?2, severity = ?4, score = COALESCE(?5, score), fix_versions = ?6, fix_state = ?7 WHERE id = ?1", params![fid, ts, run_id, sev, score, fix_json, fix_state])?;
-                            tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'verified', ?2, 'engine', ?3)", params![fid, format!("Still reported as {sev} by {} — the vendor does not treat the installed version as fixed. Status set to verified (vendor states affected).", raw.engine), ts])?;
+                            // F6: the verification end event carries the scan reference
+                            tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'verified', ?2, 'engine', ?3)", params![fid, format!("Still reported as {sev} by {} — the vendor does not treat the installed version as fixed. Status set to verified (vendor states affected) · scan {run_id}", raw.engine), ts])?;
                             stats.verified += 1;
                         } else {
                             tx.execute("UPDATE findings SET status = 'open', resolved_at = NULL, verified_at = NULL, resolved_in_scan = NULL, verified_in_scan = NULL, status_changed_at = ?2, last_seen = ?2, severity = ?3 WHERE id = ?1", params![fid, ts, sev])?;
@@ -1228,14 +1261,20 @@ pub fn reconcile_findings(db: &Db, project_id: &str, run_id: &str, correlated: &
             let engine_ran = true; // engine list checked by caller through outcomes
             let _ = engine_ran;
             if !resolved_strings.is_empty() {
-                let detail = format!("No longer reported by {eng} after rescan · installed {comp_version:?} satisfies fix {}", fixes.join(" / "));
+                // Diana#9 + F6: never format an Option with {:?} into
+                // user-visible event text (it prints Some("7.29.17")); and the
+                // verification end event carries the scan reference.
+                let installed = comp_version.as_deref().unwrap_or("unknown");
+                let detail = format!("No longer reported by {eng} after rescan · installed version {installed} satisfies fix {} · scan {run_id}", fixes.join(" / "));
                 tx.execute("UPDATE findings SET status = 'verified', resolved_at = ?2, verified_at = ?2, resolved_in_scan = ?3, verified_in_scan = ?3, status_changed_at = ?2 WHERE id = ?1", params![fid, ts, run_id])?;
                 tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'verified', ?2, 'engine', ?3)", params![fid, detail, ts])?;
                 // Evidence is captured separately (capture_after) from the recorded "before" state.
                 stats.verified += 1;
                 stats.resolved += 1;
             } else {
-                let detail = format!("No longer reported by {eng} after rescan. No recorded fix version is satisfied by installed version {comp_version:?} — verification needs a rescan that confirms a fix version from the vendor.");
+                // Diana#9: same clean formatting — no {:?} on the Option.
+                let installed = comp_version.as_deref().unwrap_or("unknown");
+                let detail = format!("No longer reported by {eng} after rescan. Installed version {installed} satisfies no recorded fix version — verification needs a rescan that confirms a fix version from the vendor.");
                 // Not independently verifiable: keep it as resolved but clearly unverified.
                 tx.execute("UPDATE findings SET status = 'resolved', resolved_at = COALESCE(resolved_at, ?2), verified_at = NULL, verified_in_scan = NULL, resolved_in_scan = ?3, status_changed_at = ?2 WHERE id = ?1", params![fid, ts, run_id])?;
                 tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'resolved', ?2, 'engine', ?3)", params![fid, detail, ts])?;
@@ -2315,5 +2354,79 @@ mod tests {
         let al = finding_aliases(&r);
         assert_eq!(al, vec!["GHSA-37ch-88jc-xwx2".to_string(), "CVE-2026-4867".to_string(), "GHSA-9wv6-86v2-598j".to_string()]);
         assert!(!al.contains(&"CVE-2024-45296".to_string()), "the canonical CVE is the displayed id, not an alias");
+    }
+
+    /// Seed one project with one component (version 4.17.20).
+    fn textlab(db: &Db) -> (String, String) {
+        let ts = now();
+        let c = db.lock();
+        let pid = new_id();
+        c.execute("INSERT INTO projects (id, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)", params![pid, "TextLab", ts, ts]).unwrap();
+        let cid = new_id();
+        c.execute("INSERT INTO components (id, project_id, name, version, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![cid, pid, "libx", "4.17.20", ts, ts]).unwrap();
+        (pid, cid)
+    }
+
+    /// Diana#9 + F6: the resolved/verified event texts must not contain Rust
+    /// Debug syntax (`Some("7.29.17")`), and the verified end event carries
+    /// the scan reference.
+    #[test]
+    fn reconcile_event_texts_are_clean_and_carry_scan_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let (pid, cid) = textlab(&db);
+        let ts = now();
+        {
+            let c = db.lock();
+            // fix BELOW the installed version → satisfied → 'verified' event
+            c.execute("INSERT INTO findings (id, project_id, component_id, vuln_id, engine, severity, status, fix_versions, first_seen, last_seen, status_changed_at) VALUES ('f-ver',?1,?2,'CVE-2026-8001','osv-scanner','high','open','[\"4.17.19\"]',?3,?3,?3)", params![pid, cid, ts]).unwrap();
+            // fix ABOVE the installed version → not satisfied → 'resolved' event
+            c.execute("INSERT INTO findings (id, project_id, component_id, vuln_id, engine, severity, status, fix_versions, first_seen, last_seen, status_changed_at) VALUES ('f-res',?1,?2,'CVE-2026-8002','osv-scanner','high','open','[\"4.17.21\"]',?3,?3,?3)", params![pid, cid, ts]).unwrap();
+        }
+        let run_id = new_id();
+        reconcile_findings(&db, &pid, &run_id, &[]).unwrap();
+        let c = db.lock();
+        let detail = |action: &str, fid: &str| -> String {
+            c.query_row("SELECT detail FROM finding_events WHERE finding_id = ?1 AND action = ?2", params![fid, action], |r| r.get(0)).unwrap()
+        };
+        let ver = detail("verified", "f-ver");
+        assert!(!ver.contains("Some("), "no Debug syntax in event text: {ver}");
+        assert!(ver.contains("installed version 4.17.20 satisfies fix 4.17.19"), "got: {ver}");
+        assert!(ver.contains(&format!("· scan {run_id}")), "the verified end event carries the scan reference, got: {ver}");
+        let res = detail("resolved", "f-res");
+        assert!(!res.contains("Some("), "no Debug syntax in event text: {res}");
+        assert!(res.contains("Installed version 4.17.20 satisfies no recorded fix version"), "got: {res}");
+    }
+
+    /// Diana#10: the first history event must not double "Detected" — the
+    /// detail names scanner + severity only (the UI title says it already).
+    #[test]
+    fn detected_event_detail_names_scanner_and_severity_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let (pid, cid) = textlab(&db);
+        let correlated = vec![Correlated {
+            component_id: cid,
+            raw: RawFinding { engine: "osv-scanner".into(), vuln_id: "GHSA-det-1".into(), cve_id: Some("CVE-2026-8003".into()), severity: "high".into(), ..Default::default() },
+        }];
+        reconcile_findings(&db, &pid, &new_id(), &correlated).unwrap();
+        let c = db.lock();
+        let detail: String = c.query_row("SELECT detail FROM finding_events WHERE action = 'detected'", [], |r| r.get(0)).unwrap();
+        assert_eq!(detail, "osv-scanner · severity high");
+        assert!(!detail.contains("Detected"), "no Doppler with the UI title, got: {detail}");
+    }
+
+    /// F9: the scope note appears only when the inventory actually shrank
+    /// while exclude patterns are active — and it never degrades the run.
+    #[test]
+    fn excluded_scope_outcome_marks_only_real_drops_with_patterns() {
+        let ex = |patterns: &[&str]| crate::exclude::Excludes::from_normalized(&patterns.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let note = excluded_scope_outcome(2, &ex(&["excluded"])).expect("a drop with patterns yields a note");
+        assert_eq!(note.engine, "scope");
+        assert_eq!(note.status, "ok", "the note must never degrade the run");
+        assert!(note.detail.contains("2 component(s) excluded by project patterns"), "got: {}", note.detail);
+        assert!(note.detail.contains("excluded"), "the patterns are named, got: {}", note.detail);
+        assert!(excluded_scope_outcome(0, &ex(&["excluded"])).is_none(), "no drop → no note");
+        assert!(excluded_scope_outcome(2, &crate::exclude::Excludes::default()).is_none(), "no patterns → no note");
     }
 }

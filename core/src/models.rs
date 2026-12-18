@@ -206,6 +206,11 @@ pub struct Project {
     pub medium_findings: i64,
     pub low_findings: i64,
     pub resolved_findings: i64,
+    /// Findings set aside by the user (accepted risk). F2: the buckets are
+    /// disjoint — this counts ONLY `ignored`, `resolved_findings` counts ONLY
+    /// `resolved` — so "awaiting verification" and "ignored" no longer
+    /// overlap and the project counters add up (UI reads both).
+    pub ignored_findings: i64,
     pub outdated_components: i64,
     pub last_scan_at: Option<String>,
     pub last_scan_status: Option<String>,

@@ -45,9 +45,16 @@ impl AppState {
 
 /// Origins allowed to make cross-origin calls to the API: the Tauri webview
 /// (`tauri://localhost`, `http://tauri.localhost`), the Vite dev server and
-/// the server itself (relative paths / `curl`).
+/// the server itself (relative paths / `curl`). Single source of truth for
+/// both the allowlist and the 403 explanation (F8).
+pub const ALLOWED_ORIGINS: &[&str] = &[
+    "http://127.0.0.1:5178", "http://localhost:5178",
+    "http://127.0.0.1:47820", "http://localhost:47820",
+    "tauri://localhost", "http://tauri.localhost", "https://tauri.localhost",
+];
+
 fn origin_allowed(origin: &str) -> bool {
-    matches!(origin, "http://127.0.0.1:5178" | "http://localhost:5178" | "http://127.0.0.1:47820" | "http://localhost:47820" | "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost")
+    ALLOWED_ORIGINS.contains(&origin)
 }
 
 /// The tokens a request may present (currently the per-process token injected
@@ -132,7 +139,13 @@ async fn gate(State(st): State<AppState>, req: Request, next: Next) -> Response 
     }
     let (parts, body) = req.into_parts();
     if !origin_ok(&parts.headers, parts.uri.query()) {
-        return ApiError(StatusCode::FORBIDDEN, "Cross-origin request rejected".into()).into_response();
+        // F8 (Diana#11/Lena#3): the 403 body explains itself and names the
+        // allowed UI origins, so the UI can build a real message from it.
+        // The gate logic itself is unchanged — only the body got clearer.
+        return ApiError(StatusCode::FORBIDDEN, format!(
+            "cross-origin request rejected — allowed UI origins: 127.0.0.1:5178, 127.0.0.1:47820, desktop app (allowlist: {})",
+            ALLOWED_ORIGINS.join(", ")
+        )).into_response();
     }
     if !token_ok(&st, &parts.headers, parts.uri.query()) {
         // Truth about where the token lives: the desktop shell injects a
@@ -1060,6 +1073,131 @@ mod tests {
         let body = body_json(res).await;
         assert!(body["notes"].is_null(), "notes should be cleared, got {:?}", body["notes"]);
     }
+
+    /// F8: the 403 body explains itself and names the allowed UI origins —
+    /// the gate logic itself is unchanged (allowlisted origins still pass).
+    #[tokio::test]
+    async fn cross_origin_403_body_explains_allowed_ui_origins() {
+        let app = router(test_state(Some("secret-token")));
+        let res = app.oneshot(
+            HttpRequest::builder().uri("/api/status").header(TOKEN_HEADER, "secret-token")
+                .header("sec-fetch-site", "cross-site").header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty()).unwrap(),
+        ).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let body = body_json(res).await;
+        let msg = body["error"].as_str().unwrap_or_default();
+        assert!(msg.contains("cross-origin request rejected"), "got: {msg}");
+        assert!(msg.contains("allowed UI origins: 127.0.0.1:5178, 127.0.0.1:47820, desktop app"), "got: {msg}");
+        // guard: the gate logic is untouched — an allowlisted origin passes
+        let app = router(test_state(Some("secret-token")));
+        let res = app.oneshot(
+            HttpRequest::builder().uri("/api/status").header(TOKEN_HEADER, "secret-token")
+                .header("sec-fetch-site", "same-origin").header(header::ORIGIN, "http://127.0.0.1:5178")
+                .body(Body::empty()).unwrap(),
+        ).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    /// F3: bogus status/severity filters are a 400 naming the allowed values
+    /// — never a silent 200 []. Valid values (comma lists, `active`, `all`)
+    /// keep passing.
+    #[tokio::test]
+    async fn findings_reject_bogus_filters_with_400() {
+        let st = test_state(None);
+        seed_finding(&st.db);
+        for (uri, param) in [
+            ("/api/findings?status=bogus", "status"),
+            ("/api/findings?severity=bogus", "severity"),
+            ("/api/findings?status=open,bogus", "status"),
+        ] {
+            let app = router(st.clone());
+            let res = app.oneshot(HttpRequest::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{uri} must be a 400");
+            let body = body_json(res).await;
+            let msg = body["error"].as_str().unwrap_or_default();
+            assert!(msg.contains("invalid") && msg.contains(param) && msg.contains("allowed"), "{uri}: clear error expected, got: {msg}");
+        }
+        for uri in ["/api/findings?status=open", "/api/findings?status=open,verified", "/api/findings?status=active", "/api/findings?status=all", "/api/findings?severity=high", "/api/findings?severity=critical,high", "/api/findings?severity=all"] {
+            let app = router(st.clone());
+            let res = app.oneshot(HttpRequest::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{uri} must stay valid");
+        }
+    }
+
+    /// F4: audit-verify reports total_events/unchained so a green checked:0
+    /// is not read as "everything verified".
+    #[tokio::test]
+    async fn audit_verify_reports_total_and_unchained() {
+        let st = test_state(None);
+        let fid = seed_finding(&st.db);
+        let pid = crate::findings::get_finding(&st.db, &fid).unwrap().unwrap().project_id;
+        {
+            let c = st.db.lock();
+            c.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'detected', 'legacy', 'engine', ?2)", rusqlite::params![fid, crate::db::now()]).unwrap();
+        }
+        crate::findings::update_finding_actor(&st.db, &fid, &crate::findings::FindingPatch { priority: Some("high".into()), ..Default::default() }, crate::findings::ACTOR_API).unwrap();
+        let app = router(st);
+        let res = app.oneshot(HttpRequest::builder().uri(format!("/api/projects/{pid}/audit-verify")).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["checked"], 1, "one chained event");
+        assert_eq!(body["unchained"], 1, "the legacy engine row is outside the chain");
+        assert_eq!(body["total_events"], 2, "checked + unchained == total_events");
+    }
+
+    /// F6: a verification attempt leaves an audit trail — `verification_started`
+    /// at the click and an outcome event, even when the rescan does not
+    /// confirm a fix.
+    #[tokio::test]
+    async fn finding_verify_writes_audit_events() {
+        let st = test_state(None);
+        let fid = seed_finding(&st.db);
+        let app = router(st.clone());
+        let res = app.oneshot(HttpRequest::builder().method("POST").uri(format!("/api/findings/{fid}/verify")).body(Body::empty()).unwrap()).await.unwrap();
+        // the rescan either completes (finding still open → verification_failed)
+        // or fails (→ verification_failed); both leave the trail
+        assert!(res.status() == StatusCode::OK || res.status() == StatusCode::INTERNAL_SERVER_ERROR, "unexpected status {}", res.status());
+        let events: Vec<(String, String, String)> = {
+            let c = st.db.lock();
+            let mut stmt = c.prepare("SELECT action, actor, COALESCE(detail,'') FROM finding_events WHERE finding_id = ?1 ORDER BY id").unwrap();
+            stmt.query_map(rusqlite::params![fid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        assert!(events.iter().any(|(a, actor, _)| a == "verification_started" && actor == "api"), "verification_started with actor api expected, got: {events:?}");
+        assert!(events.iter().any(|(a, actor, d)| a == "verification_failed" && actor == "api" && d.contains("scan")), "an outcome event naming the scan expected, got: {events:?}");
+    }
+
+    /// F5 end-to-end: the VEX export carries the ignore governance dates as
+    /// properties and keeps a reasoned ignore at not_affected.
+    #[tokio::test]
+    async fn vex_export_carries_ignore_governance() {
+        let st = test_state(None);
+        let fid = seed_finding(&st.db);
+        let pid = crate::findings::get_finding(&st.db, &fid).unwrap().unwrap().project_id;
+        // record an SBOM so the route serves at all
+        {
+            let c = st.db.lock();
+            c.execute("INSERT INTO sboms (project_id, sbom, component_count, generated_by, generated_at) VALUES (?1,'{\"bomFormat\":\"CycloneDX\"}',1,'test',?2)", rusqlite::params![pid, crate::db::now()]).unwrap();
+        }
+        let future = (chrono::Utc::now() + chrono::Duration::days(30)).format("%Y-%m-%d").to_string();
+        let app = router(st.clone());
+        let res = app.oneshot(HttpRequest::builder().method("POST").uri(format!("/api/projects/{pid}/ignore"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(r#"{{"vuln_id":"GHSA-route-test-1","reason":"not reachable","review_by":"2027-01-31","expires_at":"{future}"}}"#)))
+            .unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let app = router(st.clone());
+        let res = app.oneshot(HttpRequest::builder().uri(format!("/api/projects/{pid}/sbom?format=vex")).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let doc: Value = serde_json::from_slice(&bytes).unwrap();
+        let v = doc["vulnerabilities"].as_array().unwrap().iter().find(|v| v["id"] == "CVE-2026-31337").expect("the finding's CVE in the VEX");
+        assert_eq!(v["analysis"]["state"], "not_affected");
+        let props = v["properties"].as_array().unwrap();
+        assert!(props.iter().any(|p| p["name"] == "ephemora:review-by" && p["value"] == "2027-01-31"), "review-by property: {props:?}");
+        assert!(props.iter().any(|p| p["name"] == "ephemora:expires" && p["value"] == future), "expires property: {props:?}");
+    }
 }
 
 fn need_engine(st: &AppState) -> Result<&Engine, ApiError> {
@@ -1593,12 +1731,14 @@ async fn project_sbom(State(st): State<AppState>, Path(id): Path<String>, Query(
         "cyclonedx" | "cdx" => (format!("{}-sbom.cdx.json", slug(&p.name)), serde_json::to_string_pretty(&crate::scanners::sbom::export_cyclonedx(&p, &comps, &edges, &findings)).unwrap().into_bytes(), "application/json"),
         "spdx" => (format!("{}-sbom.spdx.json", slug(&p.name)), serde_json::to_string_pretty(&crate::scanners::sbom::export_spdx(&p, &comps)).unwrap().into_bytes(), "application/json"),
         "vex" => {
-            // P2.16: the ignore reasons (ignored_vulns) feed the VEX analysis
-            // detail — the not_affected evidence lives with the findings.
-            let reasons: std::collections::HashMap<String, String> = {
+            // P2.16 + F5 (Diana): the ignore governance (reason AND the
+            // review/expiry dates) feeds the VEX — a not_affected claim needs
+            // a reason, and the dates ride along as ephemora:review-by /
+            // ephemora:expires properties.
+            let reasons: std::collections::HashMap<String, crate::scanners::sbom::VexIgnore> = {
                 let c = st.db.lock();
-                c.prepare("SELECT vuln_id, COALESCE(reason, '') FROM ignored_vulns WHERE project_id = ?1")
-                    .and_then(|mut s| s.query_map(rusqlite::params![id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map(|rows| rows.filter_map(|x| x.ok()).collect()))
+                c.prepare("SELECT vuln_id, reason, review_by, expires_at FROM ignored_vulns WHERE project_id = ?1")
+                    .and_then(|mut s| s.query_map(rusqlite::params![id], |r| Ok((r.get::<_, String>(0)?, crate::scanners::sbom::VexIgnore { reason: r.get(1)?, review_by: r.get(2)?, expires_at: r.get(3)? }))).map(|rows| rows.filter_map(|x| x.ok()).collect()))
                     .unwrap_or_default()
             };
             (format!("{}-vex.json", slug(&p.name)), serde_json::to_string_pretty(&crate::scanners::sbom::export_vex(&p, &comps, &findings, &reasons)).unwrap().into_bytes(), "application/json")
@@ -1744,7 +1884,29 @@ async fn component_fix(State(st): State<AppState>, Path(id): Path<String>, Json(
 
 // ---------------- findings ----------------
 
+/// Valid `status` filter values — the same vocabulary as the CLI's
+/// `finding list --status` (including `active` and `all`).
+const FINDING_STATUS_FILTER: &[&str] = &["open", "in_progress", "resolved", "verified", "ignored", "active", "all"];
+/// Valid `severity` filter values — the same as the CLI's `--severity`.
+const FINDING_SEVERITY_FILTER: &[&str] = &["critical", "high", "medium", "low", "unknown", "all"];
+
+/// F3 (Ana): mirror of the CLI's enum-filter check — every comma-separated
+/// part must be one of the allowed values. A bogus filter is a 400 naming
+/// the allowed values, never a silent `200 []`.
+fn validate_finding_filter(value: &str, allowed: &[&str], param: &str) -> Result<(), ApiError> {
+    let bad: Vec<&str> = value.split(',').filter(|p| !p.is_empty() && !allowed.contains(p)).collect();
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(ApiError(StatusCode::BAD_REQUEST, format!("invalid {param} value '{}' (allowed: {})", bad.join(", "), allowed.join(", "))))
+    }
+}
+
 async fn findings(State(st): State<AppState>, Query(q): Query<FindingQuery>) -> ApiResult {
+    // Validate before querying: a typo'd filter must fail loudly (CLI parity),
+    // not degrade into an empty result that reads as "nothing found".
+    if let Some(s) = &q.status { validate_finding_filter(s, FINDING_STATUS_FILTER, "status")?; }
+    if let Some(s) = &q.severity { validate_finding_filter(s, FINDING_SEVERITY_FILTER, "severity")?; }
     ok(crate::findings::list_findings(&st.db, &q)?)
 }
 
@@ -1774,18 +1936,47 @@ async fn finding_comment(State(st): State<AppState>, Path(id): Path<String>, Jso
     ok(json!({"ok": true}))
 }
 
+/// F6 (Diana): a verification attempt must leave an audit trail even when
+/// nothing changes — before this fix a click on Verify wrote no event at
+/// all. `verification_started` marks the click (actor `api`); the outcome
+/// lands as the engine's `verified` event (which now carries the scan
+/// reference, see scan.rs) or as `verification_failed` with the run id.
+/// An event is only written while the finding still exists — a finding
+/// removed by the rescan itself (exclude pattern) has its events cascaded.
+fn log_verify_event(db: &Db, finding_id: &str, action: &str, detail: &str) {
+    if crate::findings::get_finding(db, finding_id).ok().flatten().is_none() { return; }
+    let c = db.lock();
+    let _ = crate::findings::log_event(&c, finding_id, action, detail, crate::findings::ACTOR_API);
+}
+
 async fn finding_verify(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let Some(f) = crate::findings::get_finding(&st.db, &id)? else { return Err(ApiError(StatusCode::NOT_FOUND, "finding not found".into())) };
     if f.verified_at.is_some() { return ok(json!({"verified": true, "evidence": crate::evidence::load(&st.db, &id), "note": "Already verified"})); }
     let pid = f.project_id.clone();
+    log_verify_event(&st.db, &id, "verification_started", &format!("Verification rescan of project {pid} started (trigger: verify)"));
     // run a synchronous rescan (network on) and report the outcome
     let res = crate::scan::run_scan(&st.db, &pid, &crate::scan::ScanRequest { trigger: "verify".into(), use_network: true }).await;
     match res {
         Ok(run) => {
             let after = crate::findings::get_finding(&st.db, &id)?;
-            ok(json!({"verified": after.as_ref().map(|f| f.verified_at.is_some()).unwrap_or(false), "finding": after, "evidence": crate::evidence::load(&st.db, &id), "run": run}))
+            let verified = after.as_ref().map(|f| f.verified_at.is_some()).unwrap_or(false);
+            if !verified {
+                // the rescan ran but did not confirm a fix — an honest negative
+                // with the scan reference, so the attempt is auditable
+                let detail = match &after {
+                    Some(f) => format!("Verification rescan {} finished (status {}) — the finding is still {}; no fix was confirmed", run.id, run.status, f.status),
+                    None => format!("Verification rescan {} finished (status {}) — the finding no longer exists", run.id, run.status),
+                };
+                log_verify_event(&st.db, &id, "verification_failed", &detail);
+            }
+            // verified: the scan engine already wrote the `verified` event
+            // carrying this run's reference — nothing to duplicate here
+            ok(json!({"verified": verified, "finding": after, "evidence": crate::evidence::load(&st.db, &id), "run": run}))
         }
-        Err(e) => Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("Rescan for verification failed: {e:#}"))),
+        Err(e) => {
+            log_verify_event(&st.db, &id, "verification_failed", &format!("Verification rescan failed: {e:#}"));
+            Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("Rescan for verification failed: {e:#}")))
+        }
     }
 }
 
@@ -2066,7 +2257,11 @@ async fn project_audit_verify(State(st): State<AppState>, Path(id): Path<String>
     // 404 (not an empty result) when the project does not exist.
     if crate::projects::get_project(&st.db, &id)?.is_none() { return Err(ApiError(StatusCode::NOT_FOUND, "project not found".into())); }
     let v = crate::findings::verify_event_chain(&st.db, Some(&id))?;
-    ok(json!({"ok": v.ok, "checked": v.checked, "broken_at": v.broken_at}))
+    // F4 (Ben): total_events/unchained make the scope visible — a green
+    // `checked: 0` now says how many events exist and how many sit outside
+    // the chain, so scripts see that nothing was verified rather than
+    // reading `ok` into empty space. `ok` semantics unchanged.
+    ok(json!({"ok": v.ok, "checked": v.checked, "broken_at": v.broken_at, "total_events": v.total_events, "unchained": v.unchained}))
 }
 
 /// Resolve one diff endpoint: an exact scan id of this project wins,

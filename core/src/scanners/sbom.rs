@@ -343,7 +343,31 @@ pub fn export_spdx(project: &Project, components: &[Component]) -> Value {
 /// fields are omitted rather than emitted empty. The remediation state EPHEMORA
 /// TRACE tracks beyond the spec (raw status, engine, verification) stays
 /// available as `ephemora:*` properties.
-pub fn export_vex(project: &Project, components: &[Component], findings: &[Finding], ignore_reasons: &std::collections::HashMap<String, String>) -> Value {
+/// The ignore governance of one advisory (its `ignored_vulns` row) as the
+/// VEX export consumes it (F5): the reason backs a `not_affected` claim, the
+/// review/expiry dates ride along as `ephemora:review-by` / `ephemora:expires`
+/// properties. All fields nullable — NULL means "not set".
+#[derive(Debug, Clone, Default)]
+pub struct VexIgnore {
+    pub reason: Option<String>,
+    pub review_by: Option<String>,
+    pub expires_at: Option<String>,
+}
+
+impl From<String> for VexIgnore {
+    /// The plain reason-only form — the CLI's VEX export passes a
+    /// `HashMap<String, String>`; the governance dates stay unset. An empty
+    /// reason is filtered out downstream, exactly as before.
+    fn from(reason: String) -> Self { VexIgnore { reason: Some(reason), ..Default::default() } }
+}
+
+pub fn export_vex<V>(project: &Project, components: &[Component], findings: &[Finding], ignore_reasons: &std::collections::HashMap<String, V>) -> Value
+where
+    V: Clone + Into<VexIgnore>,
+{
+    // Normalize to the governance form once: plain reason maps (the CLI)
+    // and full governance maps (the API) both land here.
+    let governance: std::collections::HashMap<String, VexIgnore> = ignore_reasons.iter().map(|(k, v)| (k.clone(), v.clone().into())).collect();
     // Only components with findings go into the document — this is a VEX, not
     // an inventory — so every affects[].ref resolves within the same file.
     let affected: std::collections::HashSet<&str> = findings.iter().map(|f| f.component_id.as_str()).collect();
@@ -358,22 +382,26 @@ pub fn export_vex(project: &Project, components: &[Component], findings: &[Findi
         o
     }).collect();
     let vulns: Vec<Value> = findings.iter().map(|f| {
+        // The ignore governance (ignored_vulns, keyed by whatever id the user
+        // ignored with) is the evidence for not_affected and wins over the
+        // user's free-text notes.
+        let ignore = f.cve_id.as_deref().and_then(|c| governance.get(c))
+            .or_else(|| governance.get(&f.vuln_id));
+        let reason = ignore.and_then(|g| g.reason.as_deref()).map(str::trim).filter(|s| !s.is_empty());
+        let detail = reason.or_else(|| f.notes.as_deref().map(str::trim).filter(|s| !s.is_empty()));
         // Same status→state mapping as export_cyclonedx: an unverified
         // "resolved" must not claim `resolved` to external consumers.
+        // F5: an ignored finding WITHOUT any detail (no reason and no notes)
+        // must not claim `not_affected` either — nothing is being asserted
+        // without a reason, so it stays `in_triage`.
         let state = match f.status.as_str() {
             "resolved" if f.verified_at.is_some() => "resolved",
             "resolved" => "in_triage",
+            "ignored" if detail.is_none() => "in_triage",
             "ignored" => "not_affected",
             "in_progress" => "in_triage",
             _ => "exploitable",
         };
-        // The ignore reason (ignored_vulns, keyed by whatever id the user
-        // ignored with) is the evidence for not_affected and wins over the
-        // user's free-text notes.
-        let reason = f.cve_id.as_deref().and_then(|c| ignore_reasons.get(c))
-            .or_else(|| ignore_reasons.get(&f.vuln_id))
-            .map(|s| s.trim()).filter(|s| !s.is_empty());
-        let detail = reason.or_else(|| f.notes.as_deref().map(str::trim).filter(|s| !s.is_empty()));
         let mut analysis = serde_json::json!({ "state": state });
         if let Some(d) = detail { analysis["detail"] = Value::String(d.to_string()); }
         let mut v = serde_json::json!({
@@ -388,6 +416,18 @@ pub fn export_vex(project: &Project, components: &[Component], findings: &[Findi
                 {"name": "ephemora:verified", "value": f.verified_at.is_some().to_string()},
             ],
         });
+        // F5: the governance dates of the ignore decision ride along as
+        // properties, so external consumers see when the acceptance is due
+        // for review or expires.
+        if let Some(g) = ignore {
+            let props = v["properties"].as_array_mut().expect("properties array");
+            if let Some(rb) = g.review_by.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                props.push(serde_json::json!({"name": "ephemora:review-by", "value": rb}));
+            }
+            if let Some(ea) = g.expires_at.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                props.push(serde_json::json!({"name": "ephemora:expires", "value": ea}));
+            }
+        }
         if let Some(t) = f.cve_title.as_deref().map(str::trim).filter(|t| !t.is_empty()) { v["description"] = Value::String(t.to_string()); }
         if !f.fix_versions.is_empty() { v["recommendation"] = Value::String(format!("Upgrade to {}", f.fix_versions.join(", "))); }
         if let Some(w) = f.workaround.as_deref().map(str::trim).filter(|w| !w.is_empty()) { v["workaround"] = Value::String(w.to_string()); }
@@ -571,8 +611,8 @@ mod tests {
         Finding { id: id.into(), project_id: "proj-1".into(), component_id: comp_id.into(), component_name: "vite".into(), vuln_id: vuln.into(), cve_id: cve.map(|c| c.into()), engine: "osv-scanner".into(), severity: "high".into(), status: status.into(), status_changed_at: "2026-12-17T10:00:00.000Z".into(), ..Default::default() }
     }
 
-    fn reasons(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    fn reasons(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, VexIgnore> {
+        pairs.iter().map(|(k, v)| (k.to_string(), VexIgnore { reason: Some(v.to_string()), ..Default::default() })).collect()
     }
 
     /// The exported document is a valid CycloneDX 1.5 envelope with the
@@ -585,7 +625,7 @@ mod tests {
             vex_finding("f1", "c1", "GHSA-x", Some("CVE-2026-1"), "open"),
             vex_finding("f2", "c1", "GHSA-y", None, "in_progress"),
         ];
-        let doc = export_vex(&vex_project(), &comps, &findings, &Default::default());
+        let doc = export_vex(&vex_project(), &comps, &findings, &std::collections::HashMap::<String, VexIgnore>::default());
         assert_eq!(doc["bomFormat"], "CycloneDX");
         assert_eq!(doc["specVersion"], "1.5");
         assert_eq!(doc["version"], 1);
@@ -614,15 +654,22 @@ mod tests {
 
     /// Status → analysis.state mapping mirrors export_cyclonedx, and the
     /// CycloneDX enums are never left (an unverified "resolved" is in_triage,
-    /// not a false "resolved" claim to external consumers).
+    /// not a false "resolved" claim to external consumers). F5: an ignored
+    /// finding WITH a reason is not_affected, one WITHOUT any detail
+    /// (no reason, no notes) stays in_triage — nothing is asserted without
+    /// a justification.
     #[test]
     fn vex_export_maps_status_to_cyclonedx_states() {
         let comps = vec![vex_comp("c1", "vite", "5.4.21", None)];
         let mkf = |status: &str, verified: bool| Finding { verified_at: if verified { Some("2026-12-17T11:00:00.000Z".into()) } else { None }, ..vex_finding("f", "c1", "GHSA-s", None, status) };
-        let findings = vec![mkf("open", false), mkf("in_progress", false), mkf("resolved", true), mkf("resolved", false), mkf("ignored", false)];
-        let doc = export_vex(&vex_project(), &comps, &findings, &Default::default());
+        let findings = vec![mkf("open", false), mkf("in_progress", false), mkf("resolved", true), mkf("resolved", false),
+            // ignored WITH a reason → not_affected
+            vex_finding("f", "c1", "GHSA-ig", None, "ignored"),
+            // ignored WITHOUT any detail → in_triage (F5)
+            vex_finding("f", "c1", "GHSA-ig-bare", None, "ignored")];
+        let doc = export_vex(&vex_project(), &comps, &findings, &reasons(&[("GHSA-ig", "not reachable")]));
         let states: Vec<&str> = doc["vulnerabilities"].as_array().unwrap().iter().map(|v| v["analysis"]["state"].as_str().unwrap()).collect();
-        assert_eq!(states, vec!["exploitable", "in_triage", "resolved", "in_triage", "not_affected"]);
+        assert_eq!(states, vec!["exploitable", "in_triage", "resolved", "in_triage", "not_affected", "in_triage"]);
     }
 
     /// The ignore reason lands in analysis.detail (never an empty-string
@@ -653,6 +700,39 @@ mod tests {
         assert_eq!(by_id("GHSA-note")["properties"][0]["name"], "ephemora:status");
     }
 
+    /// F5: the ignore governance dates ride along as CycloneDX properties
+    /// (`ephemora:review-by`, `ephemora:expires`); an ignored finding without
+    /// any detail exports as `in_triage`, never as an unjustified
+    /// `not_affected`.
+    #[test]
+    fn vex_export_carries_governance_properties_and_triages_unjustified_ignores() {
+        let comps = vec![vex_comp("c1", "vite", "5.4.21", None)];
+        let findings = vec![
+            vex_finding("f1", "c1", "GHSA-gov", Some("CVE-2026-42"), "ignored"),
+            vex_finding("f2", "c1", "GHSA-bare", None, "ignored"),
+        ];
+        let mut gov = std::collections::HashMap::new();
+        gov.insert("CVE-2026-42".to_string(), VexIgnore {
+            reason: Some("not network-exposed".into()),
+            review_by: Some("2027-01-31".into()),
+            expires_at: Some("2027-06-30".into()),
+        });
+        let doc = export_vex(&vex_project(), &comps, &findings, &gov);
+        let by_id = |id: &str| doc["vulnerabilities"].as_array().unwrap().iter().find(|v| v["id"] == id).unwrap().clone();
+        let ig = by_id("CVE-2026-42");
+        assert_eq!(ig["analysis"]["state"], "not_affected");
+        assert_eq!(ig["analysis"]["detail"], "not network-exposed");
+        let props = ig["properties"].as_array().unwrap();
+        assert!(props.iter().any(|p| p["name"] == "ephemora:review-by" && p["value"] == "2027-01-31"), "review-by property missing: {props:?}");
+        assert!(props.iter().any(|p| p["name"] == "ephemora:expires" && p["value"] == "2027-06-30"), "expires property missing: {props:?}");
+        // no governance dates → no properties, and no detail → in_triage
+        let bare = by_id("GHSA-bare");
+        assert_eq!(bare["analysis"]["state"], "in_triage", "an ignore without any reason must not claim not_affected");
+        assert!(bare["analysis"].get("detail").is_none(), "nothing invented when no reason/notes exist");
+        let bare_props = bare["properties"].as_array().unwrap();
+        assert!(!bare_props.iter().any(|p| p["name"].as_str().unwrap_or("").starts_with("ephemora:review") || p["name"].as_str().unwrap_or("") == "ephemora:expires"), "no governance properties without dates: {bare_props:?}");
+    }
+
     /// Optional vulnerability enrichment: fix versions become the
     /// recommendation, a workaround and a title are carried, and a finding
     /// without a score keeps a rating with severity only.
@@ -664,7 +744,7 @@ mod tests {
         f.workaround = Some("disable dev server".into());
         f.cve_title = Some("Vite RCE".into());
         f.score = Some(7.5);
-        let doc = export_vex(&vex_project(), &comps, &[f], &Default::default());
+        let doc = export_vex(&vex_project(), &comps, &[f], &std::collections::HashMap::<String, VexIgnore>::default());
         let v = &doc["vulnerabilities"][0];
         assert_eq!(v["recommendation"], "Upgrade to 6.4.6, 7.0.0");
         assert_eq!(v["workaround"], "disable dev server");
@@ -673,7 +753,7 @@ mod tests {
         // score-less finding: severity-only rating, no empty score field
         let mut f2 = vex_finding("f2", "c1", "GHSA-noscore", None, "open");
         f2.score = None;
-        let doc2 = export_vex(&vex_project(), &comps, &[f2], &Default::default());
+        let doc2 = export_vex(&vex_project(), &comps, &[f2], &std::collections::HashMap::<String, VexIgnore>::default());
         let v2 = &doc2["vulnerabilities"][0];
         assert_eq!(v2["ratings"][0]["severity"], "high");
         assert!(v2["ratings"][0].get("score").is_none(), "no score must not become an empty/zero score");
