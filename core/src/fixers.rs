@@ -158,6 +158,27 @@ pub fn manual_hint(path: &Path) -> Option<String> {
     }
 }
 
+/// True when a manifest's file name belongs to `ecosystem`'s toolchain (B9):
+/// the fix PREVIEW shows manual hints only for manifests of the affected
+/// component's own ecosystem — a Cargo.toml hint is noise for an npm finding.
+/// Unknown ecosystems are never filtered (the hint may still be relevant).
+/// NOTE: keep in sync with the file-name tables in `compute_fix` /
+/// `is_auto_fixable` / `manual_hint`.
+pub fn manifest_matches_ecosystem(path: &Path, ecosystem: &str) -> bool {
+    let f = fname(path);
+    match ecosystem {
+        "npm" => matches!(f.as_str(), "package.json" | "package-lock.json" | "npm-shrinkwrap.json" | "yarn.lock" | "pnpm-lock.yaml"),
+        "pypi" => matches!(f.as_str(), "requirements.txt" | "pyproject.toml" | "poetry.lock" | "pipfile" | "pipfile.lock"),
+        "cargo" => f == "cargo.toml" || f == "cargo.lock",
+        "go" => f == "go.mod" || f == "go.sum",
+        "composer" => f == "composer.json" || f == "composer.lock",
+        "nuget" => f == "packages.lock.json" || f == "directory.packages.props" || f.ends_with(".csproj") || f.ends_with(".props"),
+        "gem" => f == "gemfile" || f == "gemfile.lock",
+        "maven" => f == "pom.xml" || f.contains("build.gradle"),
+        _ => true,
+    }
+}
+
 fn fix_package_lock(content: &str, name: &str, version: &str) -> String {
     let Ok(mut v) = serde_json::from_str::<serde_json::Value>(content) else { return content.to_string() };
     let mut changed = false;
@@ -305,6 +326,30 @@ mod tests {
     fn reqs() {
         let out = fix_requirements("flask==2.3.2\nrequests==2.25.0 # x\n", "Flask", "2.3.3");
         assert_eq!(out, "flask==2.3.3\nrequests==2.25.0 # x\n");
+    }
+
+    /// B9: manual hints are only shown for manifests of the affected
+    /// component's own ecosystem — a Cargo.toml hint is noise for an npm
+    /// finding; unknown ecosystems are never filtered.
+    #[test]
+    fn manifest_matches_ecosystem_keeps_hints_relevant() {
+        fn m(rel: &str) -> &Path { Path::new(rel) }
+        // npm sees its own files, never cargo/pypi ones
+        for ok in ["package.json", "package-lock.json", "sub/yarn.lock", "sub/pnpm-lock.yaml"] {
+            assert!(manifest_matches_ecosystem(m(ok), "npm"), "{ok} belongs to npm");
+        }
+        for foreign in ["Cargo.toml", "core/Cargo.toml", "requirements.txt", "pyproject.toml", "go.mod"] {
+            assert!(!manifest_matches_ecosystem(m(foreign), "npm"), "{foreign} is not an npm manifest");
+        }
+        // cargo / pypi / go analog
+        assert!(manifest_matches_ecosystem(m("Cargo.toml"), "cargo"));
+        assert!(!manifest_matches_ecosystem(m("Cargo.toml"), "pypi"));
+        assert!(manifest_matches_ecosystem(m("pyproject.toml"), "pypi"));
+        assert!(manifest_matches_ecosystem(m("go.mod"), "go"));
+        assert!(!manifest_matches_ecosystem(m("go.mod"), "cargo"));
+        // unknown ecosystem: keep hints (never filter blindly)
+        assert!(manifest_matches_ecosystem(m("Cargo.toml"), "generic"));
+        assert!(manifest_matches_ecosystem(m("whatever.txt"), "unknown-ecosystem"));
     }
     #[test]
     fn pkg_lock() {

@@ -93,6 +93,48 @@ pub fn is_semver(v: &str) -> bool {
     }
 }
 
+/// The smallest fix version above the installed one — the upgrade target.
+/// Finding-level fix versions (scanner view) and the CVE's branch list are
+/// one candidate set; versions at or below the installed one are not
+/// applicable (S18).
+///
+/// Shared by the explanation engine (`exposure::explain`) and the
+/// `component fix` preview (CLI + API, B9). Moved here from exposure.rs so
+/// every fix-target selection reuses this one implementation instead of
+/// duplicating it (B9).
+pub fn pick_applicable_fix(installed: Option<&str>, finding_fixes: &[String], cve_fixes: &[String]) -> Option<String> {
+    let installed = installed?;
+    let mut candidates: Vec<&str> = finding_fixes.iter().chain(cve_fixes.iter()).map(|s| s.as_str())
+        .filter(|f| *f != "*" && !f.trim().is_empty() && compare(installed, f) == std::cmp::Ordering::Less)
+        .collect();
+    candidates.sort_by(|a, b| compare(a, b));
+    candidates.dedup();
+    candidates.first().map(|f| (*f).to_string())
+}
+
+/// Component-level fix target for the `component fix` preview (B9): for each
+/// finding, `pick_applicable_fix` yields the smallest fix version above the
+/// installed one (explanation-engine logic); the component target is the
+/// HIGHEST of those per-finding fixes — the smallest single upgrade that
+/// covers EVERY finding on the component.
+///
+/// A union-min over all candidates (the old selection) picks one stale
+/// branch fix instead: vite 5.4.21 with per-CVE fixes 6.4.2/6.4.3/6.4.4/6.4.6
+/// targeted 6.4.2 and left the other findings open.
+///
+/// `per_finding` carries one (finding fix_versions, cve fix_versions) pair
+/// per finding — see `findings::fix_candidates`. `None` = no finding has an
+/// applicable fix above the installed version (all findings are already
+/// satisfied or carry no usable fix).
+pub fn component_fix_target(installed: &str, per_finding: &[(Vec<String>, Vec<String>)]) -> Option<String> {
+    let mut covers: Vec<String> = per_finding.iter()
+        .filter_map(|(finding_fixes, cve_fixes)| pick_applicable_fix(Some(installed), finding_fixes, cve_fixes))
+        .collect();
+    covers.sort_by(|a, b| compare(a, b));
+    covers.dedup();
+    covers.pop()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,5 +161,44 @@ mod tests {
         for bad in ["", "  ", "latest", "next", "not-a-version", "1..2", "1.2.x", "1.2.3-", "01.2.3", "1.2.3-01", "1.2.3+", "1.2.3+a b", "abc123", "*", "1.2.3.4.5", "^1.2.3", ">=1.2.3", "1.2.3 evil"] {
             assert!(!is_semver(bad), "{bad:?} must NOT parse as a semantic version");
         }
+    }
+
+    /// B9: the applicable fix is the smallest candidate above the installed
+    /// version; "*" placeholders and empty strings never apply.
+    #[test]
+    fn pick_applicable_fix_takes_smallest_above_installed() {
+        let fixes = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+        let f = fixes(&["8.0.5", "7.3.2", "6.4.2"]);
+        assert_eq!(pick_applicable_fix(Some("5.4.21"), &f, &[]).as_deref(), Some("6.4.2"));
+        assert_eq!(pick_applicable_fix(Some("6.4.2"), &f, &[]).as_deref(), Some("7.3.2"));
+        assert_eq!(pick_applicable_fix(Some("8.0.5"), &f, &[]), None, "installed above every fix: none applicable");
+        // candidates may be split across finding and CVE branch lists
+        assert_eq!(pick_applicable_fix(Some("5.4.21"), &fixes(&["6.4.6"]), &fixes(&["7.3.8", "6.4.6", "1.5.1"])).as_deref(), Some("6.4.6"));
+        // no installed version recorded: nothing is applicable (caller decides)
+        assert_eq!(pick_applicable_fix(None, &f, &[]), None);
+        // "*" and blank entries are never proposed
+        assert_eq!(pick_applicable_fix(Some("1.0.0"), &fixes(&["*", " "]), &[]), None);
+    }
+
+    /// B9 regression shape (vite 5.4.21): per-CVE fixes 6.4.2/6.4.3/6.4.4/6.4.6
+    /// plus 7.x/8.x branch lists — the component target must be 6.4.6 (the
+    /// smallest upgrade covering EVERY finding), never the stale 6.4.2.
+    #[test]
+    fn component_fix_target_covers_every_finding() {
+        let fixes = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+        let per_finding = vec![
+            (fixes(&["6.4.2"]), fixes(&["8.0.5", "7.3.2", "6.4.2"])),          // CVE-2026-39365 (stale 6.4.2)
+            (fixes(&["6.4.4"]), fixes(&["2.14.2", "8.3.3", "7.3.7", "6.4.4", "1.1.0"])),
+            (fixes(&["6.4.3"]), fixes(&["8.0.16", "7.3.5", "6.4.3", "0.1.24"])),
+            (fixes(&["6.4.6"]), fixes(&["8.3.7", "8.2.5", "7.3.8", "6.4.6", "1.5.1"])),
+        ];
+        assert_eq!(component_fix_target("5.4.21", &per_finding).as_deref(), Some("6.4.6"));
+        // single finding behaves exactly like pick_applicable_fix
+        let one = vec![(fixes(&["6.4.2"]), fixes(&["8.0.5", "6.4.2"]))];
+        assert_eq!(component_fix_target("5.4.21", &one).as_deref(), Some("6.4.2"));
+        // every finding already satisfied by the installed version: no target
+        let sat = vec![(fixes(&["6.4.2"]), fixes(&["6.4.2"]))];
+        assert_eq!(component_fix_target("6.4.6", &sat), None);
+        assert_eq!(component_fix_target("5.4.21", &[]), None);
     }
 }

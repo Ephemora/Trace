@@ -682,12 +682,18 @@ async fn run(cli: Cli) -> Result<()> {
             }
             ComponentCmd::Fix { id, version, apply } => {
                 let (comp, fs) = projects::component_detail(&db, &id)?.ok_or_else(|| anyhow!("component not found"))?;
-                // Target selection: collect ALL fix versions of ALL findings and pick the
-                // smallest one that is a real upgrade over the installed version. The old
-                // code took only the FIRST entry per finding and then the overall highest
-                // (vs.last()), so minimist 1.2.5 with fixes ["0.2.4","1.2.6"] targeted
-                // 0.2.4 — a major downgrade. We never propose a downgrade automatically;
-                // --version stays an explicit override (with a note if it downgrades).
+                // Target selection (B9): per finding, the smallest applicable fix
+                // above the installed version — the explanation engine's rule,
+                // reused via version::pick_applicable_fix (moved there from
+                // exposure.rs) with the finding's fix_versions plus its CVE's
+                // branch list (findings::fix_candidates). The component target is
+                // the HIGHEST per-finding fix: the smallest single upgrade that
+                // covers EVERY finding on this component. A union-min over all
+                // candidates (the old code) picked one stale branch fix — vite
+                // 5.4.21 with per-CVE fixes 6.4.2/6.4.3/6.4.4/6.4.6 targeted
+                // 6.4.2 and left the other findings open. We never propose a
+                // downgrade automatically; --version stays an explicit override
+                // (with a note if it downgrades).
                 let installed = comp.version.clone().unwrap_or_default();
                 let mut vs: Vec<String> = fs.iter()
                     .flat_map(|f| f.fix_versions.iter().cloned())
@@ -698,7 +704,7 @@ async fn run(cli: Cli) -> Result<()> {
                 let target: Option<String> = version.clone().or_else(|| if installed.is_empty() {
                     vs.first().cloned() // no installed version recorded: smallest recorded fix
                 } else {
-                    vs.iter().find(|v| version::compare(v, &installed) == std::cmp::Ordering::Greater).cloned()
+                    version::component_fix_target(&installed, &findings::fix_candidates(&db, &fs))
                 });
                 let Some(target) = target else {
                     if vs.is_empty() {
@@ -723,26 +729,40 @@ async fn run(cli: Cli) -> Result<()> {
                 // every apply_fix below re-checks its target against this root.
                 let root = root.and_then(|p| std::fs::canonicalize(p).ok());
                 println!("Update {} {} → {}", comp.name, comp.version.clone().unwrap_or_default(), target);
-                let mut fixable = false; // at least one manifest can be rewritten automatically
+                let mut fixable = false; // at least one lockfile would actually be rewritten
                 if let Some(root) = &root {
                     for m in scan::find_manifests(root) {
                         if fixers::is_auto_fixable(&m, &comp.ecosystem) {
-                            fixable = true;
                             if apply {
+                                fixable = true;
                                 let r = fixers::apply_fix(root, &m, &comp.ecosystem, &comp.name, comp.purl.as_deref(), &target)?;
                                 if r.changed { println!("  updated {}", r.path); }
                                 else if r.skipped.is_empty() { println!("  no change in {}", r.path); }
                                 for s in r.skipped { println!("  manual: {s}"); }
                             } else {
-                                println!("  would edit {}", m.display());
+                                // B9 preview: only claim the lockfiles that actually
+                                // declare the affected component — preview_fix computes
+                                // the would-be change without writing anything. A
+                                // lockfile that does not pin the component (or already
+                                // carries the target version) is not an owner of this
+                                // fix and stays silent instead of "would edit".
+                                if let Ok(r) = fixers::preview_fix(root, &m, &comp.ecosystem, &comp.name, comp.purl.as_deref(), &target) {
+                                    if r.changed {
+                                        fixable = true;
+                                        println!("  would edit {}", m.display());
+                                    }
+                                    for s in r.skipped { println!("  manual: {s}"); }
+                                }
                             }
                         } else {
                             let hints: Vec<String> = if apply {
                                 // apply_fix reports "manual:" hints for known range manifests (unchanged behaviour)
                                 fixers::apply_fix(root, &m, &comp.ecosystem, &comp.name, comp.purl.as_deref(), &target)?.skipped
                             } else {
-                                // dry run: same hints, without opening or writing any file
-                                fixers::manual_hint(&m).into_iter().collect()
+                                // dry run: same hints, without opening or writing any file —
+                                // B9: but only for manifests of the component's own
+                                // ecosystem (a Cargo.toml hint is noise for an npm finding)
+                                if fixers::manifest_matches_ecosystem(&m, &comp.ecosystem) { fixers::manual_hint(&m).into_iter().collect() } else { vec![] }
                             };
                             for s in hints { println!("  manual: {s}"); }
                         }
