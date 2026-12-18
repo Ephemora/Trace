@@ -209,6 +209,11 @@ export const api = {
   tools: () => request<ToolCapability[]>("GET", "/tools"),
   log: (limit = 200) => request<LogEntry[]>("GET", `/log${qs({ limit })}`),
   settingsGet: () => request<Record<string, unknown>>("GET", "/settings"),
+  /** S4/Sandra#1: the global `auto_scans` gate for scheduled scans (Settings →
+   *  "Automatic rescans"). Strict read (=== true), like the engine's
+   *  setting_bool_strict: a stray string value never opens the gate, default off
+   *  (core/src/engine.rs). Assets.tsx fetches it once per project-page mount. */
+  autoScansGate: () => request<Record<string, unknown>>("GET", "/settings").then((s) => s.auto_scans === true),
   settingsPatch: (patch: Record<string, unknown>) => request<Record<string, unknown>>("PATCH", "/settings", patch),
   tick: () => request<{ ok: boolean }>("POST", "/engine/tick"),
   /** Manual "check now": synchronous bounded check of due feed sources with the real result. */

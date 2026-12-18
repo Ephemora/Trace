@@ -7,7 +7,7 @@ import { useI18n, type MessageKey } from "../lib/i18n";
 import { navigate, useQueryState } from "../lib/router";
 // P3.24: scan-run status vocabulary + the status-chip tooltip live in ./scanStatus
 // (moved out of this file so vitest can test them without the page's component tree).
-import { engineStatusLabel, runChipTooltip, runStatusLabel, runStatusTone, triggerLabel } from "../lib/scanStatus";
+import { engineStatusLabel, runChipTooltip, runStatusLabel, runStatusTone, scheduleDisplay, scanProgressLabel, triggerLabel } from "../lib/scanStatus";
 import { useAsync, useStore } from "../lib/store";
 import type { Component, Finding, Project, ScanRun } from "../lib/types";
 import { Button, Chip, CodeLine, ConfirmDialog, EcoChip, Empty, ErrorState, Modal, PageHead, PageLoading, Score, SectionHead, Segmented, SeverityBadge, Skeleton, StatusPill, Switch, Tabs } from "../components/ui";
@@ -268,6 +268,10 @@ export function ProjectPage({ id }: { id: string }) {
   const { t } = useI18n();
   const { toast, bump, status } = useStore();
   const { data, loading, error, reload } = useAsync(() => api.project(id), [id], { pollMs: 4000 });
+  // S4/Sandra#1: the global `auto_scans` gate (Settings → Automatic rescans). The
+  // engine runs scheduled scans only while it is strictly on (default off) — fetch
+  // once per project-page mount; leaving and returning re-reads it after a change.
+  const { data: autoScansOn } = useAsync(() => api.autoScansGate(), [id], { tick: false });
   const [routeQuery, setRouteQuery] = useQueryState();
   const tabParam = routeQuery.tab;
   const tab: "findings" | "components" | "graph" | "scans" | "sbom" = tabParam === "components" || tabParam === "graph" || tabParam === "scans" || tabParam === "sbom" ? tabParam : "findings";
@@ -295,6 +299,10 @@ export function ProjectPage({ id }: { id: string }) {
   if (error && !data) return <ErrorState message={error} onRetry={reload} />;
   if (!data) return null;
   const { project: p, findings, runs, components, scan_progress: sp } = data;
+  // S4/Sandra#1: gate-aware schedule claim ("next run" only while auto_scans is on).
+  const sched = scheduleDisplay(!!p.schedule?.enabled, autoScansOn);
+  // K13: scan-banner step line with known backend details translated.
+  const progressText = sp ? scanProgressLabel(t, sp.step, sp.detail) : "";
   const open = findings.filter((f) => f.status === "open" || f.status === "in_progress");
   const resolvedPending = findings.filter((f) => f.status === "resolved");
   const verified = findings.filter((f) => f.status === "verified");
@@ -339,12 +347,19 @@ export function ProjectPage({ id }: { id: string }) {
           <RefreshCw size={15} aria-hidden style={{ animation: "spin 0.9s linear infinite" }} />
           <span>
             {t("assets.scanRunning")}
-            {sp.step?.trim() || sp.detail?.trim() ? <> · {[sp.step?.trim(), sp.detail?.trim()].filter(Boolean).join(": ")}</> : null}
+            {/* K13: known backend step details are translated (scanProgressLabel);
+                unknown strings pass through raw. */}
+            {progressText ? <> · {progressText}</> : null}
           </span>
         </div>
       ) : null}
 
-      <div className="stat-strip" style={{ marginBottom: 18 }}>
+      {/* K11 (S4): exactly nine KPI cards — force one row at any window width. The
+          stylesheet's auto-fit/minmax(132px, 1fr) fits only 8 tracks at common desktop
+          widths, leaving a lone card ("0 古い") in a second row. Nine equal tracks
+          shrink instead of wrapping; labels wrap inside the cards (.s has min-width: 0),
+          so long JA/DE labels never push the grid wider. */}
+      <div className="stat-strip" style={{ marginBottom: 18, gridTemplateColumns: "repeat(9, minmax(0, 1fr))" }}>
         <div className="s"><div className="v">{components.length}</div><div className="k">{t("assets.kComponents")}</div></div>
         <div className="s"><div className="v" style={{ color: severityCounts.critical ? "var(--red-ink)" : undefined }}>{severityCounts.critical}</div><div className="k">{t("assets.kCriticalOpen")}</div></div>
         <div className="s"><div className="v">{severityCounts.high}</div><div className="k">{t("assets.kHighOpen")}</div></div>
@@ -358,7 +373,11 @@ export function ProjectPage({ id }: { id: string }) {
 
       <div className="row wrap gap-12" style={{ marginBottom: 4, alignItems: "center", fontSize: 12.5 }}>
         <span className="muted">{lastRun?.duration_ms ? t("assets.lastScanTook", { t: relativeTime(p.last_scan_at), d: duration(lastRun.duration_ms) }) : t("assets.lastScan", { t: relativeTime(p.last_scan_at) })}</span>
-        {p.schedule?.enabled ? <span className="row gap-4 muted"><CalendarClock size={13} />{t("assets.scheduleNext", { x: p.schedule.interval_minutes >= 60 ? `${Math.round(p.schedule.interval_minutes / 60)} h` : `${p.schedule.interval_minutes} min`, t: relativeTime(p.schedule.next_run_at) })}</span> : null}
+        {sched === "next" && p.schedule ? <span className="row gap-4 muted"><CalendarClock size={13} />{t("assets.scheduleNext", { x: p.schedule.interval_minutes >= 60 ? `${Math.round(p.schedule.interval_minutes / 60)} h` : `${p.schedule.interval_minutes} min`, t: relativeTime(p.schedule.next_run_at) })}</span> : null}
+        {/* S4/Sandra#1: schedule enabled but the global auto_scans gate is off — the
+            engine would never start these runs. Show the honest paused label (with the
+            where-to-enable hint as tooltip) instead of a next-run time that never comes. */}
+        {sched === "paused" ? <span className="row gap-4 muted" title={t("gate.schedulePausedHint")}><CalendarClock size={13} />{t("gate.schedulePaused")}</span> : null}
         <ScheduleControl p={p} onDone={reload} />
         {p.tags.map((tag) => <Chip key={tag} outline>{tag}</Chip>)}
         <div className="grow" />

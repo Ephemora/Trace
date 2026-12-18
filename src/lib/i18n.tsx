@@ -1444,6 +1444,17 @@ const en = {
   "ui2.feedSearchPh": "Search CVE IDs and headlines",
   "ui2.feedSearchHint": "Text search covers CVE IDs and headlines of the selected period — package names are not searched yet.",
   "ui2.pinWarning": "{file} was not changed — if it pins the old version, the next `npm install` reverts this fix. Raise the version there too.",
+  /* ---- S4 (UI trust): auto_scans gate label + scan-step labels (K13) ---- */
+  "gate.schedulePaused": "Schedule paused — automatic rescans are off (global setting)",
+  "gate.schedulePausedHint": "Enable under Settings → Automatic rescans",
+  "gate.step.syftSbom": "Generating SBOM with Syft",
+  "gate.step.syftSbomContainer": "Generating SBOM from container image with Syft",
+  "gate.step.collect": "Scanning installed software on this computer",
+  "gate.step.inventory": "Resolving source and collecting inventory",
+  "gate.step.osv": "Matching packages against OSV advisories",
+  "gate.step.grypeDbUpdate": "Vulnerability DB update required — first run downloads ~3 GB, can take 10+ min",
+  "gate.step.grypeMatch": "Matching SBOM against the Anchore vulnerability DB",
+  "gate.step.correlate": "Correlating findings with components",
 } as const;
 
 /** Every key of the English dictionary is a valid message key. */
@@ -2849,6 +2860,17 @@ const de: Dict = {
   "ui2.feedSearchPh": "CVE-IDs und Überschriften suchen",
   "ui2.feedSearchHint": "Die Textsuche durchsucht CVE-IDs und Überschriften im gewählten Zeitraum — Paketnamen werden (noch) nicht durchsucht.",
   "ui2.pinWarning": "{file} wurde nicht geändert — pinnt das Manifest die alte Version, revertiert ein nächstes `npm install` den Fix. Version auch dort heben.",
+  /* ---- S4 (UI-Vertrauen): auto_scans-Gate + Scan-Schritt-Labels (K13) ---- */
+  "gate.schedulePaused": "Zeitplan pausiert — automatische Rescans sind global deaktiviert",
+  "gate.schedulePausedHint": "Aktivieren unter Einstellungen → Automatische Rescans",
+  "gate.step.syftSbom": "SBOM wird mit Syft erzeugt",
+  "gate.step.syftSbomContainer": "SBOM wird aus dem Container-Image mit Syft erzeugt",
+  "gate.step.collect": "Installierte Software auf diesem Rechner wird erfasst",
+  "gate.step.inventory": "Quelle wird aufgelöst und das Inventar gesammelt",
+  "gate.step.osv": "Pakete werden mit OSV-Advisories abgeglichen",
+  "gate.step.grypeDbUpdate": "Vulnerability-DB-Update erforderlich — der erste Lauf lädt ~3 GB herunter, kann 10+ Min dauern",
+  "gate.step.grypeMatch": "SBOM wird mit der Anchore-Vulnerability-DB abgeglichen",
+  "gate.step.correlate": "Findings werden mit Komponenten korreliert",
 };
 
 /**
@@ -4271,6 +4293,17 @@ const ja: Dict = {
   "ui2.feedSearchPh": "CVE IDと見出しを検索",
   "ui2.feedSearchHint": "テキスト検索は選択期間内の CVE IDと見出しを対象にします — パッケージ名は（まだ）検索されません。",
   "ui2.pinWarning": "{file} は変更されていません — 旧バージョンをピン留めしている場合、次回の `npm install` でこの修正が元に戻ります。マニフェストでもバージョンを上げてください。",
+  /* ---- S4 (UI信頼): auto_scansゲート + スキャンステップ表示 (K13) ---- */
+  "gate.schedulePaused": "スケジュールは一時停止中 — 自動再スキャンがグローバル設定でオフ",
+  "gate.schedulePausedHint": "「設定 → 自動再スキャン」で有効化できます",
+  "gate.step.syftSbom": "SyftでSBOMを生成中",
+  "gate.step.syftSbomContainer": "コンテナイメージからSyftでSBOMを生成中",
+  "gate.step.collect": "このコンピュータのインストール済みソフトウェアをスキャン中",
+  "gate.step.inventory": "ソースを解決し、インベントリを収集中",
+  "gate.step.osv": "パッケージをOSVアドバイザリと照合中",
+  "gate.step.grypeDbUpdate": "脆弱性DBの更新が必要 — 初回実行時は約3 GBのダウンロード（10分以上かかる場合があります）",
+  "gate.step.grypeMatch": "Anchoreの脆弱性DBとSBOMを照合中",
+  "gate.step.correlate": "検出結果とコンポーネントを関連付け中",
 };
 
 const DICTS: Record<Lang, Dict> = { en, de, ja };

@@ -124,3 +124,57 @@ export function runChipTooltip(t: (k: MessageKey, vars?: Record<string, string |
   }
   return undefined;
 }
+
+// ── S4 (UI-Vertrauen): schedule gate + scan-banner step labels ─────────────
+
+/**
+ * Sandra#1: what the project meta row may claim about a project schedule.
+ *
+ * The engine only executes scheduled scans while the global `auto_scans` gate is
+ * strictly on (core/src/engine.rs — default off, string values never open it).
+ * `project.schedule.enabled` alone must therefore never promise a next run:
+ * with the gate off, the honest label is "paused by global setting".
+ *
+ * Fail-closed on knowledge, not on claims: only a confirmed-on gate shows the
+ * next-run time; a confirmed-off gate shows "paused"; while the gate state is
+ * not loaded yet (or the engine is unreachable) nothing is claimed at all.
+ */
+export type ScheduleDisplay = "off" | "next" | "paused" | "unknown";
+
+export function scheduleDisplay(scheduleEnabled: boolean, autoScansOn: boolean | null | undefined): ScheduleDisplay {
+  if (!scheduleEnabled) return "off";
+  if (autoScansOn === true) return "next";
+  if (autoScansOn === false) return "paused";
+  return "unknown";
+}
+
+/**
+ * K13: the scan banner renders the engine's raw step strings
+ * ("スキャン実行中 · syft: generating SBOM with Syft"). These are the exact
+ * `detail` strings core/src/scan.rs writes via set_step — map the known ones to
+ * localized labels; an unknown future string passes through raw rather than
+ * being relabeled (same philosophy as the status maps above).
+ */
+export const SCAN_STEP_DETAIL_KEYS: Record<string, MessageKey> = {
+  "generating SBOM with Syft": "gate.step.syftSbom",
+  "generating SBOM from container image with Syft": "gate.step.syftSbomContainer",
+  "scanning installed software on this computer": "gate.step.collect",
+  "resolving source and collecting inventory": "gate.step.inventory",
+  "matching packages against OSV advisories": "gate.step.osv",
+  "vulnerability DB update required — first run downloads ~3 GB, can take 10+ min": "gate.step.grypeDbUpdate",
+  "matching SBOM against the Anchore vulnerability DB": "gate.step.grypeMatch",
+  "correlating findings with components": "gate.step.correlate",
+};
+
+/** K13: localized label for a known backend scan-step detail; unknown passes through raw. */
+export function scanStepDetailLabel(t: (k: MessageKey, vars?: Record<string, string | number>) => string, detail: string): string {
+  const key = SCAN_STEP_DETAIL_KEYS[detail.trim()];
+  return key ? t(key) : detail;
+}
+
+/** K13: the scan banner's "step: detail" line, with the detail translated when known. */
+export function scanProgressLabel(t: (k: MessageKey, vars?: Record<string, string | number>) => string, step?: string | null, detail?: string | null): string {
+  const s = step?.trim() ?? "";
+  const d = detail?.trim() ?? "";
+  return [s, d ? scanStepDetailLabel(t, d) : ""].filter(Boolean).join(": ");
+}
