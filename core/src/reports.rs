@@ -21,24 +21,30 @@ pub struct ReportData {
     /// setting (written by the frontend on every language switch,
     /// src/lib/i18n.tsx → PATCH /api/settings) via `Db::get_setting`, so no
     /// parameter pass-through at the call sites is needed.
+    /// JA: the HTML export prints full Japanese; the PDF uses the documented
+    /// EN fallback of `pdf_lang()` and says so in its header.
     pub lang: ReportLang,
 }
 
-/// Report prose language (Petra#3/#4 rest). Fully supported: EN and DE.
-/// "ja" and unknown/missing values fall back to EN: the PDF writer is
-/// WinAnsi-only and Japanese glyphs would degrade to '?' (byte contract:
-/// `pdf_escape_emits_winansi_single_bytes`), so a Japanese report could not
-/// stay parity between the HTML and PDF exports.
+/// Report prose language (Petra#3/#4 rest + JA HTML roadmap). EN, DE and JA
+/// are fully supported for the HTML export (UTF-8 — Japanese glyphs render
+/// fine). The PDF writer is WinAnsi-only and Japanese glyphs would degrade
+/// to '?' (byte contract: `pdf_escape_emits_winansi_single_bytes`), so the
+/// PDF deliberately keeps an EN fallback for JA — see `pdf_lang()`; both
+/// documents then carry an honest language note. Unknown/missing `ui_lang`
+/// values fall back to EN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ReportLang {
     #[default]
     En,
     De,
+    Ja,
 }
 
 impl ReportLang {
-    /// The app language stored in settings (`ui_lang`), EN fallback.
+    /// The app language stored in settings (`ui_lang`), EN fallback for
+    /// missing/unknown values.
     fn from_setting(db: &Db) -> ReportLang {
         match db
             .get_setting("ui_lang")
@@ -46,25 +52,60 @@ impl ReportLang {
             .as_deref()
         {
             Some("de") => ReportLang::De,
-            // "en", "ja" and any missing/unknown value → EN (see enum docs).
+            Some("ja") => ReportLang::Ja,
+            // "en" and any missing/unknown value → EN.
             _ => ReportLang::En,
         }
     }
 
-    // ----- New block texts (Petra#3/#4/#9): DE original, EN counterpart -----
+    /// Language the PDF export actually prints in. The embedded Helvetica
+    /// font is WinAnsi-only: Japanese has no glyphs and would degrade to
+    /// '?' (pdf_escape). So JA intentionally falls back to EN in the PDF
+    /// (roadmap: "PDF bleibt EN-Fallback bei JA") — the PDF header then
+    /// carries the note "Japanese PDF not supported — English edition; use
+    /// the HTML report for Japanese", while the HTML export prints full JA.
+    /// EN and DE pass through unchanged, so PDF/HTML prose stays in parity.
+    fn pdf_lang(self) -> ReportLang {
+        match self {
+            ReportLang::Ja => ReportLang::En,
+            other => other,
+        }
+    }
 
-    /// Actions block title: "Empfohlene Maßnahmen" / "Recommended actions".
+    /// HTML report chrome: KPI labels, table headers, section titles, notes
+    /// and footer. EN and DE keep the long-standing EN wording of the HTML
+    /// export (the DE milestone Petra#3 localized only the action block;
+    /// localizing the remaining DE chrome is a separate follow-up). JA
+    /// translates the full chrome, so a Japanese HTML report is fully
+    /// Japanese. Report titles and the scope descriptor stay EN on purpose:
+    /// they are scope identifiers, and the PDF header reuses them — under
+    /// the JA→EN fallback they must remain WinAnsi-safe.
+    fn chrome(self, en: &'static str, ja: &'static str) -> &'static str {
+        match self {
+            ReportLang::Ja => ja,
+            _ => en,
+        }
+    }
+
+    // ----- Block texts (Petra#3/#4/#9 + JA roadmap): EN / DE / JA -----
+    // JA wording reuses the app's own UI terminology (src/lib/i18n.tsx ja
+    // dictionary: 検出結果 = findings, プロジェクト = projects, 重大 = critical).
+
+    /// Actions block title: "Recommended actions" / "Empfohlene Maßnahmen" / "推奨アクション".
     fn actions_title(self) -> &'static str {
         match self {
             ReportLang::En => "Recommended actions",
             ReportLang::De => "Empfohlene Maßnahmen",
+            ReportLang::Ja => "推奨アクション",
         }
     }
     /// KEV legend at its first occurrence in the PDF header (Petra#4).
+    /// JA arm for completeness — the PDF itself uses `pdf_lang()` (EN for JA).
     fn kev_legend(self) -> &'static str {
         match self {
             ReportLang::En => "Legend: KEV = CISA Known Exploited Vulnerability — actively exploited",
             ReportLang::De => "Legende: KEV = CISA Known Exploited Vulnerability — wird aktiv ausgenutzt",
+            ReportLang::Ja => "凡例： KEV = CISA Known Exploited Vulnerability — 積極的に悪用されている脆弱性",
         }
     }
     /// "wird aktiv ausgenutzt (CISA KEV)" hint on an action detail line.
@@ -72,6 +113,7 @@ impl ReportLang {
         match self {
             ReportLang::En => "actively exploited (CISA KEV)",
             ReportLang::De => "wird aktiv ausgenutzt (CISA KEV)",
+            ReportLang::Ja => "積極的に悪用されています（CISA KEV）",
         }
     }
     /// "{n} von {m} offenen Funden sind mit einem Update behebbar".
@@ -79,6 +121,7 @@ impl ReportLang {
         match self {
             ReportLang::En => format!("{fixable} of {open_total} open findings can be fixed with an update"),
             ReportLang::De => format!("{fixable} von {open_total} offenen Funden sind mit einem Update behebbar"),
+            ReportLang::Ja => format!("{fixable} / {open_total} 件の未解決の検出結果はアップデートで修正可能です"),
         }
     }
     /// Action: update to a released version.
@@ -86,6 +129,7 @@ impl ReportLang {
         match self {
             ReportLang::En => format!("Update {component} in {project} to {version}"),
             ReportLang::De => format!("{component} in {project} auf {version} aktualisieren"),
+            ReportLang::Ja => format!("{project} の {component} を {version} にアップデート"),
         }
     }
     /// Action: no released version — review instead of promising an update.
@@ -93,6 +137,7 @@ impl ReportLang {
         match self {
             ReportLang::En => format!("Review {component} in {project} — no published fix version yet"),
             ReportLang::De => format!("{component} in {project} prüfen — noch keine veröffentlichte Fix-Version"),
+            ReportLang::Ja => format!("{project} の {component} を確認してください — まだ公開された修正バージョンがありません"),
         }
     }
     /// Honest placeholder when the fix reference is a VCS revision (Petra#9).
@@ -100,6 +145,7 @@ impl ReportLang {
         match self {
             ReportLang::En => "Fix per developer build (not yet released as a version)",
             ReportLang::De => "Fix per Entwicklerstand (noch nicht als Version veröffentlicht)",
+            ReportLang::Ja => "開発者ビルドによる修正（バージョンとして未リリース）",
         }
     }
     /// "no fix recorded" / "kein Fix erfasst".
@@ -107,20 +153,34 @@ impl ReportLang {
         match self {
             ReportLang::En => "no fix recorded",
             ReportLang::De => "kein Fix erfasst",
+            ReportLang::Ja => "修正情報が記録されていません",
         }
     }
-    /// Prefix for a released fix version: "fix 3.0.9" / "Fix 3.0.9".
+    /// Prefix for a released fix version: "fix 3.0.9" / "Fix 3.0.9" / "修正 3.0.9".
     fn fix_prefix(self) -> &'static str {
         match self {
             ReportLang::En => "fix",
             ReportLang::De => "Fix",
+            ReportLang::Ja => "修正",
+        }
+    }
+    /// Label of the fix value in the CVE block/row: "Fix:" / "修正：".
+    /// EN and DE are identical; the value itself always comes from
+    /// `fix_value_display` (same honesty rule, Petra#9) in both exports —
+    /// this is what keeps the PDF/HTML fix-version parity intact.
+    fn fix_label(self) -> &'static str {
+        match self {
+            ReportLang::Ja => "修正：",
+            _ => "Fix:",
         }
     }
     /// Empty-remediation honest state, PDF running text (Petra#3).
+    /// JA arm for completeness — the PDF itself uses `pdf_lang()` (EN for JA).
     fn empty_remediation_pdf(self) -> &'static str {
         match self {
             ReportLang::En => "No findings are recorded for this report scope, so there is nothing to remediate yet. This means missing scan data, not a verified error-free state — start a scan to fill this report.",
             ReportLang::De => "Für diesen Berichtsumfang sind keine Findings erfasst, daher gibt es noch nichts zu beheben. Das bedeutet fehlende Scan-Daten, nicht einen geprüften fehlerfreien Zustand — starte einen Scan, um diesen Bericht zu füllen.",
+            ReportLang::Ja => "このレポートの対象範囲に検出結果が記録されていないため、まだ修復すべき項目はありません。これはエラーがないことが検証された状態ではなく、スキャンデータが不足していることを意味します。スキャンを実行してこのレポートを埋めてください。",
         }
     }
     /// Empty-remediation honest state, HTML note title (Petra#3).
@@ -128,6 +188,7 @@ impl ReportLang {
         match self {
             ReportLang::En => "Nothing to remediate.",
             ReportLang::De => "Nichts zu beheben.",
+            ReportLang::Ja => "修復すべき項目はありません。",
         }
     }
     /// Empty-remediation honest state, HTML note body (Petra#3).
@@ -135,6 +196,7 @@ impl ReportLang {
         match self {
             ReportLang::En => "No findings are recorded for this report scope — this means missing scan data, not a verified error-free state. Start a scan to fill this report.",
             ReportLang::De => "Für diesen Berichtsumfang sind keine Findings erfasst — das bedeutet fehlende Scan-Daten, nicht einen geprüften fehlerfreien Zustand. Starte einen Scan, um diesen Bericht zu füllen.",
+            ReportLang::Ja => "このレポートの対象範囲に検出結果が記録されていません — エラーがないことが検証された状態ではなく、スキャンデータが不足していることを意味します。スキャンを実行してこのレポートを埋めてください。",
         }
     }
 }
@@ -293,8 +355,15 @@ fn esc(s: &str) -> String {
 
 pub fn to_html(data: &ReportData) -> String {
     let e = &data.exposure;
+    let lang = data.lang;
     let mut h = String::new();
-    h.push_str(r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>EPHEMORA TRACE report</title><style>
+    let html_lang = match lang {
+        ReportLang::En => "en",
+        ReportLang::De => "de",
+        ReportLang::Ja => "ja",
+    };
+    h.push_str(&format!("<!doctype html><html lang=\"{html_lang}\">"));
+    h.push_str(r#"<head><meta charset="utf-8"><title>EPHEMORA TRACE report</title><style>
 body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;color:#17191d;background:#f4f4f1;margin:0;line-height:1.5}
 .page{max-width:960px;margin:0 auto;padding:48px 40px;background:#fff}
 h1{font-size:28px;margin:0 0 4px;letter-spacing:-0.4px} h2{font-size:16px;margin:36px 0 10px;border-bottom:1px solid #d8d9d4;padding-bottom:6px}
@@ -307,19 +376,31 @@ table{width:100%;border-collapse:collapse;font-size:12px} th{text-align:left;fon
 </style></head><body><div class="page">"#);
 
     h.push_str(&format!(
-        "<h1>{}</h1><div class=\"meta\">EPHEMORA TRACE {} · generated {} · {}</div>",
-        esc(&data.title), data.version, esc(&data.generated_at), esc(&data.scope)
+        "<h1>{}</h1><div class=\"meta\">EPHEMORA TRACE {} · {} {} · {}</div>",
+        esc(&data.title), data.version, lang.chrome("generated", "生成"), esc(&data.generated_at), esc(&data.scope)
     ));
     h.push_str(&format!(
-        "<div class=\"kpis\"><div class=\"kpi\"><b>{}</b><span>Projects</span></div><div class=\"kpi\"><b>{}</b><span>Components recorded</span></div><div class=\"kpi\"><b>{}</b><span>Affected assets</span></div><div class=\"kpi\"><b>{}</b><span>Critical findings</span></div><div class=\"kpi\"><b>{}</b><span>Open findings</span></div><div class=\"kpi\"><b>{}</b><span>Verified remediations</span></div></div>",
-        e.projects_total, e.components_total, e.affected_assets, e.critical_findings, e.open_findings, e.verified_findings
+        "<div class=\"kpis\"><div class=\"kpi\"><b>{}</b><span>{}</span></div><div class=\"kpi\"><b>{}</b><span>{}</span></div><div class=\"kpi\"><b>{}</b><span>{}</span></div><div class=\"kpi\"><b>{}</b><span>{}</span></div><div class=\"kpi\"><b>{}</b><span>{}</span></div><div class=\"kpi\"><b>{}</b><span>{}</span></div></div>",
+        e.projects_total, lang.chrome("Projects", "プロジェクト"),
+        e.components_total, lang.chrome("Components recorded", "記録されたコンポーネント"),
+        e.affected_assets, lang.chrome("Affected assets", "影響を受けるアセット"),
+        e.critical_findings, lang.chrome("Critical findings", "重大な検出結果"),
+        e.open_findings, lang.chrome("Open findings", "未解決の検出結果"),
+        e.verified_findings, lang.chrome("Verified remediations", "検証済み修正")
     ));
-    h.push_str("<div class=\"note\"><b>Scope.</b> This report reflects only the projects, components and findings recorded in this local EPHEMORA TRACE installation. It does not claim a complete inventory of your software. Local software inventory is not automatically complete.</div>");
+    h.push_str(&format!(
+        "<div class=\"note\"><b>{}</b> {}</div>",
+        lang.chrome("Scope.", "対象範囲。"),
+        lang.chrome(
+            "This report reflects only the projects, components and findings recorded in this local EPHEMORA TRACE installation. It does not claim a complete inventory of your software. Local software inventory is not automatically complete.",
+            "このレポートは、ローカルの EPHEMORA TRACE インストールに記録されているプロジェクト、コンポーネント、検出結果のみを反映します。インストールされているソフトウェアの完全なインベントリを主張するものではありません。ローカルのソフトウェアインベントリは自動的に完全になるわけではありません。"
+        )
+    ));
 
     // Petra#3: the same "was tun wir dagegen?" block as in the PDF exposure
     // summary, so both exports of a scope carry the recommendations.
     if data.title.contains("Exposure") || data.title.contains("Full") {
-        let plan = action_plan(data);
+        let plan = action_plan(data, lang);
         if !plan.actions.is_empty() {
             h.push_str(&format!("<h2>{}</h2><ol>", esc(data.lang.actions_title())));
             for (action, detail) in &plan.actions {
@@ -335,18 +416,39 @@ table{width:100%;border-collapse:collapse;font-size:12px} th{text-align:left;fon
     }
 
     if data.title.contains("Exposure") || data.title.contains("Full") || data.title.contains("Projects") {
-        h.push_str("<h2>Projects</h2><table><tr><th>Project</th><th>Source</th><th>Components</th><th>Critical</th><th>High</th><th>Medium</th><th>Low</th><th>Open</th></tr>");
+        h.push_str(&format!(
+            "<h2>{}</h2><table><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr>",
+            lang.chrome("Projects", "プロジェクト"),
+            lang.chrome("Project", "プロジェクト"),
+            lang.chrome("Source", "ソース"),
+            lang.chrome("Components", "コンポーネント"),
+            lang.chrome("Critical", "重大"),
+            lang.chrome("High", "高"),
+            lang.chrome("Medium", "中"),
+            lang.chrome("Low", "低"),
+            lang.chrome("Open", "未解決")
+        ));
         for p in &e.projects {
             h.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>", esc(&p.name), esc(&p.source_type), p.components, p.critical, p.high, p.medium, p.low, p.open_total));
         }
         h.push_str("</table>");
     }
     if !data.findings.is_empty() {
-        h.push_str("<h2>Findings</h2><table><tr><th>Severity</th><th>Vulnerability</th><th>Project / component</th><th>Engine</th><th>Status</th><th>Fix</th><th>Verification</th></tr>");
+        h.push_str(&format!(
+            "<h2>{}</h2><table><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr>",
+            lang.chrome("Findings", "検出結果"),
+            lang.chrome("Severity", "重大度"),
+            lang.chrome("Vulnerability", "脆弱性"),
+            lang.chrome("Project / component", "プロジェクト / コンポーネント"),
+            lang.chrome("Engine", "エンジン"),
+            lang.chrome("Status", "ステータス"),
+            lang.chrome("Fix", "修正"),
+            lang.chrome("Verification", "検証")
+        ));
         for f in &data.findings {
             let ver = match (&f.verified_at, &f.verified_in_scan) {
-                (Some(at), Some(scan)) => format!("verified {} · scan {}", esc(&at.chars().take(16).collect::<String>()), esc(&scan.chars().take(18).collect::<String>())),
-                _ if f.status == "resolved" => "resolved — not verified".into(),
+                (Some(at), Some(scan)) => format!("{} {} · {} {}", lang.chrome("verified", "検証済み"), esc(&at.chars().take(16).collect::<String>()), lang.chrome("scan", "スキャン"), esc(&scan.chars().take(18).collect::<String>())),
+                _ if f.status == "resolved" => lang.chrome("resolved — not verified", "解決済み — 未検証").into(),
                 _ => "".into(),
             };
             let also: Vec<String> = f.aliases.iter().filter(|a| a.as_str() != f.vuln_id.as_str()).cloned().collect();
@@ -354,7 +456,7 @@ table{width:100%;border-collapse:collapse;font-size:12px} th{text-align:left;fon
                 "<tr><td><span class=\"badge sev-{}\">{}</span></td><td><b>{}</b>{}{}<div class=\"small\">{}</div></td><td>{}<br><span class=\"small\">{} {}</span></td><td>{}</td><td>{}</td><td>{}</td><td class=\"small\">{}</td></tr>",
                 esc(&f.severity), esc(crate::models::severity_display(&f.severity)), esc(f.cve_id.as_deref().unwrap_or(&f.vuln_id)),
                 if f.cve_id.is_some() && f.cve_id.as_deref() != Some(f.vuln_id.as_str()) { format!(" <span class=\"small\">({})</span>", esc(&f.vuln_id)) } else { String::new() },
-                if also.is_empty() { String::new() } else { format!(" <span class=\"small\">also {}</span>", esc(&also.join(", "))) },
+                if also.is_empty() { String::new() } else { format!(" <span class=\"small\">{} {}</span>", lang.chrome("also", "その他"), esc(&also.join(", "))) },
                 esc(&f.id),
                 esc(&f.project_name), esc(&f.component_name), esc(f.component_version.as_deref().unwrap_or("")), esc(&f.engine), esc(&f.status),
                 esc(&fix_display(data.lang, &f.fix_versions)), ver
@@ -363,7 +465,15 @@ table{width:100%;border-collapse:collapse;font-size:12px} th{text-align:left;fon
         h.push_str("</table>");
     }
     if !data.feed_highlights.is_empty() {
-        h.push_str("<h2>Intelligence highlights</h2><table><tr><th>Detected</th><th>Type</th><th>Severity</th><th>Vulnerability</th><th>Affects</th></tr>");
+        h.push_str(&format!(
+            "<h2>{}</h2><table><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr>",
+            lang.chrome("Intelligence highlights", "脅威情報のハイライト"),
+            lang.chrome("Detected", "検出日時"),
+            lang.chrome("Type", "種類"),
+            lang.chrome("Severity", "重大度"),
+            lang.chrome("Vulnerability", "脆弱性"),
+            lang.chrome("Affects", "影響")
+        ));
         for fi in &data.feed_highlights {
             let affects: Vec<String> = fi.affected_assets.iter().map(|a| format!("{} · {}", a.project_name, a.component.clone().unwrap_or_default())).collect();
             h.push_str(&format!(
@@ -374,7 +484,7 @@ table{width:100%;border-collapse:collapse;font-size:12px} th{text-align:left;fon
         h.push_str("</table>");
     }
     if !data.cves.is_empty() {
-        h.push_str("<h2>Vulnerability analysis</h2>");
+        h.push_str(&format!("<h2>{}</h2>", lang.chrome("Vulnerability analysis", "脆弱性分析")));
         for c in data.cves.iter().take(40) {
             let title = c.title.clone().or_else(|| c.summary.clone()).unwrap_or_default();
             let summary = c.summary.clone().unwrap_or_default();
@@ -384,14 +494,22 @@ table{width:100%;border-collapse:collapse;font-size:12px} th{text-align:left;fon
                 c.cvss31_score.map(|s| format!("CVSS {s:.1}")).unwrap_or_default(),
                 if c.kev { " · CISA KEV" } else { "" },
                 c.epss_score.map(|s| format!(" · EPSS {:.2}%", s * 100.0)).unwrap_or_default(),
-                if c.fix_versions.is_empty() { String::new() } else { format!(" · Fix: {}", esc(&fix_value_display(data.lang, &c.fix_versions))) },
-                if c.local_match { " · Affects your assets" } else { "" },
+                if c.fix_versions.is_empty() { String::new() } else { format!(" · {} {}", esc(lang.fix_label()), esc(&fix_value_display(lang, &c.fix_versions))) },
+                if c.local_match { lang.chrome(" · Affects your assets", " · アセットに影響あり") } else { ""},
                 esc(&summary.chars().take(420).collect::<String>())
             ));
             let _ = title;
         }
     }
-    h.push_str(&format!("<p class=\"small\" style=\"margin-top:40px\">Generated locally by EPHEMORA TRACE {}. Sources: NVD, CISA KEV, EPSS, OSV, GitHub Advisories, vendor references and local scanners (Syft, Grype, Trivy, OSV-Scanner). Reported by engines: {}. No data leaves this machine.</p>", data.version, engines_summary(data)));
+    if lang == ReportLang::Ja {
+        // Honest language note (roadmap): this HTML report is Japanese, the
+        // PDF edition of the same report is English (WinAnsi-only writer) —
+        // the PDF header carries the matching note.
+        h.push_str("<p class=\"small\">Report language: 日本語 (HTML). The PDF edition is English — Japanese PDF not supported (WinAnsi font); use the HTML report for Japanese.</p>");
+        h.push_str(&format!("<p class=\"small\" style=\"margin-top:40px\">EPHEMORA TRACE {} によってローカルで生成されました。情報源： NVD、CISA KEV、EPSS、OSV、GitHub Advisories、ベンダーの参考資料、ローカルスキャナー（Syft、Grype、Trivy、OSV-Scanner）。検出エンジン： {}。データがこのマシンの外に出ることはありません。</p>", data.version, engines_summary(data)));
+    } else {
+        h.push_str(&format!("<p class=\"small\" style=\"margin-top:40px\">Generated locally by EPHEMORA TRACE {}. Sources: NVD, CISA KEV, EPSS, OSV, GitHub Advisories, vendor references and local scanners (Syft, Grype, Trivy, OSV-Scanner). Reported by engines: {}. No data leaves this machine.</p>", data.version, engines_summary(data)));
+    }
     h.push_str("</div></body></html>");
     h
 }
@@ -405,6 +523,10 @@ fn engines_summary(data: &ReportData) -> String {
 /// Minimal, dependency-free PDF writer (text pages, Helvetica). Good enough
 /// for a readable, printable summary; machine-readable data belongs in JSON/CSV.
 pub fn to_pdf(data: &ReportData) -> Vec<u8> {
+    // JA→EN fallback (WinAnsi-only writer, see ReportLang::pdf_lang): all
+    // PDF prose below uses this effective language, so no Japanese glyph can
+    // leak into the PDF and degrade to '?'.
+    let lang = data.lang.pdf_lang();
     let mut lines: Vec<(u8, String)> = Vec::new(); // (font size, text)
     let push = |lines: &mut Vec<(u8, String)>, s: &str| {
         for raw in wrap(s, 96) { lines.push((9, raw)); }
@@ -412,27 +534,34 @@ pub fn to_pdf(data: &ReportData) -> Vec<u8> {
     lines.push((18, data.title.clone()));
     push(&mut lines, &format!("EPHEMORA TRACE {}  ·  generated {}", data.version, &data.generated_at[..data.generated_at.len().min(19)]));
     push(&mut lines, &format!("Scope: {}", data.scope));
+    if data.lang == ReportLang::Ja {
+        // Honest language note (roadmap "PDF bleibt EN-Fallback bei JA"):
+        // the PDF of a Japanese report is the English edition — the HTML
+        // export of the same data carries the full Japanese text and points
+        // back to this fallback in its footer.
+        push(&mut lines, "Japanese PDF not supported — English edition; use the HTML report for Japanese");
+    }
     lines.push((8, String::new()));
     let e = &data.exposure;
     push(&mut lines, &format!("Projects: {}   Components recorded: {}   Affected assets: {}   Critical: {}   High: {}   Open: {}", e.projects_total, e.components_total, e.affected_assets, e.critical_findings, e.high_findings, e.open_findings));
     push(&mut lines, &format!("Verified remediations: {}   Resolved (unverified): {}   CISA KEV findings open: {}", e.verified_findings, e.resolved_unverified, e.kev_findings));
     // Petra#4: KEV is jargon — explain it where it first appears. The KPI line
     // above always mentions KEV, so the header legend is unconditional.
-    push(&mut lines, data.lang.kev_legend());
+    push(&mut lines, lang.kev_legend());
     push(&mut lines, "Scope note: reflects only projects, components and findings recorded in this local installation. Local software inventory is not automatically complete.");
     // Petra#3: the "was tun wir dagegen?" block of the exposure summary.
-    let plan = action_plan(data);
+    let plan = action_plan(data, lang);
     if !plan.actions.is_empty() && (data.title.contains("Exposure") || data.title.contains("Full")) {
-        merge_title(&mut lines, data.lang.actions_title());
+        merge_title(&mut lines, lang.actions_title());
         for (i, (action, detail)) in plan.actions.iter().enumerate() {
             push(&mut lines, &format!("{}. {}  ({})", i + 1, action, detail));
         }
-        push(&mut lines, &data.lang.coverage_line(plan.fixable, plan.open_total));
+        push(&mut lines, &lang.coverage_line(plan.fixable, plan.open_total));
     }
     // Petra#3: an empty remediation report must not stay silent — say honestly
     // what "empty" means instead of leaving a bare header page.
     if data.title.contains("Remediation") && data.findings.is_empty() {
-        push(&mut lines, data.lang.empty_remediation_pdf());
+        push(&mut lines, lang.empty_remediation_pdf());
     }
     lines.push((7, String::new()));
 
@@ -452,7 +581,7 @@ pub fn to_pdf(data: &ReportData) -> Vec<u8> {
         merge_title(&mut lines, &format!("Findings ({})", data.findings.len()));
         for f in data.findings.iter().take(160) {
             let ver = if f.verified_at.is_some() { "verified" } else if f.status == "resolved" { "resolved, unverified" } else { f.status.as_str() };
-            push(&mut lines, &format!("[{}] {}  {} {}  ({}) — {} · {} · engine {}", f.severity.to_uppercase(), f.cve_id.as_deref().unwrap_or(&f.vuln_id), f.project_name, f.component_name, f.component_version.clone().unwrap_or_default(), ver, fix_display(data.lang, &f.fix_versions), f.engine));
+            push(&mut lines, &format!("[{}] {}  {} {}  ({}) — {} · {} · engine {}", f.severity.to_uppercase(), f.cve_id.as_deref().unwrap_or(&f.vuln_id), f.project_name, f.component_name, f.component_version.clone().unwrap_or_default(), ver, fix_display(lang, &f.fix_versions), f.engine));
         }
     }
     if !data.cves.is_empty() {
@@ -465,6 +594,15 @@ pub fn to_pdf(data: &ReportData) -> Vec<u8> {
                 if let Some(d) = &c.kev_due_date { tags.push(kev_due_text(d)); }
             }
             if let Some(ep) = c.epss_score { tags.push(format!("EPSS {:.0}%", ep * 100.0)); }
+            // Fix-version parity with the HTML CVE block (roadmap): same
+            // condition (only when fix references are recorded) and the same
+            // fix_value_display honesty rule (Petra#9) — a released version
+            // prints as such, VCS revisions never as raw hashes. Under the
+            // JA→EN fallback the label/value are EN here and JA in HTML;
+            // the version itself is identical in both exports.
+            if !c.fix_versions.is_empty() {
+                tags.push(format!("{} {}", lang.fix_label(), fix_value_display(lang, &c.fix_versions)));
+            }
             push(&mut lines, &format!("{}  [{}]  {}", c.id, tags.join(", "), trunc_text(&c.title.clone().unwrap_or_default().replace('\n', " "), 90)));
         }
     }
@@ -555,6 +693,9 @@ fn kev_due_text(due: &str) -> String {
 /// fix version makes updateable. Everything derives from stored data —
 /// findings without a released version ask for review instead of promising
 /// an update, and no number is invented.
+/// `lang` is the prose language to render in: the HTML export passes
+/// `data.lang`, the PDF export its effective `pdf_lang()` (EN for JA), so
+/// both exports of one report never mix languages inside this block.
 struct ActionPlan {
     /// (action label, detail) pairs, most urgent first.
     actions: Vec<(String, String)>,
@@ -562,7 +703,7 @@ struct ActionPlan {
     fixable: usize,
 }
 
-fn action_plan(data: &ReportData) -> ActionPlan {
+fn action_plan(data: &ReportData, lang: ReportLang) -> ActionPlan {
     let mut ranked: Vec<&Finding> = data.findings.iter().filter(|f| matches!(f.status.as_str(), "open" | "in_progress")).collect();
     let fixable = ranked.iter().filter(|f| f.fix_versions.iter().any(|v| is_version_like(v))).count();
     ranked.sort_by(|a, b| {
@@ -580,14 +721,14 @@ fn action_plan(data: &ReportData) -> ActionPlan {
         let mut detail = format!("{id} · {sev}");
         if f.kev {
             // Petra#3: the "actively exploited" hint belongs on the action.
-            detail.push_str(&format!(" · {}", data.lang.kev_active_hint()));
+            detail.push_str(&format!(" · {}", lang.kev_active_hint()));
             if let Some(d) = f.cve_id.as_deref().and_then(|cid| data.cves.iter().find(|c| c.id == cid)).and_then(|c| c.kev_due_date.as_deref()) {
                 detail.push_str(&format!(" · {}", kev_due_text(d)));
             }
         }
         let action = match f.fix_versions.iter().find(|v| is_version_like(v)) {
-            Some(v) => data.lang.action_update(&f.component_name, &f.project_name, v),
-            None => data.lang.action_review(&f.component_name, &f.project_name),
+            Some(v) => lang.action_update(&f.component_name, &f.project_name, v),
+            None => lang.action_review(&f.component_name, &f.project_name),
         };
         actions.push((action, detail));
     }
@@ -1487,11 +1628,11 @@ mod tests {
         assert!(!html.contains("c45d7c49"));
     }
 
-    /// Petra#3/#4 rest: the report prose follows the stored app language
-    /// (`ui_lang`, written by the frontend on every switch). EN and DE are
-    /// fully supported; "ja" and unknown values fall back to EN because the
-    /// PDF writer is WinAnsi-only and Japanese glyphs would degrade to '?' —
-    /// a Japanese report could not stay parity between HTML and PDF.
+    /// Petra#3/#4 rest + JA roadmap: the report prose follows the stored app
+    /// language (`ui_lang`, written by the frontend on every switch). EN, DE
+    /// and JA are supported for HTML; the PDF keeps its documented EN
+    /// fallback for JA (WinAnsi-only writer) and announces it in the header —
+    /// the JA HTML spotcheck and fallback behavior live in the tests below.
     #[test]
     fn report_language_follows_ui_lang_setting() {
         let (_dir, db) = seed();
@@ -1519,7 +1660,8 @@ mod tests {
         assert!(html.contains("Empfohlene Maßnahmen"), "DE HTML actions title missing");
         assert!(html.contains("1 von 1 offenen Funden sind mit einem Update behebbar"), "DE HTML coverage line missing");
 
-        // "ja" and unknown values → EN fallback (WinAnsi PDF cannot render JA).
+        // "ja", "fr" and unknown values → the PDF stays EN (the WinAnsi
+        // writer cannot render JA; the JA HTML export is covered below).
         for lang in ["ja", "fr", ""] {
             db.set_setting("ui_lang", &serde_json::json!(lang)).unwrap();
             let (_, bytes, _) = export(&db, "exposure", "pdf", None).unwrap();
@@ -1581,5 +1723,128 @@ mod tests {
             assert!(pdf_text.contains("CISA KEV findings open: 1"), "lang {lang}: PDF KEV KPI missing");
             assert!(html.contains("CISA KEV"), "lang {lang}: HTML must name CISA KEV");
         }
+    }
+
+    // ----- JA roadmap: Japanese HTML, documented PDF fallback, fix parity -----
+
+    /// JA-HTML-Spotcheck: with ui_lang=ja the HTML report renders the full
+    /// Japanese prose — action block, KEV hint, coverage line, fix display,
+    /// section chrome and the honest language note in the footer.
+    #[test]
+    fn html_report_japanese_spotcheck() {
+        let (_dir, db) = seed();
+        db.set_setting("ui_lang", &serde_json::json!("ja")).unwrap();
+        let (_, bytes, _) = export(&db, "exposure", "html", None).unwrap();
+        let html = String::from_utf8(bytes).unwrap();
+        assert!(html.contains("<html lang=\"ja\">"), "html lang attribute must be ja");
+        assert!(html.contains("推奨アクション"), "JA actions title missing: {html}");
+        assert!(html.contains("Report Demo Project の openssl を 3.0.9 にアップデート"), "JA action line missing: {html}");
+        assert!(html.contains("積極的に悪用されています（CISA KEV）"), "JA KEV hint missing: {html}");
+        assert!(html.contains("1 / 1 件の未解決の検出結果はアップデートで修正可能です"), "JA coverage line missing: {html}");
+        assert!(html.contains("修正 3.0.9"), "JA fix prefix missing in the findings table: {html}");
+        assert!(html.contains("修正： 3.0.9"), "JA fix label missing in the CVE block: {html}");
+        assert!(html.contains("検出結果"), "JA findings chrome missing: {html}");
+        assert!(html.contains("プロジェクト"), "JA projects chrome missing: {html}");
+        assert!(html.contains("脆弱性分析"), "JA CVE section title missing: {html}");
+        assert!(html.contains("Report language: 日本語"), "JA language note missing in the footer: {html}");
+        assert!(!html.contains("Recommended actions"), "EN actions title leaked into the JA HTML");
+        assert!(!html.contains("Empfohlene"), "DE text leaked into the JA HTML");
+    }
+
+    /// JA→PDF-Fallback: the PDF writer is WinAnsi-only, so the PDF of a
+    /// Japanese report stays English (documented fallback) and carries an
+    /// honest header note — while the HTML export of the same data is JA.
+    /// Both documents thus report their language honestly.
+    #[test]
+    fn pdf_japanese_report_falls_back_to_english_with_notice() {
+        let (_dir, db) = seed();
+        db.set_setting("ui_lang", &serde_json::json!("ja")).unwrap();
+        let (_, bytes, _) = export(&db, "exposure", "pdf", None).unwrap();
+        let text = pdf_visible_text(&bytes);
+        assert!(text.contains("Japanese PDF not supported — English edition; use the HTML report for Japanese"), "PDF language note missing: {text}");
+        assert!(text.contains("Recommended actions"), "PDF must stay EN for JA: {text}");
+        assert!(text.contains("Update openssl in Report Demo Project to 3.0.9"), "EN action line missing: {text}");
+        assert!(text.contains("1 of 1 open findings can be fixed with an update"), "EN coverage line missing: {text}");
+        assert!(!text.contains("推奨"), "Japanese glyphs must not reach the PDF text: {text}");
+        // No raw UTF-8 Japanese in the PDF bytes either (that would be
+        // mojibake, not a readable fallback).
+        assert!(!bytes.windows("推奨".len()).any(|w| w == "推奨".as_bytes()), "UTF-8 Japanese leaked into the PDF bytes");
+        // The HTML export of the same data is Japanese and notes its language.
+        let (_, html_bytes, _) = export(&db, "exposure", "html", None).unwrap();
+        let html = String::from_utf8(html_bytes).unwrap();
+        assert!(html.contains("推奨アクション"), "HTML must be JA while the PDF is EN");
+        assert!(html.contains("Report language: 日本語"), "HTML language note missing");
+        // Empty remediation report: JA HTML explains itself, EN PDF too.
+        let dir = tempfile::tempdir().unwrap();
+        let db2 = Db::open(&dir.path().join("trace.db")).unwrap();
+        db2.set_setting("ui_lang", &serde_json::json!("ja")).unwrap();
+        let (_, html, _) = export(&db2, "remediation", "html", None).unwrap();
+        let html = String::from_utf8(html).unwrap();
+        assert!(html.contains("修復すべき項目はありません。"), "JA empty-state title missing: {html}");
+        assert!(html.contains("スキャンを実行してこのレポートを埋めてください"), "JA empty-state body missing: {html}");
+        let (_, pdf, _) = export(&db2, "remediation", "pdf", None).unwrap();
+        let text = pdf_visible_text(&pdf);
+        assert!(text.contains("No findings are recorded for this report scope"), "PDF empty-state must stay EN for JA: {text}");
+        assert!(text.contains("Japanese PDF not supported"), "PDF language note missing: {text}");
+    }
+
+    /// Fix-version parity (roadmap): the PDF "Vulnerability intelligence"
+    /// section prints the same fix versions as the HTML CVE block — same
+    /// condition (only when fix references are recorded) and the same
+    /// fix_value_display honesty rule (Petra#9): a released version prints
+    /// as such, VCS revisions never as raw hashes, an empty list prints no
+    /// fix at all. Under JA the label language differs by design (HTML JA,
+    /// PDF EN fallback) — the version itself is identical in both exports.
+    #[test]
+    fn pdf_prints_same_fix_versions_as_html_cve_block() {
+        let (_dir, db) = seed();
+        // Released version: both exports print the same value.
+        let (_, html_bytes, _) = export(&db, "full", "html", None).unwrap();
+        let html = String::from_utf8(html_bytes).unwrap();
+        let (_, pdf_bytes, _) = export(&db, "full", "pdf", None).unwrap();
+        let pdf_text = pdf_visible_text(&pdf_bytes);
+        assert!(html.contains("Fix: 3.0.9"), "HTML CVE fix missing: {html}");
+        assert!(pdf_text.contains("Fix: 3.0.9"), "PDF intelligence fix missing: {pdf_text}");
+        // Hash-only references: both show the honest placeholder, no raw hash.
+        {
+            let c = db.lock();
+            c.execute(
+                "UPDATE cves SET fix_versions = '[\"c45d7c49ea75133e52ab22a8e9e13173938e36ff\"]' WHERE id = ?1",
+                params![CVE_ID],
+            )
+            .unwrap();
+        }
+        let (_, html_bytes, _) = export(&db, "full", "html", None).unwrap();
+        let html = String::from_utf8(html_bytes).unwrap();
+        let (_, pdf_bytes, _) = export(&db, "full", "pdf", None).unwrap();
+        let pdf_text = pdf_visible_text(&pdf_bytes);
+        for (format, text) in [("html", html.as_str()), ("pdf", pdf_text.as_str())] {
+            assert!(!text.contains("c45d7c49"), "{format}: raw hash leaked: {text}");
+            assert!(text.contains("Fix per developer build (not yet released as a version)"), "{format}: EN placeholder missing: {text}");
+        }
+        // Empty fix list: both exports omit the fix value entirely.
+        {
+            let c = db.lock();
+            c.execute("UPDATE cves SET fix_versions = '[]' WHERE id = ?1", params![CVE_ID]).unwrap();
+            c.execute("UPDATE findings SET fix_versions = '[]' WHERE id = ?1", params![FINDING_ID]).unwrap();
+        }
+        let (_, html_bytes, _) = export(&db, "full", "html", None).unwrap();
+        let html = String::from_utf8(html_bytes).unwrap();
+        let (_, pdf_bytes, _) = export(&db, "full", "pdf", None).unwrap();
+        let pdf_text = pdf_visible_text(&pdf_bytes);
+        assert!(!html.contains("Fix: "), "HTML must omit the fix value for an empty list: {html}");
+        assert!(!pdf_text.contains("Fix:"), "PDF must omit the fix value for an empty list: {pdf_text}");
+        assert!(html.contains("no fix recorded"), "HTML findings table must show the honest 'no fix recorded': {html}");
+        assert!(pdf_text.contains("no fix recorded"), "PDF findings row must show the honest 'no fix recorded': {pdf_text}");
+        // JA: HTML prints the Japanese label, the PDF its EN fallback label —
+        // the fix version itself is parity.
+        let (_d2, db2) = seed();
+        db2.set_setting("ui_lang", &serde_json::json!("ja")).unwrap();
+        let (_, html_bytes, _) = export(&db2, "full", "html", None).unwrap();
+        let html = String::from_utf8(html_bytes).unwrap();
+        let (_, pdf_bytes, _) = export(&db2, "full", "pdf", None).unwrap();
+        let pdf_text = pdf_visible_text(&pdf_bytes);
+        assert!(html.contains("修正： 3.0.9"), "JA HTML CVE fix missing: {html}");
+        assert!(pdf_text.contains("Fix: 3.0.9"), "JA PDF (EN fallback) CVE fix missing: {pdf_text}");
     }
 }
