@@ -201,6 +201,32 @@ export interface CheckNowResult {
   waited_ms: number;
 }
 
+/** One row of GET /audit. Finding fields are null for event types that do not
+ *  reference a finding; the UI must not render those values as "null" or "undefined". */
+export interface AuditItem {
+  ts: string;
+  action: string;
+  actor: string;
+  cve_id: string | null;
+  component: string | null;
+  version: string | null;
+  severity: string | null;
+  detail: string | null;
+  project_id: string;
+  project_name: string;
+}
+
+export interface AuditResponse {
+  items: AuditItem[];
+  total: number;
+}
+
+export interface AuditQuery {
+  project?: string;
+  limit?: number;
+  offset?: number;
+}
+
 export const api = {
   base: apiBase,
   status: () => request<Status>("GET", "/status"),
@@ -218,6 +244,9 @@ export const api = {
   tick: () => request<{ ok: boolean }>("POST", "/engine/tick"),
   /** Manual "check now": synchronous bounded check of due feed sources with the real result. */
   checkNow: () => request<CheckNowResult>("POST", "/engine/check"),
+
+  /** Chronological audit trail; `project` is the project id, `offset` is zero-based. */
+  audit: (p: AuditQuery = {}, signal?: AbortSignal) => request<AuditResponse>("GET", `/audit${qs({ project: p.project, limit: p.limit, offset: p.offset })}`, undefined, signal),
 
   feed: (p: Record<string, unknown>) => request<{ items: FeedItem[]; total: number }>("GET", `/feed${qs(p)}`),
   feedStats: () => request<FeedStats>("GET", "/feed/stats"),
