@@ -37,6 +37,39 @@ export function uneditedManifest(fix: Pick<FixResult, "updated_files" | "skipped
   return null;
 }
 
+/** One manifest pin location as the fix preview reports it (path + spec as written). */
+export interface ManifestPin { path: string; spec: string }
+
+/**
+ * Tom#5 backend follow-up: the fix preview now carries the explicit pin verdict
+ * (`manifest_pins_old_version` + `manifest_pins: {path, spec}[]`, core/src/api.rs)
+ * instead of the UI deriving it from `skipped`. Returns the pin locations to warn
+ * about when a manifest still pins the INSTALLED (old) version; null when the
+ * verdict is false, the fields are absent (older backend), or no usable pins were
+ * found — graceful by construction, nothing renders in those cases.
+ */
+export function manifestPinWarning(fix: Partial<FixResult> & {
+  manifest_pins_old_version?: boolean;
+  manifest_pins?: ManifestPin[] | null;
+}): ManifestPin[] | null {
+  if (!fix.manifest_pins_old_version) return null;
+  const pins = (fix.manifest_pins ?? []).filter(
+    (p): p is ManifestPin => !!p && typeof p.path === "string" && !!p.path.trim() && typeof p.spec === "string",
+  );
+  return pins.length ? pins : null;
+}
+
+/**
+ * Reads the stored VEX justification off the finding detail payload
+ * (`finding.ignore_justification`, string|null — shipped by the backend in
+ * parallel). Graceful: absent field (older backend), null, or non-string input
+ * yields null, so the UI simply renders no justification row in those cases.
+ */
+export function findingJustificationFrom(detail: unknown): string | null {
+  const j = (detail as { finding?: { ignore_justification?: unknown } } | null | undefined)?.finding?.ignore_justification;
+  return typeof j === "string" && j.trim() ? j.trim() : null;
+}
+
 export function FindingPage({ id }: { id: string }) {
   const { t } = useI18n();  const { toast, bump } = useStore();
   const { data, loading, error, reload, setData } = useAsync(() => api.finding(id), [id]);
@@ -45,6 +78,10 @@ export function FindingPage({ id }: { id: string }) {
   const [fixResult, setFixResult] = useState<FixResult | null>(null);
   // Tom#5: manifest not edited while lockfiles were — warn about the revert risk.
   const manifestWarn = fixResult ? uneditedManifest(fixResult) : null;
+  // Backend-explicit pin verdict: when it fires it SUPERSEDES the derived banner
+  // (more detail — path + spec per pin); older backends without the fields fall
+  // back to the derived banner unchanged.
+  const pinWarning = fixResult ? manifestPinWarning(fixResult) : null;
   const [fixBusy, setFixBusy] = useState(false);
   const [taskOpen, setTaskOpen] = useState(false);
   const [note, setNote] = useState("");
@@ -76,6 +113,10 @@ export function FindingPage({ id }: { id: string }) {
   const ignore = findingIgnoreFrom(data);
   // "Review by … · Expires …" under the reason — empty when the record carries neither date.
   const ignoreGov = ignore ? ignoreGovernanceText(t, ignore) : "";
+  // Stored VEX justification of the ignore decision (backend field shipped in
+  // parallel). Absent on older backends → no row renders, no crash, no error text.
+  const justification = findingJustificationFrom(data);
+  const justKey = justification ? justificationKey(justification) : null;
   const ev = data.evidence;
   const cve = data.cve;
   const ex = data.explanation;
@@ -317,8 +358,10 @@ export function FindingPage({ id }: { id: string }) {
                         )}
                         <div style={{ marginTop: 8 }}><CodeLine command={fixResult.command} /></div>
                         {/* Tom#5: lockfile-only fix — the manifest still pins the old
-                            version and the next `npm install` would revert the fix. */}
-                        {manifestWarn ? <div className="banner warn" role="status" style={{ marginTop: 8 }}>{t("ui2.pinWarning", { file: manifestWarn })}</div> : null}
+                            version and the next `npm install` would revert the fix.
+                            The backend-explicit pin card (path + spec list) supersedes
+                            the derived banner when it fires. */}
+                        <ManifestPinBanner pins={pinWarning} fallbackFile={manifestWarn} />
                         {fixResult.skipped?.length ? <div className="muted" style={{ fontSize: 12.5, marginTop: 8 }}><b>{t("assets.manualSteps")}</b><ul className="prose" style={{ margin: "4px 0 0", paddingLeft: 16 }}>{fixResult.skipped.map((s: string, i: number) => <li key={i}>{s}</li>)}</ul></div> : null}
                         {fixResult.manual ? <div className="muted" style={{ fontSize: 12.5, marginTop: 8 }}>{t("fd.noLockfile", { name: f.component_name })}</div> : null}
                         <div className="row gap-8 wrap" style={{ marginTop: 10 }}>
@@ -347,7 +390,7 @@ export function FindingPage({ id }: { id: string }) {
                         </div>
                         {/* Tom#5: the warning stays visible after applying — verifying
                             against a reverted manifest would be a false VERIFIED. */}
-                        {manifestWarn ? <div className="banner warn" role="status" style={{ marginTop: 8 }}>{t("ui2.pinWarning", { file: manifestWarn })}</div> : null}
+                        <ManifestPinBanner pins={pinWarning} fallbackFile={manifestWarn} />
                         <div className="muted" style={{ fontSize: 12.5, marginTop: 8 }}>{t("fd.verifyExplains")}</div>
                       </div>
                     )}
@@ -481,6 +524,15 @@ export function FindingPage({ id }: { id: string }) {
                     {ignore.reason ? <div style={{ wordBreak: "break-word" }}>{ignore.reason}</div> : <div className="faint">{t("find.ignore.noReason")}</div>}
                     {ignoreGov ? <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>{ignoreGov}</div> : null}
                   </dd>
+                </>
+              ) : null}
+              {/* Stored VEX justification of the ignore decision (justif.* group,
+                  CycloneDX 1.5 enum). Renders only when the backend delivered the
+                  field — absent on older backends, no row, no crash. */}
+              {justification ? (
+                <>
+                  <dt>{t("justif.label")}</dt>
+                  <dd>{justKey ? t(justKey) : justification}</dd>
                 </>
               ) : null}
               {f.resolved_at ? <><dt>{t("fd.kResolved")}</dt><dd title={absTime(f.resolved_at)}>{relativeTime(f.resolved_at)}</dd></> : null}
@@ -644,6 +696,30 @@ function AskAi({ id }: { id: string }) {
       ) : null}
     </Collapsible>
   );
+}
+
+/**
+ * Fix-preview warning card for manifests that still pin the OLD version: the next
+ * `npm install`/`cargo build` would silently revert the upgrade. Shows the explicit
+ * backend pin verdict (path + spec per pin location) when present; otherwise falls
+ * back to the UI-derived single-file banner (Tom#5). Renders nothing at all when
+ * neither applies — graceful for older backends and pin-free fixes.
+ */
+function ManifestPinBanner({ pins, fallbackFile }: { pins: ManifestPin[] | null; fallbackFile: string | null }) {
+  const { t } = useI18n();
+  if (pins) {
+    return (
+      <div className="banner warn" role="status" style={{ marginTop: 8 }}>
+        <div style={{ fontWeight: 600 }}>{t("pin.warningTitle")}</div>
+        <div style={{ fontSize: 12.5, marginTop: 2 }}>{t("pin.warningBody")}</div>
+        <ul className="prose" style={{ margin: "4px 0 0", paddingLeft: 16 }}>
+          {pins.map((p) => <li key={p.path} className="mono" style={{ fontSize: 11.5, wordBreak: "break-all" }}>{p.path} · {p.spec}</li>)}
+        </ul>
+      </div>
+    );
+  }
+  if (fallbackFile) return <div className="banner warn" role="status" style={{ marginTop: 8 }}>{t("ui2.pinWarning", { file: fallbackFile })}</div>;
+  return null;
 }
 
 function EvidenceCard({ ev, f }: { ev: VerificationEvidence; f: Finding }) {

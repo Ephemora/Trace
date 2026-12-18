@@ -178,3 +178,23 @@ export function scanProgressLabel(t: (k: MessageKey, vars?: Record<string, strin
   const d = detail?.trim() ?? "";
   return [s, d ? scanStepDetailLabel(t, d) : ""].filter(Boolean).join(": ");
 }
+
+// ── UI flows: gate-aware interval label on the project LIST cards ──────────
+
+/**
+ * Sandra#1 follow-up for the project-list cards: the "every {x}" interval label of
+ * an enabled schedule promises runs the engine only starts while the global
+ * `auto_scans` gate is on. With a confirmed-OFF gate the label appends the paused
+ * note (gate.intervalEveryPaused, same vocabulary as scheduleDisplay); with the
+ * gate on OR not loaded yet the plain label stays — no claim either way while the
+ * gate state is unknown. Pure: the card only formats the interval and picks the
+ * label variant (caller hides the line entirely when no schedule is enabled).
+ */
+export function intervalEveryLabel(
+  t: (k: MessageKey, vars?: Record<string, string | number>) => string,
+  intervalMinutes: number,
+  autoScansOn: boolean | null | undefined,
+): string {
+  const x = intervalMinutes >= 60 ? `${Math.round(intervalMinutes / 60)}h` : `${intervalMinutes}m`;
+  return autoScansOn === false ? t("gate.intervalEveryPaused", { x }) : t("assets.every", { x });
+}

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { setCurrentLang, translate, type MessageKey } from "./i18n";
-import { degradedEngines, engineStatusLabel, isDegradedRunStatus, okRunGaps, runChipTooltip, runStatusLabel, runStatusTone, scheduleDisplay, scanProgressLabel, scanStepDetailLabel, triggerLabel } from "./scanStatus";
+import { degradedEngines, engineStatusLabel, intervalEveryLabel, isDegradedRunStatus, okRunGaps, runChipTooltip, runStatusLabel, runStatusTone, scheduleDisplay, scanProgressLabel, scanStepDetailLabel, triggerLabel } from "./scanStatus";
 import type { ScanRun } from "./types";
 
 // Live translator (en is the default language in the test env). A missing key would come
@@ -223,6 +223,52 @@ describe("scanStepDetailLabel / scanProgressLabel (K13: raw backend step strings
     try {
       expect(translate("gate.schedulePaused")).toBe("Zeitplan pausiert — automatische Rescans sind global deaktiviert");
       expect(scanStepDetailLabel(t, "correlating findings with components")).toBe("Findings werden mit Komponenten korreliert");
+    } finally {
+      setCurrentLang("en");
+    }
+  });
+});
+
+describe("intervalEveryLabel (gate-aware interval on the project LIST cards)", () => {
+  it("gate confirmed off → the label appends the paused note (global setting)", () => {
+    expect(intervalEveryLabel(t, 60, false)).toBe("every 1h · paused (global setting)");
+    expect(intervalEveryLabel(t, 30, false)).toBe("every 30m · paused (global setting)");
+    expect(intervalEveryLabel(t, 1440, false)).toBe("every 24h · paused (global setting)");
+  });
+
+  it("gate on → the plain interval label stays", () => {
+    expect(intervalEveryLabel(t, 60, true)).toBe("every 1h");
+    expect(intervalEveryLabel(t, 30, true)).toBe("every 30m");
+  });
+
+  it("gate not loaded yet → plain label, no claim either way", () => {
+    expect(intervalEveryLabel(t, 60, null)).toBe("every 1h");
+    expect(intervalEveryLabel(t, 60, undefined)).toBe("every 1h");
+  });
+
+  it("interval formatting: <60 minutes stays in minutes, ≥60 rounds to hours", () => {
+    expect(intervalEveryLabel(t, 10080, true)).toBe("every 168h"); // one week rounds to hours, as on the card today
+    expect(intervalEveryLabel(t, 90, true)).toBe("every 2h"); // Math.round(90/60)
+  });
+
+  it("the paused label exists in every dictionary (en/de/ja symmetry via the Dict type)", () => {
+    expect(translate("gate.intervalEveryPaused", { x: "1h" })).toBe("every 1h · paused (global setting)");
+    setCurrentLang("de");
+    try {
+      expect(intervalEveryLabel(t, 60, false)).toBe("alle 1h · pausiert (globale Einstellung)");
+    } finally {
+      setCurrentLang("en");
+    }
+    setCurrentLang("ja");
+    try {
+      expect(intervalEveryLabel(t, 60, false)).toBe("1hごと · 一時停止中（グローバル設定）");
+      expect(translate("pin.warningTitle")).toBe("マニフェストが旧バージョンをピン留めしています");
+    } finally {
+      setCurrentLang("en");
+    }
+    setCurrentLang("de");
+    try {
+      expect(translate("pin.warningTitle")).toBe("Manifest pinnt noch die alte Version");
     } finally {
       setCurrentLang("en");
     }

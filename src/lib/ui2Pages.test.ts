@@ -11,7 +11,8 @@ import type { FixResult } from "./types";
 vi.mock("../pages/GraphView", () => ({ GraphView: () => null }));
 
 import { pathSubmitError } from "../pages/Assets";
-import { uneditedManifest } from "../pages/Finding";
+import { findingJustificationFrom, manifestPinWarning, uneditedManifest } from "../pages/Finding";
+import { justificationKey } from "./ignoreGovernance";
 
 // Live translator (en is the default language in the test env). A missing key
 // would come back as the key string itself, so these assertions also prove the
@@ -62,5 +63,68 @@ describe("uneditedManifest (Tom#5)", () => {
 
   it("never mistakes a containment skip (full path) for a bare manifest name", () => {
     expect(uneditedManifest(fix(["/proj/package-lock.json"], ["/proj/package.json: outside the project folder — skipped"]))).toBeNull();
+  });
+});
+
+describe("manifestPinWarning (backend-explicit pin verdict in the fix preview)", () => {
+  const pins = [{ path: "/proj/package.json", spec: "1.2.3" }, { path: "/proj/Cargo.toml", spec: "=0.9.1" }];
+
+  it("returns the pin locations when the verdict says the old version is still pinned", () => {
+    expect(manifestPinWarning({ manifest_pins_old_version: true, manifest_pins: pins })).toEqual(pins);
+  });
+
+  it("stays silent when the verdict is false (no manifest pins the old version)", () => {
+    expect(manifestPinWarning({ manifest_pins_old_version: false, manifest_pins: pins })).toBeNull();
+    expect(manifestPinWarning({ manifest_pins_old_version: false, manifest_pins: [] })).toBeNull();
+  });
+
+  it("stays silent when the fields are absent — older backend, graceful by construction", () => {
+    expect(manifestPinWarning({})).toBeNull();
+    expect(manifestPinWarning({ manifest_pins: pins })).toBeNull(); // verdict missing
+    expect(manifestPinWarning({ manifest_pins_old_version: true })).toBeNull(); // pins missing
+    expect(manifestPinWarning({ manifest_pins_old_version: true, manifest_pins: null })).toBeNull();
+    expect(manifestPinWarning({ manifest_pins_old_version: true, manifest_pins: [] })).toBeNull();
+  });
+
+  it("drops malformed pin entries instead of rendering them", () => {
+    const messy = [
+      { path: "/proj/package.json", spec: "1.2.3" },
+      { path: "", spec: "1.2.3" }, // empty path
+      { path: "/proj/x.json", spec: 42 }, // non-string spec
+      null,
+    ] as unknown as { path: string; spec: string }[];
+    expect(manifestPinWarning({ manifest_pins_old_version: true, manifest_pins: messy })).toEqual([{ path: "/proj/package.json", spec: "1.2.3" }]);
+  });
+
+  it("the warning card keys exist in the English dictionary (live translator returns the key itself when missing)", () => {
+    expect(translate("pin.warningTitle")).toBe("Manifest still pins the old version");
+    expect(translate("pin.warningBody")).toContain("npm install");
+  });
+});
+
+describe("findingJustificationFrom (stored VEX justification on the finding detail)", () => {
+  it("reads the justification when the backend delivered it", () => {
+    expect(findingJustificationFrom({ finding: { ignore_justification: "code_not_present" } })).toBe("code_not_present");
+    expect(findingJustificationFrom({ finding: { ignore_justification: "  protected_at_runtime  " } })).toBe("protected_at_runtime"); // trimmed
+  });
+
+  it("stays silent when the field is absent — older backend, no crash, no error text", () => {
+    expect(findingJustificationFrom(undefined)).toBeNull();
+    expect(findingJustificationFrom(null)).toBeNull();
+    expect(findingJustificationFrom({})).toBeNull();
+    expect(findingJustificationFrom({ finding: {} })).toBeNull();
+  });
+
+  it("stays silent for null, non-string, or blank values", () => {
+    expect(findingJustificationFrom({ finding: { ignore_justification: null } })).toBeNull();
+    expect(findingJustificationFrom({ finding: { ignore_justification: 42 } })).toBeNull();
+    expect(findingJustificationFrom({ finding: { ignore_justification: "   " } })).toBeNull();
+  });
+
+  it("known enum values map to the justif.* label group (CycloneDX 1.5)", () => {
+    const key = justificationKey("code_not_reachable");
+    expect(key).toBe("justif.code_not_reachable");
+    expect(translate(key!)).toBe("Code not reachable");
+    expect(justificationKey("not_a_cyclonedx_value")).toBeNull(); // unknown → raw value renders instead
   });
 });
