@@ -159,9 +159,17 @@ pub fn update_finding(db: &Db, id: &str, patch: &FindingPatch) -> Result<Finding
             if status != &existing.status {
                 match status.as_str() {
                     "open" => {
-                        // reopen: allowed from in_progress or resolved
+                        // reopen: allowed from any tracked state; the event label
+                        // follows the previous status (B12): only resolved/verified
+                        // was ever closed, so only those are a real reopen. Coming
+                        // from ignored this is an un-ignore; otherwise the status was
+                        // merely set back to open (e.g. in_progress → open).
                         tx.execute("UPDATE findings SET status = 'open', resolved_at = NULL, resolved_in_scan = NULL, status_changed_at = ?2 WHERE id = ?1", params![id, ts])?;
-                        log_event(tx, id, "reopened", "Reopened by user", "user")?;
+                        match existing.status.as_str() {
+                            "resolved" | "verified" => log_event(tx, id, "reopened", "Reopened by user", "user")?,
+                            "ignored" => log_event(tx, id, "unignored", "Un-ignored by user (tracking resumed)", "user")?,
+                            _ => log_event(tx, id, "status", "Status set to open", "user")?,
+                        }
                     }
                     "in_progress" => {
                         tx.execute("UPDATE findings SET status = 'in_progress', status_changed_at = ?2 WHERE id = ?1", params![id, ts])?;
@@ -391,6 +399,45 @@ mod tests {
         let f = get_finding(&db, "f1").unwrap().unwrap();
         assert_eq!(f.priority, "none");
         assert_eq!(f.status, "open");
+    }
+
+    /// B12: "Reopened by user" is only truthful when the finding was closed
+    /// before (resolved/verified). open → in_progress → open must read
+    /// "Status set to open", and coming from ignored the trail must say
+    /// "Un-ignored by user" — never a reopen that never happened.
+    #[test]
+    fn reopen_label_follows_previous_status() {
+        let db = Db::open_in_memory().unwrap();
+        let ts = crate::db::now();
+        {
+            let c = db.lock();
+            c.execute("INSERT INTO projects (id, name, kind, source_type, created_at, updated_at) VALUES ('p1','P','repo','local',?1,?1)", params![ts]).unwrap();
+            c.execute("INSERT INTO components (id, project_id, name, version, ecosystem, created_at, updated_at) VALUES ('c1','p1','lodash','4.17.20','npm',?1,?1)", params![ts]).unwrap();
+            // one finding per previous status (distinct vuln_ids: UNIQUE per project+component+vuln+engine)
+            for (id, vuln, status) in [("f_wip", "CVE-2024-0001", "in_progress"), ("f_res", "CVE-2024-0002", "resolved"), ("f_ver", "CVE-2024-0003", "verified"), ("f_ign", "CVE-2024-0004", "ignored")] {
+                c.execute("INSERT INTO findings (id, project_id, component_id, vuln_id, engine, status, first_seen, last_seen, status_changed_at) VALUES (?1,'p1','c1',?2,'test',?3,?4,?4,?4)", params![id, vuln, status, ts]).unwrap();
+            }
+        }
+        let events = |db: &Db, fid: &str| -> Vec<(String, String)> {
+            let c = db.lock();
+            let mut stmt = c.prepare("SELECT action, detail FROM finding_events WHERE finding_id = ?1 ORDER BY id").unwrap();
+            stmt.query_map(params![fid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+
+        // B12: open → in_progress → open is not a reopen
+        update_finding(&db, "f_wip", &FindingPatch { status: Some("open".into()), ..Default::default() }).unwrap();
+        assert_eq!(events(&db, "f_wip"), vec![("status".to_string(), "Status set to open".to_string())], "in_progress → open must not say 'Reopened by user'");
+
+        // real reopens (previous status was closed) keep their label
+        for fid in ["f_res", "f_ver"] {
+            update_finding(&db, fid, &FindingPatch { status: Some("open".into()), ..Default::default() }).unwrap();
+            assert_eq!(events(&db, fid), vec![("reopened".to_string(), "Reopened by user".to_string())], "{fid}: resolved/verified → open stays a reopen");
+        }
+
+        // un-ignore gets its own truthful label
+        update_finding(&db, "f_ign", &FindingPatch { status: Some("open".into()), ..Default::default() }).unwrap();
+        assert_eq!(events(&db, "f_ign"), vec![("unignored".to_string(), "Un-ignored by user (tracking resumed)".to_string())]);
+        assert_eq!(get_finding(&db, "f_ign").unwrap().unwrap().status, "open");
     }
 
     /// The findings serializer (list /api/findings AND detail

@@ -497,6 +497,98 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
+    /// S17 + P2.17: POST /api/projects/{id}/ignore must become part of the
+    /// audit trail — one `ignored` event per matched finding with reason,
+    /// vuln_id and (when set) the governance dates — and must store
+    /// review_by/expires_at on the ignored_vulns row. Malformed or
+    /// non-future dates are 400s that leave nothing behind.
+    #[tokio::test]
+    async fn project_ignore_writes_audit_event_and_governance_dates() {
+        let st = test_state(None);
+        let fid = seed_finding(&st.db);
+        let pid = crate::findings::get_finding(&st.db, &fid).unwrap().unwrap().project_id;
+        let ignore = |vuln_body: String| {
+            let app = router(st.clone());
+            let uri = format!("/api/projects/{pid}/ignore");
+            async move {
+                app.oneshot(
+                    HttpRequest::builder().method("POST").uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(vuln_body)).unwrap(),
+                ).await.unwrap()
+            }
+        };
+        let event_count = |st: &AppState| -> i64 {
+            let c = st.db.lock();
+            c.query_row("SELECT COUNT(*) FROM finding_events WHERE finding_id = ?1", rusqlite::params![fid], |r| r.get(0)).unwrap()
+        };
+
+        // valid ignore with reason + governance dates → 200 and one event
+        let future = (chrono::Utc::now() + chrono::Duration::days(30)).format("%Y-%m-%d").to_string();
+        let res = ignore(format!(r#"{{"vuln_id":"GHSA-route-test-1","reason":"not reachable in this deployment","review_by":"2026-01-31","expires_at":"{future}"}}"#)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(body["ignored"], 1, "the seeded finding matches by vuln_id");
+        {
+            let c = st.db.lock();
+            let (status, review_by, expires_at): (String, Option<String>, Option<String>) = c.query_row(
+                "SELECT f.status, v.review_by, v.expires_at FROM findings f JOIN ignored_vulns v ON v.project_id = f.project_id AND v.vuln_id = f.vuln_id WHERE f.id = ?1",
+                rusqlite::params![fid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+            assert_eq!(status, "ignored");
+            assert_eq!(review_by.as_deref(), Some("2026-01-31"), "review_by stored on the ignored_vulns row");
+            assert_eq!(expires_at.as_deref(), Some(future.as_str()), "expires_at stored on the ignored_vulns row");
+            let (action, detail): (String, String) = c.query_row(
+                "SELECT action, detail FROM finding_events WHERE finding_id = ?1 ORDER BY id",
+                rusqlite::params![fid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert_eq!(action, "ignored", "S17: the ignore decision lands in the finding's event log");
+            for needle in ["GHSA-route-test-1", "not reachable in this deployment", "review by 2026-01-31", &format!("expires {future}")] {
+                assert!(detail.contains(needle), "event detail must mention {needle:?} — got: {detail}");
+            }
+        }
+
+        // re-ignore the same advisory without governance: a fresh event is
+        // appended and the row is replaced (omitted fields are cleared)
+        let res = ignore(r#"{"vuln_id":"GHSA-route-test-1","reason":""}"#.into()).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(event_count(&st), 2, "each ignore call appends one event per matched finding");
+        {
+            let c = st.db.lock();
+            let (action, detail): (String, String) = c.query_row(
+                "SELECT action, detail FROM finding_events WHERE finding_id = ?1 ORDER BY id DESC LIMIT 1",
+                rusqlite::params![fid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert_eq!(action, "ignored");
+            assert!(detail.contains("no reason recorded"), "empty reason is recorded as such: {detail}");
+            assert!(!detail.contains("review by") && !detail.contains("expires"), "unset governance fields stay out of the detail");
+            let review_by: Option<String> = c.query_row("SELECT review_by FROM ignored_vulns WHERE vuln_id = 'GHSA-route-test-1'", [], |r| r.get(0)).unwrap();
+            assert_eq!(review_by, None, "re-ignore without governance fields clears them");
+        }
+
+        // ignoring via the CVE id matches the finding through cve_id and lands an event too
+        let res = ignore(r#"{"vuln_id":"CVE-2026-31337","reason":"duplicate of the GHSA entry"}"#.into()).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(event_count(&st), 3, "cve_id match appends an event as well");
+        let rows_before: i64 = { let c = st.db.lock(); c.query_row("SELECT COUNT(*) FROM ignored_vulns", [], |r| r.get(0)).unwrap() };
+        assert_eq!(rows_before, 2, "each distinct advisory id gets its own ignored_vulns row");
+
+        // 400 contract: malformed ISO dates and a non-future expiry
+        for bad_body in [
+            r#"{"vuln_id":"GHSA-route-test-1","expires_at":"2026-13-01"}"#,
+            r#"{"vuln_id":"GHSA-route-test-1","expires_at":"not-a-date"}"#,
+            r#"{"vuln_id":"GHSA-route-test-1","expires_at":"2020-01-01"}"#, // past → 400
+            r#"{"vuln_id":"GHSA-route-test-1","review_by":"31.01.2026"}"#,
+        ] {
+            let before = event_count(&st);
+            let res = ignore(bad_body.into()).await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad_body}");
+            let msg = body_json(res).await["error"].as_str().unwrap_or_default().to_string();
+            assert!(msg.contains("ISO date") || msg.contains("future"), "clear error text, got: {msg}");
+            assert_eq!(event_count(&st), before, "a rejected ignore must not write an event");
+        }
+        // a rejected ignore must not touch the ignored_vulns rows either
+        let rows_after: i64 = { let c = st.db.lock(); c.query_row("SELECT COUNT(*) FROM ignored_vulns", [], |r| r.get(0)).unwrap() };
+        assert_eq!(rows_after, rows_before, "rejected ignores leave ignored_vulns untouched");
+    }
+
     /// WP4: PATCH /api/projects/{id} accepts exclude patterns, stores them
     /// normalized, caps the list and rejects invalid input with a 400.
     #[tokio::test]
@@ -1680,13 +1772,60 @@ async fn project_verification(State(st): State<AppState>, Path(id): Path<String>
 }
 
 #[derive(Deserialize)]
-struct IgnoreBody { vuln_id: String, reason: Option<String> }
+struct IgnoreBody {
+    vuln_id: String,
+    reason: Option<String>,
+    /// P2.17 governance: optional review date, plain ISO date (YYYY-MM-DD).
+    #[serde(default)]
+    review_by: Option<String>,
+    /// P2.17 governance: optional expiry date, ISO date, must be in the future.
+    #[serde(default)]
+    expires_at: Option<String>,
+}
+
+/// Validate one governance date of the ignore body: exactly `YYYY-MM-DD` and a
+/// real calendar date. `expires_at` must additionally lie in the future —
+/// an expiry in the past would be dead on arrival.
+fn validate_ignore_date(value: &str, field: &str, require_future: bool) -> Result<(), ApiError> {
+    let bad = |msg: String| ApiError(StatusCode::BAD_REQUEST, msg);
+    if value.len() != 10 || value.as_bytes()[4] != b'-' || value.as_bytes()[7] != b'-' {
+        return Err(bad(format!("{field} must be an ISO date (YYYY-MM-DD), got {value:?}")));
+    }
+    let date = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .map_err(|_| bad(format!("{field} must be an ISO date (YYYY-MM-DD), got {value:?}")))?;
+    if require_future && date <= chrono::Utc::now().date_naive() {
+        return Err(bad(format!("{field} must be a date in the future, got {value}")));
+    }
+    Ok(())
+}
+
 async fn project_ignore(State(st): State<AppState>, Path(id): Path<String>, Json(b): Json<IgnoreBody>) -> ApiResult {
     // 404 (not a 500 from a FK violation) when the project does not exist.
     if crate::projects::get_project(&st.db, &id)?.is_none() { return Err(ApiError(StatusCode::NOT_FOUND, "project not found".into())); }
-    let c = st.db.lock();
-    c.execute("INSERT OR REPLACE INTO ignored_vulns (project_id, vuln_id, reason, created_at) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![id, b.vuln_id, b.reason, crate::db::now()])?;
-    let n = c.execute("UPDATE findings SET status = 'ignored', status_changed_at = ?3 WHERE project_id = ?1 AND (vuln_id = ?2 OR cve_id = ?2)", rusqlite::params![id, b.vuln_id, crate::db::now()])?;
+    // P2.17: governance dates are validated before anything is written — a
+    // rejected ignore must leave ignored_vulns, findings and the event log untouched.
+    if let Some(v) = &b.review_by { validate_ignore_date(v, "review_by", false)?; }
+    if let Some(v) = &b.expires_at { validate_ignore_date(v, "expires_at", true)?; }
+    // S17: the ignore decision becomes part of the finding's audit trail — one
+    // `ignored` event per matched finding, with the reason (and the governance
+    // dates when set). Everything runs in one transaction so the ignored_vulns
+    // row, the finding statuses and the events cannot end up half-applied.
+    let n = st.db.tx(|tx| {
+        tx.execute("INSERT OR REPLACE INTO ignored_vulns (project_id, vuln_id, reason, created_at, review_by, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![id, b.vuln_id, b.reason, crate::db::now(), b.review_by, b.expires_at])?;
+        let mut stmt = tx.prepare("SELECT id FROM findings WHERE project_id = ?1 AND (vuln_id = ?2 OR cve_id = ?2)")?;
+        let ids: Vec<String> = stmt.query_map(rusqlite::params![id, b.vuln_id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        let n = tx.execute("UPDATE findings SET status = 'ignored', status_changed_at = ?3 WHERE project_id = ?1 AND (vuln_id = ?2 OR cve_id = ?2)", rusqlite::params![id, b.vuln_id, crate::db::now()])?;
+        let reason = b.reason.as_deref().map(str::trim).filter(|r| !r.is_empty()).unwrap_or("no reason recorded");
+        let mut detail = format!("Ignored by user (vuln_id: {}; reason: {})", b.vuln_id, reason);
+        if let Some(rb) = &b.review_by { detail.push_str(&format!("; review by {rb}")); }
+        if let Some(ea) = &b.expires_at { detail.push_str(&format!("; expires {ea}")); }
+        for fid in &ids {
+            crate::findings::log_event(tx, fid, "ignored", &detail, "user")?;
+        }
+        Ok(n)
+    })?;
     ok(json!({"ignored": n}))
 }
 

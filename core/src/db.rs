@@ -244,6 +244,8 @@ CREATE TABLE IF NOT EXISTS ignored_vulns (
   vuln_id TEXT NOT NULL,
   reason TEXT,
   created_at TEXT NOT NULL,
+  review_by TEXT,
+  expires_at TEXT,
   PRIMARY KEY (project_id, vuln_id)
 );
 
@@ -413,6 +415,19 @@ fn migrate(c: &Connection) {
         if let Err(e) = c.execute("ALTER TABLE projects ADD COLUMN exclude_patterns TEXT NOT NULL DEFAULT '[]'", []) {
             if !e.to_string().contains("duplicate column name") {
                 let _ = c.execute("INSERT INTO engine_log (ts, level, message) VALUES (?1, ?2, ?3)", params![now(), "error", &format!("migration projects.exclude_patterns column failed: {e}")]);
+            }
+        }
+    }
+    // P2.17: ignore governance — optional review/expiry dates on the ignore
+    // decision (per project+vuln). Nullable TEXT, no default: NULL means "not
+    // set". Expiry is stored and surfaced for review only — there is no
+    // auto-un-ignore at expiry (enforcement is explicitly out of scope).
+    for (table, column) in [("ignored_vulns", "review_by"), ("ignored_vulns", "expires_at")] {
+        if !has_column(table, column) {
+            if let Err(e) = c.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"), []) {
+                if !e.to_string().contains("duplicate column name") {
+                    let _ = c.execute("INSERT INTO engine_log (ts, level, message) VALUES (?1, ?2, ?3)", params![now(), "error", &format!("migration ignored_vulns.{column} column failed: {e}")]);
+                }
             }
         }
     }
@@ -1061,6 +1076,50 @@ mod tests {
         let db2 = Db::open(&path).unwrap();
         let c2 = db2.lock();
         let count: i64 = c2.query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1, "migration must not duplicate or lose rows");
+    }
+
+    /// P2.17: an ignored_vulns table from before the governance columns must
+    /// migrate forward in place: existing rows keep every value, the new
+    /// columns start out NULL (not set), and reopening is a no-op.
+    #[test]
+    fn ignored_vulns_governance_columns_migrate_legacy_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE projects (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'repo',
+                    source_type TEXT NOT NULL DEFAULT 'local', source_uri TEXT, local_path TEXT,
+                    description TEXT, tags TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 CREATE TABLE ignored_vulns (
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    vuln_id TEXT NOT NULL,
+                    reason TEXT,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (project_id, vuln_id));
+                 INSERT INTO projects VALUES ('p1', 'Legacy', 'repo', 'local', NULL, NULL, NULL, '[]', '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z');
+                 INSERT INTO ignored_vulns VALUES ('p1', 'RUSTSEC-2026-0543', 'not network-exposed', '2024-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        {
+            let c = db.lock();
+            let (reason, review_by, expires_at): (String, Option<String>, Option<String>) = c.query_row(
+                "SELECT reason, review_by, expires_at FROM ignored_vulns WHERE project_id = 'p1' AND vuln_id = 'RUSTSEC-2026-0543'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).unwrap();
+            assert_eq!(reason, "not network-exposed", "legacy ignore row intact");
+            assert_eq!((review_by.as_deref(), expires_at.as_deref()), (None, None), "governance columns start empty");
+        }
+        // opening the same file again is a no-op (idempotent migration)
+        let db2 = Db::open(&path).unwrap();
+        let c2 = db2.lock();
+        let count: i64 = c2.query_row("SELECT COUNT(*) FROM ignored_vulns", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 1, "migration must not duplicate or lose rows");
     }
 
