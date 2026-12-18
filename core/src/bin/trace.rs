@@ -664,7 +664,9 @@ fn print_feed_post(item: &FeedItem, cve: Option<&Cve>, explain: Option<&exposure
             }
         }
         if !c.affected_products.is_empty() {
-            let prods: Vec<String> = c.affected_products.iter().take(5).map(|p| format!("{} {} ({})", p.vendor, p.product, trunc(&p.versions, 40))).collect();
+            // F9-Muster: vendor == product advisories print once (e.g. "Vite"
+            // instead of "Vite Vite") — same display dedupe as `vuln show`.
+            let prods: Vec<String> = c.affected_products.iter().take(5).map(|p| format!("{} ({})", product_display(&p.vendor, &p.product), trunc(&p.versions, 40))).collect();
             let _ = writeln!(o, "\n  Affected products  {}", prods.join(" · "));
         }
         let mut meta: Vec<String> = Vec::new();
@@ -908,6 +910,12 @@ async fn run(cli: Cli) -> Result<()> {
                     if created { println!("Created project {} ({})", p.name, p.id); }
                     else { println!("Found existing project {} ({})", p.name, p.id); }
                     if scan {
+                        // F8-Klasse: announce the scan start on STDERR before
+                        // it runs (same pattern as `project scan`), so the
+                        // user sees that something is happening. stderr keeps
+                        // stdout machine-readable.
+                        let engines = scanners::capability_report(&db).iter().filter(|t| t.available && t.enabled).count() + 1;
+                        eprintln!("Scanning {} with {} engines…", p.name, engines);
                         let engine = Engine::new(Arc::new(db))?;
                         let run = engine.run_scan_now(&p.id, "cli", None).await?;
                         warn_degraded_scan(&run);
@@ -927,6 +935,10 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("Created project {} ({})", p.name, p.id);
                 if !p.exclude_patterns.is_empty() { println!("Exclude patterns (next scans only):"); for pat in &p.exclude_patterns { println!("  - {pat}"); } }
                 if scan {
+                    // F8-Klasse: announce the scan start on STDERR before it
+                    // runs (same pattern as `project scan`).
+                    let engines = scanners::capability_report(&db).iter().filter(|t| t.available && t.enabled).count() + 1;
+                    eprintln!("Scanning {} with {} engines…", p.name, engines);
                     let engine = Engine::new(Arc::new(db))?;
                     let run = engine.run_scan_now(&p.id, "cli", None).await?;
                     warn_degraded_scan(&run);
@@ -1086,6 +1098,10 @@ async fn run(cli: Cli) -> Result<()> {
         },
         Cmd::Component(c) => match c {
             ComponentCmd::List { project, q, outdated, vulnerable, limit, json } => {
+                // --project resolves id, unique id prefix or exact project
+                // name; an unresolvable value fails (exit 1) instead of
+                // silently listing 0 components (same rule as finding list).
+                let project = project.as_deref().map(|p| resolve_project_arg(&db, p)).transpose()?;
                 let (items, total) = projects::list_components(&db, project.as_deref(), q.as_deref(), None, vulnerable, outdated, 1, limit)?;
                 if json { println!("{}", serde_json::to_string_pretty(&serde_json::json!({"items": items, "total": total}))?); } else {
                     for c in &items {
