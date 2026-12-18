@@ -85,7 +85,7 @@ trace component list [--project ID] [--q TEXT] [--outdated] [--vulnerable] [--li
 trace component fix <ID> [--version V] [--apply]
 ```
 
-`component fix` picks the smallest recorded fix version that is a real upgrade over the installed version — it never proposes a downgrade; `--version` overrides explicitly. Without `--apply` it previews which lockfiles would change; with `--apply` it edits supported lockfiles in the project's local folder (npm, PyPI, Cargo.lock, go.mod, composer.lock, NuGet, Gemfile.lock, Maven) and prints the manual command when no lockfile can be edited. Run `trace finding verify <id>` (or `trace project scan <project>` / a UI **Rescan now**) afterwards.
+`component fix` picks the smallest single upgrade that satisfies **every** open finding on the component — the highest of each finding's smallest applicable fix version (a plain minimum over all recorded fix branches would pick a stale branch and leave newer advisories open). It never proposes a downgrade; `--version` overrides explicitly. Without `--apply` it previews which lockfiles would change — only lockfiles that actually pin the component — and prints manual hints only for the component's own ecosystem; with `--apply` it edits supported lockfiles in the project's local folder (npm, PyPI, Cargo.lock, go.mod, composer.lock, NuGet, Gemfile.lock, Maven) and prints the manual command when no lockfile can be edited. Run `trace finding verify <id>` (or `trace project scan <project>` / a UI **Rescan now**) afterwards.
 
 ## Findings & remediation
 
