@@ -9,7 +9,7 @@
 **Local-first vulnerability intelligence for developers.**  
 **Discover. Correlate. Remediate. Verify.**
 
-Local-first · Multi-engine · Live CVE Feed · Verified Remediation
+Local-first · Multi-engine · Live CVE Feed · Verified Remediation · CRA-ready
 
 [![CI](https://github.com/Ephemora/Trace/actions/workflows/ci.yml/badge.svg)](https://github.com/Ephemora/Trace/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Ephemora/Trace)](https://github.com/Ephemora/Trace/releases/latest)
@@ -25,7 +25,7 @@ No mandatory account. No source-code upload by default. Source-available under F
 EPHEMORA TRACE is a Tauri 2 desktop application (Rust engine + React/TypeScript interface) with a built-in CLI and a loopback HTTP API. Everything is stored in one SQLite database on your machine. No account, no cloud, no telemetry — the only network traffic is the vulnerability intelligence you enable: the public feeds, the registries checked for newer versions and the vulnerability databases the optional scanners download.
 
 - **What it is** — a local-first desktop app, CLI and loopback HTTP API that follows public vulnerability sources, correlates them with the components you ship, and verifies fixes with a rescan.
-- **Who it's for** — developers and small security/engineering teams that want an auditable, account-free view of their exposure on their own machine.
+- **Who it's for** — developers and small security/engineering teams that want an auditable, account-free view of their exposure on their own machine — including the SBOM, VEX and vulnerability-documentation artefacts the EU Cyber Resilience Act expects.
 - **What it is not** — not a hosted service, dashboard or autonomous fixer: it has no cloud backend, no telemetry, and never scans or edits your files unless you start it.
 
 ## Why EPHEMORA TRACE?
@@ -35,6 +35,20 @@ EPHEMORA TRACE is a Tauri 2 desktop application (Rust engine + React/TypeScript 
 - **Your machine, your data.** No account, no cloud, no telemetry: one SQLite file you own, an API that binds to `127.0.0.1` only.
 - **Multi-engine, one picture.** Optional `syft`, `grype`, `trivy` and `osv-scanner` plus a built-in engine — results are deduplicated into one finding per component × vulnerability.
 - **Scriptable end to end.** The same engine behind the UI is exposed via CLI, a loopback HTTP API with SSE and a read-only MCP server.
+
+## Built for the EU Cyber Resilience Act (CRA)
+
+The CRA (Regulation (EU) 2024/2847) makes SBOMs and documented vulnerability handling a legal obligation for manufacturers of products with digital elements: full application starts **11 December 2027**, and the reporting duties for actively exploited vulnerabilities apply since **September 2026** — so the SBOM and remediation documentation work starts now. EPHEMORA TRACE is **CRA-ready tooling**: it produces and maintains exactly those artefacts, locally, in machine-readable form.
+
+| CRA expectation (Annex I) | What EPHEMORA TRACE does |
+| --- | --- |
+| SBOM in a commonly used, machine-readable format | CycloneDX 1.5 and SPDX exports per project and per scan, including component licenses where known |
+| Document relevant vulnerabilities | Correlated findings per component × vulnerability with evidence, severity, EPSS/KEV context and plain-language explanations |
+| Disposition with justification (VEX) | CycloneDX 1.5 VEX export with honest analysis states (`exploitable` / `in_triage` / `resolved`), ignore reasons as `analysis.detail` |
+| Remediate and document the fix | Previewed lockfile fixes, rescan-**verified** fixes with before/after evidence, scan-to-scan diff (`scan-diff`) |
+| Auditability of the vulnerability process | Finding event log with actor origin (`cli`/`api`) and a SHA-256 tamper-evident hash chain (`GET /audit-verify`); reports as HTML, PDF, JSON, CSV |
+
+**Honest limits.** The CRA obliges the *manufacturer* — no tool "complies" on your behalf, and nothing here is a certification. EPHEMORA TRACE produces and organizes the evidence; the compliance assessment, the coordinated-vulnerability-disclosure policy and the CE / technical-documentation process remain yours. And because everything stays in one SQLite file on your machine, exporting an artefact is a deliberate act, not a side effect.
 
 ## Demo
 
