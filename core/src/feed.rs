@@ -401,8 +401,15 @@ fn query_where(q: &FeedQuery) -> (String, Vec<crate::db::SqlVal>) {
     }
     if let Some(s) = q.q.as_ref().filter(|s| !s.trim().is_empty()) {
         let like = format!("%{}%", s.trim());
-        w.push("(f.title LIKE ? OR f.summary LIKE ? OR f.technical_details LIKE ? OR f.cve_id LIKE ? OR f.other_id LIKE ? OR f.affected_products LIKE ?)".into());
-        for _ in 0..6 { args.push(crate::db::SqlVal::S(like.clone())); }
+        // Ravi#10 backend: the free-text search also matches package and
+        // component names. The feed item ↔ affected packages link is cleanly
+        // queryable two ways: the local findings→components join (the CVE was
+        // found on a local component) and the CVE catalogue's
+        // `affected_products` (CVE→affected packages).
+        w.push("(f.title LIKE ? OR f.summary LIKE ? OR f.technical_details LIKE ? OR f.cve_id LIKE ? OR f.other_id LIKE ? OR f.affected_products LIKE ?\
+                OR EXISTS (SELECT 1 FROM findings fd JOIN components cp ON cp.id = fd.component_id WHERE (fd.cve_id = f.cve_id OR fd.vuln_id = f.cve_id OR fd.vuln_id = f.other_id) AND cp.name LIKE ?)\
+                OR EXISTS (SELECT 1 FROM cves cv WHERE cv.id = f.cve_id AND cv.affected_products LIKE ?))".into());
+        for _ in 0..8 { args.push(crate::db::SqlVal::S(like.clone())); }
     }
     if q.unread == Some(true) { w.push("f.read_at IS NULL".into()); }
     if q.affected_only == Some(true) { w.push("(SELECT COUNT(*) FROM findings fd WHERE (fd.cve_id = f.cve_id OR fd.vuln_id = f.cve_id OR fd.vuln_id = f.other_id) AND fd.status != 'ignored') > 0".into()); }
@@ -776,6 +783,44 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].event_type, "advisory");
         let _ = all;
+    }
+
+    /// Ravi#10 backend: the free-text `q` search also matches package and
+    /// component names — the feed item ↔ affected packages link is cleanly
+    /// queryable two ways: the local findings→components join (the CVE was
+    /// found on a local component) and the CVE catalogue's `affected_products`
+    /// (CVE→affected packages).
+    #[test]
+    fn feed_q_search_matches_package_and_component_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let ts = now();
+        {
+            let c = db.lock();
+            // local asset: component "lodash" with a finding for CVE-2026-7001
+            c.execute("INSERT INTO projects (id, name, created_at, updated_at) VALUES ('p1', 'Demo', ?1, ?1)", params![ts]).unwrap();
+            c.execute("INSERT INTO components (id, project_id, name, version, created_at, updated_at) VALUES ('c1', 'p1', 'lodash', '4.17.20', ?1, ?1)", params![ts]).unwrap();
+            c.execute("INSERT INTO findings (id, project_id, component_id, vuln_id, cve_id, engine, severity, status, first_seen, last_seen, status_changed_at) VALUES ('f1', 'p1', 'c1', 'CVE-2026-7001', 'CVE-2026-7001', 'osv', 'high', 'open', ?1, ?1, ?1)", params![ts]).unwrap();
+            // catalogue: CVE-2026-7002 lists lodash among its affected products
+            c.execute("INSERT INTO cves (id, affected_products, created_at, updated_at) VALUES ('CVE-2026-7002', '[\"lodash\"]', ?1, ?1)", params![ts]).unwrap();
+        }
+        let mk = |cve: &str, title: &str| NewFeedItem {
+            event_type: "new_cve".into(), source: "NVD".into(), source_id: format!("{cve}:1"), cve_id: Some(cve.into()),
+            title: title.into(), summary: "unrelated summary".into(), ..Default::default()
+        };
+        ingest_batch(&db, &[mk("CVE-2026-7001", "Advisory alpha"), mk("CVE-2026-7002", "Advisory beta")], "unknown").unwrap();
+        let q = |s: &str| FeedQuery { q: Some(s.into()), ..Default::default() };
+        // "lodash" matches both items: one via the local component link, one
+        // via the catalogue's affected products — neither title nor the
+        // item's own affected_products mention it
+        let (items, total) = list_feed(&db, &q("lodash")).unwrap();
+        assert_eq!(total, 2, "both CVEs affect lodash: {items:?}");
+        // a package name nothing links to matches nothing
+        let (_, total) = list_feed(&db, &q("nonexistent-package-xyz")).unwrap();
+        assert_eq!(total, 0);
+        // CVE id search still works as before
+        let (_, total) = list_feed(&db, &q("CVE-2026-7001")).unwrap();
+        assert_eq!(total, 1);
     }
 
     /// UI source IDs must filter on the display names the writers store in

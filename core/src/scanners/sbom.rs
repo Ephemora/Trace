@@ -337,21 +337,27 @@ pub fn export_spdx(project: &Project, components: &[Component]) -> Value {
 /// `affects[].ref` resolves to real identities instead of internal ids.
 ///
 /// Conformance notes: `analysis.state`/`ratings.severity` stay inside the
-/// CycloneDX enums, an empty `justification` is never emitted (the ignore
-/// reason goes to `analysis.detail`, the only honest place — a CycloneDX
-/// justification enum cannot be derived from free-text reasons), and absent
+/// CycloneDX enums, an empty `justification` is never emitted (a CycloneDX
+/// justification enum cannot be derived from free-text reasons — it is only
+/// emitted when the ignore decision explicitly carries one, validated against
+/// the CycloneDX 1.5 enumeration at the API boundary, see Diana#7), and absent
 /// fields are omitted rather than emitted empty. The remediation state EPHEMORA
 /// TRACE tracks beyond the spec (raw status, engine, verification) stays
 /// available as `ephemora:*` properties.
 /// The ignore governance of one advisory (its `ignored_vulns` row) as the
 /// VEX export consumes it (F5): the reason backs a `not_affected` claim, the
 /// review/expiry dates ride along as `ephemora:review-by` / `ephemora:expires`
-/// properties. All fields nullable — NULL means "not set".
+/// properties, and the optional structured `justification` (Diana#7) is
+/// exported as `analysis.justification` and justifies `not_affected` like a
+/// reason does. All fields nullable — NULL means "not set".
 #[derive(Debug, Clone, Default)]
 pub struct VexIgnore {
     pub reason: Option<String>,
     pub review_by: Option<String>,
     pub expires_at: Option<String>,
+    /// Diana#7: optional CycloneDX `analysis.justification` enum value
+    /// (validated against the CycloneDX 1.5 enumeration at the API boundary).
+    pub justification: Option<String>,
 }
 
 impl From<String> for VexIgnore {
@@ -389,21 +395,30 @@ where
             .or_else(|| governance.get(&f.vuln_id));
         let reason = ignore.and_then(|g| g.reason.as_deref()).map(str::trim).filter(|s| !s.is_empty());
         let detail = reason.or_else(|| f.notes.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+        // Diana#7: the structured CycloneDX justification (when the ignore
+        // decision explicitly carries one) justifies `not_affected` just like
+        // a reason does. Without any detail AND without a justification an
+        // ignore stays in_triage — unchanged behaviour (F5).
+        let justification = ignore.and_then(|g| g.justification.as_deref()).map(str::trim).filter(|s| !s.is_empty());
         // Same status→state mapping as export_cyclonedx: an unverified
         // "resolved" must not claim `resolved` to external consumers.
-        // F5: an ignored finding WITHOUT any detail (no reason and no notes)
-        // must not claim `not_affected` either — nothing is being asserted
-        // without a reason, so it stays `in_triage`.
+        // F5: an ignored finding WITHOUT any detail (no reason, no notes) and
+        // without a justification must not claim `not_affected` either —
+        // nothing is being asserted without a reason.
         let state = match f.status.as_str() {
             "resolved" if f.verified_at.is_some() => "resolved",
             "resolved" => "in_triage",
-            "ignored" if detail.is_none() => "in_triage",
+            "ignored" if detail.is_none() && justification.is_none() => "in_triage",
             "ignored" => "not_affected",
             "in_progress" => "in_triage",
             _ => "exploitable",
         };
         let mut analysis = serde_json::json!({ "state": state });
         if let Some(d) = detail { analysis["detail"] = Value::String(d.to_string()); }
+        // a justification is only meaningful on a not_affected claim
+        if state == "not_affected" {
+            if let Some(j) = justification { analysis["justification"] = Value::String(j.to_string()); }
+        }
         let mut v = serde_json::json!({
             "id": f.canonical_id(),
             "source": {"name": f.engine},
@@ -716,6 +731,7 @@ mod tests {
             reason: Some("not network-exposed".into()),
             review_by: Some("2027-01-31".into()),
             expires_at: Some("2027-06-30".into()),
+            ..Default::default()
         });
         let doc = export_vex(&vex_project(), &comps, &findings, &gov);
         let by_id = |id: &str| doc["vulnerabilities"].as_array().unwrap().iter().find(|v| v["id"] == id).unwrap().clone();
@@ -731,6 +747,32 @@ mod tests {
         assert!(bare["analysis"].get("detail").is_none(), "nothing invented when no reason/notes exist");
         let bare_props = bare["properties"].as_array().unwrap();
         assert!(!bare_props.iter().any(|p| p["name"].as_str().unwrap_or("").starts_with("ephemora:review") || p["name"].as_str().unwrap_or("") == "ephemora:expires"), "no governance properties without dates: {bare_props:?}");
+    }
+
+    /// Diana#7: a structured CycloneDX justification on the ignore decision is
+    /// exported as `analysis.justification` and justifies `not_affected` even
+    /// without a free-text reason; without it the behaviour is exactly as
+    /// merged (an ignore without reason AND without justification stays
+    /// in_triage, no justification key is ever invented).
+    #[test]
+    fn vex_export_carries_justification_when_present() {
+        let comps = vec![vex_comp("c1", "vite", "5.4.21", None)];
+        let findings = vec![
+            vex_finding("f1", "c1", "GHSA-j1", Some("CVE-2026-77"), "ignored"),
+            vex_finding("f2", "c1", "GHSA-j2", None, "ignored"),
+        ];
+        let mut gov = std::collections::HashMap::new();
+        gov.insert("CVE-2026-77".to_string(), VexIgnore { justification: Some("code_not_present".into()), ..Default::default() });
+        gov.insert("GHSA-j2".to_string(), VexIgnore::default()); // no detail at all
+        let doc = export_vex(&vex_project(), &comps, &findings, &gov);
+        let by_id = |id: &str| doc["vulnerabilities"].as_array().unwrap().iter().find(|v| v["id"] == id).unwrap().clone();
+        let j1 = by_id("CVE-2026-77");
+        assert_eq!(j1["analysis"]["state"], "not_affected");
+        assert_eq!(j1["analysis"]["justification"], "code_not_present");
+        assert!(j1["analysis"].get("detail").is_none(), "no free-text reason was given");
+        let j2 = by_id("GHSA-j2");
+        assert_eq!(j2["analysis"]["state"], "in_triage", "an ignore without reason AND without justification stays in_triage (unchanged behaviour)");
+        assert!(j2["analysis"].get("justification").is_none(), "no justification key without a justification");
     }
 
     /// Optional vulnerability enrichment: fix versions become the
