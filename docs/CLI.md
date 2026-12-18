@@ -31,12 +31,12 @@ The list commands print a header line and a one-line legend under the table, so 
 | `project list` | ID, TYPE, COMPS, CRIT, HIGH, OPEN, NAME | `comps` = components · `crit`/`high` = open findings with that severity · `open` = all open findings |
 | `finding list` | SEV, STATUS, CVE/ADVISORY, PROJECT · COMPONENT, ID | STATUS tags: `OPEN` = open, `WIP` = in progress, `RES` = resolved, `VERIFIED` = confirmed by a rescan, `IGN` = ignored · `ID` = short finding id (a unique prefix works for every finding subcommand) |
 | `project history` | STARTED, STATUS, TRIGGER, PROJECT, COMPS, NEW, RESOLVED, VERIFIED, MS | `NEW`/`RESOLVED`/`VERIFIED` = finding changes made by that scan · `MS` = scan duration |
-| `feed sources` | SOURCE, EVERY, LAST RUN, STATE | `entries stored` = feed entries currently kept locally from this source (all syncs, after retention) — not the per-run fetch count `feed sync` reports |
+| `feed sources` | SOURCE, EVERY, LAST RUN, STATE | `items stored` = feed entries currently kept locally from this source (all syncs, after retention) — not the per-run fetch count `feed sync` reports |
 
 ## Live feed
 
 ```bash
-trace feed sources                       # sources, interval, last run, state — "entries stored" = locally kept feed entries, not the per-run fetch count
+trace feed sources                       # sources, interval, last run, state — "items stored" = locally kept feed entries, not the per-run fetch count
 trace feed sync [SOURCE]                 # sync one source now (or all): nvd, cisa_kev, epss, osv, github_advisories, nvd_keyword, exploit_intel, patch_updates — an unknown source fails with exit 1
 trace feed list [--kind K] [--severity S[,S…]] [--source S] [--product P] [--since 24h|7d|30d|90d|ISO] [--unread] [--affected] [--q TEXT] [--limit N] [--json]
 trace feed show <ID> [--post] [--json]   # one entry with X-post text

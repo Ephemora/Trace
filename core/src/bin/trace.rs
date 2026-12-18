@@ -619,7 +619,7 @@ const PROJECT_HISTORY_LEGEND: &str = "legend: NEW/RESOLVED/VERIFIED = finding ch
 /// Legend line under `feed sources` — what the stored-entries number really
 /// measures (P3): everything kept locally from this source across all syncs
 /// after retention, NOT the per-run fetch count `feed sync` reports.
-const FEED_SOURCES_LEGEND: &str = "legend: entries stored = feed entries currently kept locally from this source (all syncs, after retention) — not the per-run fetch count `feed sync` reports; epss/cisa_kev mostly enrich the local CVE store and insert only new events";
+const FEED_SOURCES_LEGEND: &str = "legend: items stored = feed entries currently kept locally from this source (all syncs, after retention) — not the per-run fetch count `feed sync` reports; epss/cisa_kev mostly enrich the local CVE store and insert only new events";
 
 /// Note printed after the scan engine table when manifests were skipped.
 const SKIPPED_MANIFEST_NOTE: &str = "  note: \"skipped\" = manifest not inventoried — reason in the engine details above (typically no pinned versions: a manifest whose lockfile is missing, e.g. package.json without package-lock.json, or a file that failed to parse)";
@@ -828,7 +828,7 @@ async fn run(cli: Cli) -> Result<()> {
                 // of a bare "items" that reads like the sync count.
                 println!("{:<18} {:>6} {:<16}  {}", "SOURCE", "EVERY", "LAST RUN", "STATE");
                 for s in engine::list_sources(&db)? {
-                    let st = if !s.enabled { "off".into() } else if let Some(e) = &s.last_error { format!("error: {}", trunc(e, 70)) } else { format!("ok · {} entries stored", s.items_total) };
+                    let st = if !s.enabled { "off".into() } else if let Some(e) = &s.last_error { format!("error: {}", trunc(e, 70)) } else { format!("ok · {} items stored", s.items_total) };
                     println!("{:<18} {:>5}m  {:<16}  {}", s.id, s.interval_minutes, s.last_run_at.as_deref().map(|x| &x[..x.len().min(16)]).unwrap_or("never"), st);
                 }
                 println!("{FEED_SOURCES_LEGEND}");
@@ -1862,7 +1862,7 @@ mod cli_output_tests {
     fn table_legends_exist_and_explain_their_columns() {
         assert!(PROJECT_LIST_LEGEND.contains("comps") && PROJECT_LIST_LEGEND.contains("crit") && PROJECT_LIST_LEGEND.contains("open"));
         assert!(PROJECT_HISTORY_LEGEND.contains("NEW") && PROJECT_HISTORY_LEGEND.contains("MS"));
-        assert!(FEED_SOURCES_LEGEND.contains("entries stored") && FEED_SOURCES_LEGEND.contains("not the per-run fetch count"));
+        assert!(FEED_SOURCES_LEGEND.contains("items stored") && FEED_SOURCES_LEGEND.contains("not the per-run fetch count"));
     }
 
     #[test]
