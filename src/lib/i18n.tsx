@@ -1489,6 +1489,11 @@ const en = {
   "justif.protected_at_runtime": "Protected at runtime",
   "justif.protected_at_perimeter": "Protected at perimeter",
   "justif.protected_by_mitigating_control": "Protected by a mitigating control",
+
+  /* ---- UI flows: manifest pin warning (pin.*) + gate-aware card interval (gate.*) ---- */
+  "pin.warningTitle": "Manifest still pins the old version",
+  "pin.warningBody": "The next `npm install` / `cargo build` would revert this upgrade. Raise the version at these pin locations:",
+  "gate.intervalEveryPaused": "every {x} · paused (global setting)",
 } as const;
 
 /** Every key of the English dictionary is a valid message key. */
@@ -2939,6 +2944,11 @@ const de: Dict = {
   "justif.protected_at_runtime": "Zur Laufzeit geschützt",
   "justif.protected_at_perimeter": "Am Perimeter geschützt",
   "justif.protected_by_mitigating_control": "Durch mitigierende Kontrolle geschützt",
+
+  /* ---- UI-Flows: Manifest-Pin-Warnung (pin.*) + gate-bewusstes Karten-Intervall (gate.*) ---- */
+  "pin.warningTitle": "Manifest pinnt noch die alte Version",
+  "pin.warningBody": "Das nächste `npm install` / `cargo build` würde dieses Upgrade revertieren. Version an diesen Pin-Stellen heben:",
+  "gate.intervalEveryPaused": "alle {x} · pausiert (globale Einstellung)",
 };
 
 /**
@@ -4406,6 +4416,11 @@ const ja: Dict = {
   "justif.protected_at_runtime": "実行時に保護",
   "justif.protected_at_perimeter": "境界で保護",
   "justif.protected_by_mitigating_control": "緩和策により保護",
+
+  /* ---- UI flows: マニフェスト・ピン警告 (pin.*) + ゲート対応のカード間隔 (gate.*) ---- */
+  "pin.warningTitle": "マニフェストが旧バージョンをピン留めしています",
+  "pin.warningBody": "次回の `npm install` / `cargo build` でこのアップグレードが元に戻ります。以下のピン留め箇所でバージョンを上げてください:",
+  "gate.intervalEveryPaused": "{x}ごと · 一時停止中（グローバル設定）",
 };
 
 const DICTS: Record<Lang, Dict> = { en, de, ja };

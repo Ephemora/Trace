@@ -7,7 +7,7 @@ import { useI18n, type MessageKey } from "../lib/i18n";
 import { navigate, useQueryState } from "../lib/router";
 // P3.24: scan-run status vocabulary + the status-chip tooltip live in ./scanStatus
 // (moved out of this file so vitest can test them without the page's component tree).
-import { engineStatusLabel, runChipTooltip, runStatusLabel, runStatusTone, scheduleDisplay, scanProgressLabel, triggerLabel } from "../lib/scanStatus";
+import { engineStatusLabel, intervalEveryLabel, runChipTooltip, runStatusLabel, runStatusTone, scheduleDisplay, scanProgressLabel, triggerLabel } from "../lib/scanStatus";
 import { useAsync, useStore } from "../lib/store";
 import type { Component, Finding, Project, ScanRun } from "../lib/types";
 import { Button, Chip, CodeLine, ConfirmDialog, EcoChip, Empty, ErrorState, Modal, PageHead, PageLoading, Score, SectionHead, Segmented, SeverityBadge, Skeleton, StatusPill, Switch, Tabs } from "../components/ui";
@@ -33,6 +33,10 @@ export function AssetsPage() {
   const scanned = (projects ?? []).some((p) => p.last_scan_status);
   const statusSignature = (projects ?? []).map((p) => p.last_scan_status ?? "").join("|");
   const { data: runs } = useAsync(async () => (scanned ? api.scans() : null), [scanned, statusSignature], { tick: false });
+  // UI flows: the list cards' interval label is gate-aware (intervalEveryLabel in
+  // scanStatus.ts) — fetch the global auto_scans gate once per list mount, so a
+  // confirmed-off gate appends the "paused (global setting)" note to "every {x}".
+  const { data: autoScansOn } = useAsync(() => api.autoScansGate(), [], { tick: false });
   // Rows arrive newest-first (core/src/api.rs scans): the first row seen per project is its latest run.
   const lastRunOf = useMemo(() => {
     const m = new Map<string, ScanRun>();
@@ -54,7 +58,7 @@ export function AssetsPage() {
         </div>
       ) : (
         <div className="proj-grid">
-          {projects!.map((p) => <ProjectCard key={p.id} p={p} run={lastRunOf.get(p.id)} />)}
+          {projects!.map((p) => <ProjectCard key={p.id} p={p} run={lastRunOf.get(p.id)} autoScansOn={autoScansOn} />)}
           <button className="add-card" onClick={() => setAddOpen(true)}><span className="ac-ic"><Plus size={16} /></span>{t("assets.addAnother")}</button>
         </div>
       )}
@@ -64,7 +68,7 @@ export function AssetsPage() {
   );
 }
 
-function ProjectCard({ p, run }: { p: Project; run?: ScanRun | null }) {
+function ProjectCard({ p, run, autoScansOn }: { p: Project; run?: ScanRun | null; autoScansOn?: boolean | null }) {
   const { t } = useI18n();
   // B3-UI: open_findings includes "unknown"-severity findings (e.g. RUSTSEC without
   // scores) that the four named buckets miss — derive them so the card total matches
@@ -111,7 +115,10 @@ function ProjectCard({ p, run }: { p: Project; run?: ScanRun | null }) {
       </div>
       <div className="row gap-8 faint" style={{ fontSize: 12 }}>
         <span>{t("assets.lastScan", { t: relativeTime(p.last_scan_at) })}</span>
-        {p.schedule?.enabled ? <span className="row gap-4"><CalendarClock size={12} />{t("assets.every", { x: p.schedule.interval_minutes >= 60 ? `${Math.round(p.schedule.interval_minutes / 60)}h` : `${p.schedule.interval_minutes}m` })}</span> : null}
+        {/* UI flows: gate-aware interval label — with the global auto_scans gate
+            confirmed off, the label appends "paused (global setting)" instead of
+            promising runs the engine would never start (intervalEveryLabel). */}
+        {p.schedule?.enabled ? <span className="row gap-4"><CalendarClock size={12} />{intervalEveryLabel(t, p.schedule.interval_minutes, autoScansOn)}</span> : null}
         {p.tags.map((tag) => <Chip key={tag} outline>{tag}</Chip>)}
       </div>
     </button>
