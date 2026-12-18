@@ -20,6 +20,9 @@ pub struct NewProject {
     pub local_path: Option<String>,
     pub description: Option<String>,
     pub tags: Vec<String>,
+    /// Optional scan exclude patterns (WP4); normalized and validated via
+    /// `crate::exclude::normalize_exclude_patterns` before they are stored.
+    pub exclude_patterns: Vec<String>,
 }
 
 pub fn detect_kind(source_type: &str) -> &'static str {
@@ -80,10 +83,13 @@ pub fn create_project(db: &Db, req: &NewProject) -> Result<Project> {
     }
     let id = new_id();
     let ts = now();
+    // Exclude patterns are normalized/validated once at the boundary so every
+    // consumer (walkers, Syft translation, UI) sees the same canonical list.
+    let exclude_patterns = crate::exclude::normalize_exclude_patterns(&req.exclude_patterns).map_err(|e| anyhow!(e))?;
     let c = db.lock();
     c.execute(
-        "INSERT INTO projects (id, name, kind, source_type, source_uri, local_path, description, tags, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)",
-        params![id, name, detect_kind(&source_type), source_type, req.source_uri, req.local_path, req.description, to_json(&req.tags), ts],
+        "INSERT INTO projects (id, name, kind, source_type, source_uri, local_path, description, tags, exclude_patterns, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)",
+        params![id, name, detect_kind(&source_type), source_type, req.source_uri, req.local_path, req.description, to_json(&req.tags), to_json(&exclude_patterns), ts],
     )?;
     // Every project gets a default schedule row (disabled) so "scan automatically" is a toggle away.
     c.execute("INSERT OR IGNORE INTO scan_schedules (project_id, enabled, interval_minutes) VALUES (?1, 0, 60)", params![id])?;
@@ -91,11 +97,15 @@ pub fn create_project(db: &Db, req: &NewProject) -> Result<Project> {
     get_project(db, &id)?.ok_or_else(|| anyhow!("project not found after insert"))
 }
 
-pub fn update_project(db: &Db, id: &str, name: Option<&str>, description: Option<&str>, local_path: Option<&str>, source_uri: Option<&str>, tags: Option<Vec<String>>) -> Result<()> {
+/// Update a project. `None` leaves a field unchanged; for the list-valued
+/// fields `Some(vec![])` clears them. `exclude_patterns` must already be
+/// normalized (callers go through `crate::exclude::normalize_exclude_patterns`
+/// so API/CLI share the same validation and errors).
+pub fn update_project(db: &Db, id: &str, name: Option<&str>, description: Option<&str>, local_path: Option<&str>, source_uri: Option<&str>, tags: Option<Vec<String>>, exclude_patterns: Option<Vec<String>>) -> Result<()> {
     let c = db.lock();
     let n = c.execute(
-        "UPDATE projects SET name = COALESCE(?2, name), description = COALESCE(?3, description), local_path = COALESCE(?4, local_path), source_uri = COALESCE(?5, source_uri), tags = COALESCE(?6, tags), updated_at = ?7 WHERE id = ?1",
-        params![id, name, description, local_path, source_uri, tags.map(|t| to_json(&t)), now()],
+        "UPDATE projects SET name = COALESCE(?2, name), description = COALESCE(?3, description), local_path = COALESCE(?4, local_path), source_uri = COALESCE(?5, source_uri), tags = COALESCE(?6, tags), exclude_patterns = COALESCE(?7, exclude_patterns), updated_at = ?8 WHERE id = ?1",
+        params![id, name, description, local_path, source_uri, tags.map(|t| to_json(&t)), exclude_patterns.map(|t| to_json(&t)), now()],
     )?;
     if n == 0 { return Err(anyhow!("project {id} not found")); }
     Ok(())
@@ -136,7 +146,8 @@ pub fn list_projects_conn(c: &rusqlite::Connection, r#where: &str, args: impl ru
                 0,
                 (SELECT started_at FROM scan_runs r WHERE r.project_id = p.id ORDER BY started_at DESC LIMIT 1),
                 (SELECT status FROM scan_runs r WHERE r.project_id = p.id ORDER BY started_at DESC LIMIT 1),
-                IFNULL(s.enabled, 0), IFNULL(s.interval_minutes, 60), s.next_run_at
+                IFNULL(s.enabled, 0), IFNULL(s.interval_minutes, 60), s.next_run_at,
+                p.exclude_patterns
          FROM projects p LEFT JOIN scan_schedules s ON s.project_id = p.id WHERE {where} ORDER BY p.name COLLATE NOCASE"
     );
     let mut stmt = c.prepare(&sql)?;
@@ -150,6 +161,7 @@ pub fn list_projects_conn(c: &rusqlite::Connection, r#where: &str, args: impl ru
                 medium_findings: r.get(14)?, low_findings: r.get(15)?, resolved_findings: r.get(16)?,
                 outdated_components: 0, last_scan_at: r.get::<_, Option<String>>(18)?, last_scan_status: r.get::<_, Option<String>>(19)?,
                 schedule: Some(ScanSchedule { enabled: enabled != 0, interval_minutes: r.get(21)?, next_run_at: r.get(22)? }),
+                exclude_patterns: json_vec::<String>(Some(r.get::<_, String>(23)?)),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -213,6 +225,16 @@ pub fn count_components(c: &Connection, project_id: &str) -> Result<i64> {
 /// Replace the inventory of a project (components + edges + SBOM) atomically.
 /// Components keep their ids when identity (purl or name+version) is unchanged,
 /// so findings stay attached across scans.
+///
+/// WP4 (exclude patterns): the inventory is *replaced* per scan, so components
+/// that live under a path the project now excludes are absent from `comps` and
+/// are removed here together with the findings attached to them (the findings
+/// table cascades on component delete) — they leave the open set with their
+/// component. Components that also exist outside the excluded paths keep their
+/// ids and findings; the reconciler (`crate::scan::reconcile_findings`) then
+/// decides kept/resolved/reopened from what the engines still report. Setting
+/// or removing patterns therefore changes the inventory exactly on the next
+/// rescan, deterministically in both directions.
 pub fn store_inventory(db: &Db, project_id: &str, sbom_text: Option<&str>, comps: &[Component], edges: &[(String, String)], generated_by: Option<&str>) -> Result<(usize, usize)> {
     db.tx(|tx| {
         let ts = now();
@@ -555,6 +577,34 @@ mod tests {
         let project = create_project(&db, &req).unwrap();
         assert_eq!(project.source_type, "local");
         assert_eq!(project.kind, "repo");
+    }
+
+    /// WP4: exclude patterns round-trip through create and update; the stored
+    /// list is the normalized one (trimmed, deduped, capped).
+    #[test]
+    fn exclude_patterns_persist_normalized_through_create_and_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("trace.db")).unwrap();
+        let raw: Vec<String> = ["  examples ", "", "examples/", "DIST"].iter().map(|s| s.to_string()).collect();
+        let p = create_project(&db, &NewProject { name: "scoped".into(), exclude_patterns: raw, ..Default::default() }).unwrap();
+        let stored = get_project(&db, &p.id).unwrap().unwrap();
+        assert_eq!(stored.exclude_patterns, vec!["examples".to_string(), "DIST".to_string()], "create normalizes (dedupe, trim, empty dropped)");
+        // update: None keeps, Some replaces (and normalizes again is the caller's duty — API/CLI normalize)
+        update_project(&db, &p.id, None, None, None, None, None, Some(vec!["dist".into(), "target".into()])).unwrap();
+        let stored = get_project(&db, &p.id).unwrap().unwrap();
+        assert_eq!(stored.exclude_patterns, vec!["dist".to_string(), "target".to_string()]);
+        // Some(vec![]) clears
+        update_project(&db, &p.id, None, None, None, None, None, Some(vec![])).unwrap();
+        let stored = get_project(&db, &p.id).unwrap().unwrap();
+        assert!(stored.exclude_patterns.is_empty(), "empty list clears the patterns");
+        // None leaves everything untouched
+        update_project(&db, &p.id, Some("renamed"), None, None, None, None, None).unwrap();
+        let stored = get_project(&db, &p.id).unwrap().unwrap();
+        assert_eq!(stored.name, "renamed");
+        assert!(stored.exclude_patterns.is_empty());
+        // an over-long pattern is rejected at the boundary
+        let err = create_project(&db, &NewProject { name: "bad".into(), exclude_patterns: vec!["x".repeat(201)], ..Default::default() }).unwrap_err().to_string();
+        assert!(err.contains("too long"), "unexpected error: {err}");
     }
 
     fn next_run(db: &Db, project_id: &str) -> (Option<String>, Option<String>, i64) {
