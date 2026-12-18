@@ -139,7 +139,7 @@ export function ExposurePage() {
           <div>
             <SectionHead title={t("exp.fixStatusTitle")} />
             <div className="paper panel-pad col gap-8">
-              <Row label={t("exp.rowOpen")} value={e.open_findings} tone={e.open_findings ? "red" : undefined} />
+              <Row label={t("exp.rowOpen")} value={e.open_findings - e.in_progress_findings} tone={e.open_findings - e.in_progress_findings ? "red" : undefined} />
               <Row label={t("exp.rowInProgress")} value={e.in_progress_findings} tone="amber" />
               <Row label={t("exp.rowResolved")} value={e.resolved_unverified} />
               <Row label={t("ov.verifiedResolved")} value={e.verified_findings} tone="green" />

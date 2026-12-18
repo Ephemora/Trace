@@ -13,7 +13,7 @@
  * missing fields are skipped, an empty reason renders as the translated
  * "no reason recorded" note, and an object without any content yields null.
  */
-import { ApiError, apiBase, apiToken } from "./api";
+import { api } from "./api";
 import { shortDate } from "./format";
 import type { MessageKey } from "./i18n";
 
@@ -124,30 +124,13 @@ export function toIgnoreBody(input: IgnoreFormInput): { reason: string; review_b
 /**
  * Submits the ignore WITH its governance dates to POST /projects/{id}/ignore.
  *
- * Why not `api.projectIgnore`: that client function (api.ts, owned by another
- * fixer) only carries `{vuln_id, reason}` — it cannot send `review_by` /
- * `expires_at`, and api.ts is not part of this change's file claims. This wrapper
- * mirrors the thin client's conventions exactly (same base URL, same token
- * header, same `error` shape, same ApiError) and is the dialog's ONLY submit
- * path — there is no parallel status-only ignore anymore.
- *
- * Follow-up for the api.ts owner: fold the governance body into
- * `api.projectIgnore` and replace this wrapper with a delegating call.
+ * Delegates to `api.projectIgnore` (api.ts), which now carries the full
+ * governance body (`vuln_id`, `reason`, `review_by`, `expires_at`). The old
+ * wrapper duplicated the fetch logic; this is the thin delegating path.
  */
 export async function submitProjectIgnore(
   projectId: string,
   body: { vuln_id: string; reason: string; review_by?: string | null; expires_at?: string | null },
 ): Promise<{ ignored: number }> {
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  const token = apiToken();
-  if (token) headers["X-Ephemora-Token"] = token;
-  const res = await fetch(`${apiBase()}/api/projects/${projectId}/ignore`, { method: "POST", headers, body: JSON.stringify(body) });
-  const text = await res.text();
-  let data: any = null;
-  try { data = text ? JSON.parse(text) : null; } catch { data = text; }
-  if (!res.ok) {
-    const msg = data && typeof data === "object" && "error" in data ? String(data.error) : typeof data === "string" && data ? data : res.statusText;
-    throw new ApiError(res.status, msg || `Request failed (${res.status})`);
-  }
-  return data as { ignored: number };
+  return api.projectIgnore(projectId, body.vuln_id, body.reason, body.review_by, body.expires_at);
 }

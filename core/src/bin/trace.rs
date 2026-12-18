@@ -619,7 +619,7 @@ const PROJECT_HISTORY_LEGEND: &str = "legend: NEW/RESOLVED/VERIFIED = finding ch
 /// Legend line under `feed sources` — what the stored-entries number really
 /// measures (P3): everything kept locally from this source across all syncs
 /// after retention, NOT the per-run fetch count `feed sync` reports.
-const FEED_SOURCES_LEGEND: &str = "legend: entries stored = feed entries currently kept locally from this source (all syncs, after retention) — not the per-run fetch count `feed sync` reports; epss/cisa_kev mostly enrich the local CVE store and insert only new events";
+const FEED_SOURCES_LEGEND: &str = "legend: items stored = feed entries currently kept locally from this source (all syncs, after retention) — not the per-run fetch count `feed sync` reports; epss/cisa_kev mostly enrich the local CVE store and insert only new events";
 
 /// Note printed after the scan engine table when manifests were skipped.
 const SKIPPED_MANIFEST_NOTE: &str = "  note: \"skipped\" = manifest not inventoried — reason in the engine details above (typically no pinned versions: a manifest whose lockfile is missing, e.g. package.json without package-lock.json, or a file that failed to parse)";
@@ -664,7 +664,9 @@ fn print_feed_post(item: &FeedItem, cve: Option<&Cve>, explain: Option<&exposure
             }
         }
         if !c.affected_products.is_empty() {
-            let prods: Vec<String> = c.affected_products.iter().take(5).map(|p| format!("{} {} ({})", p.vendor, p.product, trunc(&p.versions, 40))).collect();
+            // F9-Muster: vendor == product advisories print once (e.g. "Vite"
+            // instead of "Vite Vite") — same display dedupe as `vuln show`.
+            let prods: Vec<String> = c.affected_products.iter().take(5).map(|p| format!("{} ({})", product_display(&p.vendor, &p.product), trunc(&p.versions, 40))).collect();
             let _ = writeln!(o, "\n  Affected products  {}", prods.join(" · "));
         }
         let mut meta: Vec<String> = Vec::new();
@@ -828,7 +830,7 @@ async fn run(cli: Cli) -> Result<()> {
                 // of a bare "items" that reads like the sync count.
                 println!("{:<18} {:>6} {:<16}  {}", "SOURCE", "EVERY", "LAST RUN", "STATE");
                 for s in engine::list_sources(&db)? {
-                    let st = if !s.enabled { "off".into() } else if let Some(e) = &s.last_error { format!("error: {}", trunc(e, 70)) } else { format!("ok · {} entries stored", s.items_total) };
+                    let st = if !s.enabled { "off".into() } else if let Some(e) = &s.last_error { format!("error: {}", trunc(e, 70)) } else { format!("ok · {} items stored", s.items_total) };
                     println!("{:<18} {:>5}m  {:<16}  {}", s.id, s.interval_minutes, s.last_run_at.as_deref().map(|x| &x[..x.len().min(16)]).unwrap_or("never"), st);
                 }
                 println!("{FEED_SOURCES_LEGEND}");
@@ -908,6 +910,12 @@ async fn run(cli: Cli) -> Result<()> {
                     if created { println!("Created project {} ({})", p.name, p.id); }
                     else { println!("Found existing project {} ({})", p.name, p.id); }
                     if scan {
+                        // F8-Klasse: announce the scan start on STDERR before
+                        // it runs (same pattern as `project scan`), so the
+                        // user sees that something is happening. stderr keeps
+                        // stdout machine-readable.
+                        let engines = scanners::capability_report(&db).iter().filter(|t| t.available && t.enabled).count() + 1;
+                        eprintln!("Scanning {} with {} engines…", p.name, engines);
                         let engine = Engine::new(Arc::new(db))?;
                         let run = engine.run_scan_now(&p.id, "cli", None).await?;
                         warn_degraded_scan(&run);
@@ -927,6 +935,10 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("Created project {} ({})", p.name, p.id);
                 if !p.exclude_patterns.is_empty() { println!("Exclude patterns (next scans only):"); for pat in &p.exclude_patterns { println!("  - {pat}"); } }
                 if scan {
+                    // F8-Klasse: announce the scan start on STDERR before it
+                    // runs (same pattern as `project scan`).
+                    let engines = scanners::capability_report(&db).iter().filter(|t| t.available && t.enabled).count() + 1;
+                    eprintln!("Scanning {} with {} engines…", p.name, engines);
                     let engine = Engine::new(Arc::new(db))?;
                     let run = engine.run_scan_now(&p.id, "cli", None).await?;
                     warn_degraded_scan(&run);
@@ -1086,6 +1098,10 @@ async fn run(cli: Cli) -> Result<()> {
         },
         Cmd::Component(c) => match c {
             ComponentCmd::List { project, q, outdated, vulnerable, limit, json } => {
+                // --project resolves id, unique id prefix or exact project
+                // name; an unresolvable value fails (exit 1) instead of
+                // silently listing 0 components (same rule as finding list).
+                let project = project.as_deref().map(|p| resolve_project_arg(&db, p)).transpose()?;
                 let (items, total) = projects::list_components(&db, project.as_deref(), q.as_deref(), None, vulnerable, outdated, 1, limit)?;
                 if json { println!("{}", serde_json::to_string_pretty(&serde_json::json!({"items": items, "total": total}))?); } else {
                     for c in &items {
@@ -1862,7 +1878,7 @@ mod cli_output_tests {
     fn table_legends_exist_and_explain_their_columns() {
         assert!(PROJECT_LIST_LEGEND.contains("comps") && PROJECT_LIST_LEGEND.contains("crit") && PROJECT_LIST_LEGEND.contains("open"));
         assert!(PROJECT_HISTORY_LEGEND.contains("NEW") && PROJECT_HISTORY_LEGEND.contains("MS"));
-        assert!(FEED_SOURCES_LEGEND.contains("entries stored") && FEED_SOURCES_LEGEND.contains("not the per-run fetch count"));
+        assert!(FEED_SOURCES_LEGEND.contains("items stored") && FEED_SOURCES_LEGEND.contains("not the per-run fetch count"));
     }
 
     #[test]

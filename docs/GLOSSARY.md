@@ -34,6 +34,9 @@ English terms do. English is the source of truth; German is the first translatio
 | English | German | Notes |
 |---|---|---|
 | Overview | Übersicht | Nav label. |
+| My Exposure | Meine Exposition | Nav label. |
+| Live CVE Feed | Live-CVE-Feed | Nav label. |
+| Vulnerabilities | Vulnerabilities | Nav label — controlled term. |
 | Assets | Assets | Nav label — noun stays English, no declension. |
 | Findings | Findings | Nav label — controlled term. |
 | Remediation | Remediation | Nav label — controlled term. |
@@ -48,6 +51,8 @@ English terms do. English is the source of truth; German is the first translatio
 | Critical / High / Medium / Low | Kritisch / Hoch / Mittel / Niedrig | Severity badges. |
 | Exploited | Ausgenutzt | KEV/exploit badge; keep short. |
 | Open / In progress / Resolved / Verified / Ignored | Offen / In Arbeit / Behoben / Bestätigt / Ignoriert | Finding status. |
+| Awaiting verification | Wartet auf Bestätigung | UI label for the "Resolved" status — the finding was fixed in a scan but not yet verified by a rescan. The status pill shows "Resolved" with a tooltip explaining the waiting state. |
+| Verified fixed | Behoben bestätigt | Count/row label for findings confirmed fixed by a rescan. Standard form across all pages (was inconsistent: "Verified resolved" vs "Verified fixed"). |
 | Project | Projekt | Generic noun. |
 | Task | Aufgabe | Generic noun. |
 | Note | Notiz | Generic noun. |

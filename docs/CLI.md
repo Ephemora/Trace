@@ -14,7 +14,7 @@ Every command accepts `--db <PATH>` (shown as a global option on each subcommand
 | Command | Description |
 | --- | --- |
 | `trace init` | Create the database if missing, seed sources/settings and print paths |
-| `trace status` | Tray state (`O` / `O!`), unread counts, next source sync and scheduled scan |
+| `trace status [--json]` | Tray state (`O` / `O!`), unread counts, next source sync and scheduled scan |
 | `trace doctor` | Check database, scanners, exposure totals and source state. Transient upstream problems (rate limits, HTTP 5xx responses, timeouts, DNS failures, connection refused/reset) are warnings; real errors exit with code 2 |
 | `trace tools` | List external scanners with STATE (`available` / `missing` / `disabled` = switched off in settings), version and role — missing tools get an install hint, and an engine degraded in the most recent scan shows its `last run` status and reason |
 | `trace serve [--addr 127.0.0.1:47820]` | Run the HTTP API, SSE and the background loop (source syncs, scheduled scans) in the foreground |
@@ -31,12 +31,44 @@ The list commands print a header line and a one-line legend under the table, so 
 | `project list` | ID, TYPE, COMPS, CRIT, HIGH, OPEN, NAME | `comps` = components · `crit`/`high` = open findings with that severity · `open` = all open findings |
 | `finding list` | SEV, STATUS, CVE/ADVISORY, PROJECT · COMPONENT, ID | STATUS tags: `OPEN` = open, `WIP` = in progress, `RES` = resolved, `VERIFIED` = confirmed by a rescan, `IGN` = ignored · `ID` = short finding id (a unique prefix works for every finding subcommand) |
 | `project history` | STARTED, STATUS, TRIGGER, PROJECT, COMPS, NEW, RESOLVED, VERIFIED, MS | `NEW`/`RESOLVED`/`VERIFIED` = finding changes made by that scan · `MS` = scan duration |
-| `feed sources` | SOURCE, EVERY, LAST RUN, STATE | `entries stored` = feed entries currently kept locally from this source (all syncs, after retention) — not the per-run fetch count `feed sync` reports |
+| `feed sources` | SOURCE, EVERY, LAST RUN, STATE | `items stored` = feed entries currently kept locally from this source (all syncs, after retention) — not the per-run fetch count `feed sync` reports |
+
+### `--json` support by command
+
+Commands that print lists or structured data accept `--json` for
+machine-readable output (stdout stays clean; progress/diagnostics go to
+stderr):
+
+| Command | `--json` |
+| --- | --- |
+| `trace status` | ✓ |
+| `trace exposure` | ✓ |
+| `trace feed list` | ✓ |
+| `trace feed show` | ✓ |
+| `trace vuln search` | ✓ |
+| `trace vuln show` | ✓ |
+| `trace vuln explain` | ✓ |
+| `trace project list` | ✓ |
+| `trace project scan` | ✓ |
+| `trace project history` | ✓ |
+| `trace component list` | ✓ |
+| `trace finding list` | ✓ |
+| `trace finding show` | ✓ |
+| `trace finding verify` | ✓ |
+| `trace finding evidence` | ✓ |
+| `trace watch show` | ✓ |
+
+Commands **without** `--json`: `feed sources`, `feed sync`, `feed read`,
+`project add`, `project remove`, `project schedule`, `project exclude`,
+`project graph`, `project sbom`, `component fix`, `finding status`,
+`finding priority`, `finding note`, `finding activity`, `task *`,
+`watch list/add/remove`, `settings *`, `doctor`, `tools`, `serve`, `mcp`,
+`report` (uses `--format json` instead).
 
 ## Live feed
 
 ```bash
-trace feed sources                       # sources, interval, last run, state — "entries stored" = locally kept feed entries, not the per-run fetch count
+trace feed sources                       # sources, interval, last run, state — "items stored" = locally kept feed entries, not the per-run fetch count
 trace feed sync [SOURCE]                 # sync one source now (or all): nvd, cisa_kev, epss, osv, github_advisories, nvd_keyword, exploit_intel, patch_updates — an unknown source fails with exit 1
 trace feed list [--kind K] [--severity S[,S…]] [--source S] [--product P] [--since 24h|7d|30d|90d|ISO] [--unread] [--affected] [--q TEXT] [--limit N] [--json]
 trace feed show <ID> [--post] [--json]   # one entry with X-post text
