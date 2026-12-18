@@ -538,6 +538,11 @@ const en = {
   "find.basesOpen": "{n} open",
   "find.basesAwaiting": "{n} awaiting",
   "find.basesTotalLine": "{total} total ({open} open, {awaiting} awaiting verification)",
+  // Ignore governance on the finding detail (P3.25): reason + review/expiry dates of an
+  // accepted risk (core `ignored_vulns`). Shown only when the detail response carries the block.
+  "find.ignore.noReason": "No reason recorded",
+  "find.ignore.reviewBy": "Review by {t}",
+  "find.ignore.expires": "Expires {t}",
   "find.segAll": "All",
   "find.searchPh": "CVE, component, project",
   "find.searchAria": "Filter findings",
@@ -848,6 +853,8 @@ const en = {
   "engSt.not-installed": "Not installed",
   "engSt.skipped": "Skipped",
   "engSt.disabled": "Disabled",
+  // Status-chip tooltip for degraded scans (P3.24): names the engines that did not finish ok.
+  "assets.partial.degradedEngines": "Degraded engines: {list}",
   "assets.kComponents": "Components",
   "assets.kCriticalOpen": "Critical open",
   "assets.kHighOpen": "High open",
@@ -1867,6 +1874,10 @@ const de: Dict = {
   "find.basesOpen": "{n} offen",
   "find.basesAwaiting": "{n} wartend",
   "find.basesTotalLine": "{total} gesamt ({open} offen, {awaiting} wartend auf Bestätigung)",
+  // Ignore-Governance im Finding-Detail (P3.25): Grund + Review-/Ablaufdatum einer akzeptierten Risikentscheidung.
+  "find.ignore.noReason": "Kein Grund hinterlegt",
+  "find.ignore.reviewBy": "Review bis {t}",
+  "find.ignore.expires": "Läuft ab am {t}",
   "find.segAll": "Alle",
   "find.searchPh": "CVE, Komponente, Projekt",
   "find.searchAria": "Findings filtern",
@@ -2169,6 +2180,8 @@ const de: Dict = {
   "engSt.not-installed": "Nicht installiert",
   "engSt.skipped": "Übersprungen",
   "engSt.disabled": "Deaktiviert",
+  // Tooltip am Status-Chip degradierter Scans (P3.24): nennt die Engines, die nicht ok abschlossen.
+  "assets.partial.degradedEngines": "Eingeschränkte Engines: {list}",
   "assets.kComponents": "Komponenten",
   "assets.kCriticalOpen": "Kritisch offen",
   "assets.kHighOpen": "Hoch offen",
@@ -3200,6 +3213,10 @@ const ja: Dict = {
   "find.basesOpen": "未対応 {n}件",
   "find.basesAwaiting": "検証待ち {n}件",
   "find.basesTotalLine": "計{total}件（未対応 {open}件、検証待ち {awaiting}件）",
+  // Findings詳細の除外ガバナンス（P3.25）：リスク受容の理由とレビュー日・失効日。
+  "find.ignore.noReason": "理由の記録なし",
+  "find.ignore.reviewBy": "レビュー予定 {t}",
+  "find.ignore.expires": "失効日 {t}",
   "find.segAll": "すべて",
   "find.searchPh": "CVE、コンポーネント、プロジェクト",
   "find.searchAria": "検出結果を絞り込み",
@@ -3508,6 +3525,8 @@ const ja: Dict = {
   "engSt.not-installed": "未インストール",
   "engSt.skipped": "スキップ",
   "engSt.disabled": "無効",
+  // 縮退スキャンのステータスチップ（P3.24）：正常に終わらなかったエンジンを列挙するツールチップ。
+  "assets.partial.degradedEngines": "縮退エンジン: {list}",
   "assets.kComponents": "コンポーネント",
   "assets.kCriticalOpen": "重大の未対応",
   "assets.kHighOpen": "高の未対応",

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, ArrowLeft, ArrowRight, BadgeCheck, Check, CheckCircle2, CircleDot, ClipboardCopy, Clock, Copy, ExternalLink, FileCode2, History, ListPlus, Loader2, Pause, Play, RefreshCw, Send, ShieldCheck, SkipForward, Sparkles, Terminal, Wrench, X, XCircle } from "lucide-react";
 import { api, openExternal, type AiPrompt } from "../lib/api";
+import { findingIgnoreFrom, ignoreGovernanceText } from "../lib/ignoreGovernance";
 import { absTime, cls, dayStamp, duration, ecosystemLabel, eventLabel, priorityLabel, pct, relativeTime, shortDate, statusLabel, trunc } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { Link, navigate } from "../lib/router";
@@ -34,6 +35,12 @@ export function FindingPage({ id }: { id: string }) {
   if (error && !data) return <ErrorState message={error} onRetry={reload} />;
   if (!data) return null;
   const f = data.finding;
+  // P3.25: ignore governance from GET /api/findings/{id} (Nadia-2 ships the field in
+  // parallel). Graceful by construction: with `ignore` absent or null the helper answers
+  // null and the row below simply does not render — this side stays green whenever that lands.
+  const ignore = findingIgnoreFrom(data);
+  // "Review by … · Expires …" under the reason — empty when the record carries neither date.
+  const ignoreGov = ignore ? ignoreGovernanceText(t, ignore) : "";
   const ev = data.evidence;
   const cve = data.cve;
   const ex = data.explanation;
@@ -371,6 +378,19 @@ export function FindingPage({ id }: { id: string }) {
               <dt>{t("fd.kFirstSeen")}</dt><dd title={absTime(f.first_seen)}>{shortDate(f.first_seen)}</dd>
               <dt>{t("fd.kLastSeen")}</dt><dd title={absTime(f.last_seen)}>{relativeTime(f.last_seen)}</dd>
               <dt>{t("fd.kStatusSince")}</dt><dd title={absTime(f.status_changed_at)}>{relativeTime(f.status_changed_at)}</dd>
+              {/* P3.25: the ignore decision as its own record row — reason first (or the
+                  translated "no reason recorded" when it was ignored without one), then the
+                  governance dates the record carries (review by / expires, formatted by the
+                  shared date helpers). Renders only when the API delivered the block. */}
+              {ignore ? (
+                <>
+                  <dt title={ignore.ignored_at ? absTime(ignore.ignored_at) : undefined}>{t("st.ignored")}</dt>
+                  <dd>
+                    {ignore.reason ? <div style={{ wordBreak: "break-word" }}>{ignore.reason}</div> : <div className="faint">{t("find.ignore.noReason")}</div>}
+                    {ignoreGov ? <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>{ignoreGov}</div> : null}
+                  </dd>
+                </>
+              ) : null}
               {f.resolved_at ? <><dt>{t("fd.kResolved")}</dt><dd title={absTime(f.resolved_at)}>{relativeTime(f.resolved_at)}</dd></> : null}
               {f.verified_at ? <><dt>{t("fd.kVerified")}</dt><dd title={absTime(f.verified_at)}>{relativeTime(f.verified_at)}</dd></> : null}
               {f.task_id ? <><dt>{t("fd.kTask")}</dt><dd><button className="btn xs ghost" style={{ padding: 0, height: "auto" }} onClick={() => navigate(`/remediation/tasks/${f.task_id}`)}>{t("fd.openTask")}</button></dd></> : null}

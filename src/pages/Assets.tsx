@@ -5,6 +5,9 @@ import { findingsCountBases, totalOpenFindings, unknownOpenCount } from "../lib/
 import { cls, dayStamp, duration, ecosystemLabel, relativeTime, sev, trunc } from "../lib/format";
 import { useI18n, type MessageKey } from "../lib/i18n";
 import { navigate, useQueryState } from "../lib/router";
+// P3.24: scan-run status vocabulary + the status-chip tooltip live in ./scanStatus
+// (moved out of this file so vitest can test them without the page's component tree).
+import { engineStatusLabel, isDegradedRunStatus, runChipTooltip, runStatusLabel, runStatusTone } from "../lib/scanStatus";
 import { useAsync, useStore } from "../lib/store";
 import type { Component, Finding, Project, ScanRun } from "../lib/types";
 import { Button, Chip, CodeLine, ConfirmDialog, EcoChip, Empty, ErrorState, Modal, PageHead, PageLoading, Score, SectionHead, Segmented, SeverityBadge, Skeleton, StatusPill, Switch, Tabs } from "../components/ui";
@@ -14,40 +17,27 @@ const SOURCE_ICON: Record<string, React.ReactNode> = { local: <FolderOpen size={
 const SRC_KEYS: Record<string, MessageKey> = { local: "assets.srcLocal", machine: "assets.srcMachine", git: "assets.srcGit", image: "assets.srcImage", sbom: "assets.srcSbom" };
 const srcKey = (st: string): MessageKey => SRC_KEYS[st] ?? "assets.srcLocal";
 
-// S13: scan-run and engine-outcome statuses were rendered as raw values ("ok", "partial",
-// "not-installed", …). These maps translate every status the engine writes
-// (core/src/scan.rs: run = running|ok|partial|error|failed, EngineOutcome = ok|partial|
-// error|unavailable|not-installed|skipped|disabled). An unknown future value falls back
-// to the raw string instead of a wrong label.
-const RUN_STATUS_KEYS: Record<string, MessageKey> = {
-  ok: "assets.scanned",
-  running: "assets.scanRunning",
-  partial: "scanSt.partial",
-  error: "assets.scanFailed",
-  failed: "scanSt.failed",
-};
-const ENGINE_STATUS_KEYS: Record<string, MessageKey> = {
-  ok: "engSt.ok",
-  partial: "engSt.partial",
-  error: "engSt.error",
-  unavailable: "engSt.unavailable",
-  "not-installed": "engSt.not-installed",
-  skipped: "engSt.skipped",
-  disabled: "engSt.disabled",
-};
-/** Label for a scan-run status; unknown values pass through untranslated (never a wrong claim). */
-const runStatusLabel = (t: (k: MessageKey) => string, st: string): string => (RUN_STATUS_KEYS[st] ? t(RUN_STATUS_KEYS[st]) : st);
-/** Chip tone for a scan-run status: running/partial amber, ok green, everything else red. */
-const runStatusTone = (st: string): "green" | "amber" | "red" => (st === "ok" ? "green" : st === "running" || st === "partial" ? "amber" : "red");
-/** Label for an engine-outcome status; unknown values pass through untranslated. */
-const engineStatusLabel = (t: (k: MessageKey) => string, st: string): string => (ENGINE_STATUS_KEYS[st] ? t(ENGINE_STATUS_KEYS[st]) : st);
-
 export function AssetsPage() {
   const { t } = useI18n();
   const [q, setQ] = useQueryState();
   const { data: projects, loading, error, reload } = useAsync(() => api.projects(), []);
   const [addOpen, setAddOpen] = useState(q.add === "1");
   useEffect(() => { if (q.add === "1") { setAddOpen(true); setQ({ add: undefined }); } }, [q.add]); // eslint-disable-line
+
+  // P3.24: the project list carries only `last_scan_status` — the engine outcomes a degraded
+  // chip must name in its tooltip live on the scan runs (GET /scans, newest first). One call
+  // covers every card, and it is fetched ONLY when at least one project is partial/error/failed:
+  // a healthy board stays at zero extra requests. The status signature in the deps re-fetches
+  // after a scan finishes (status flips → new runs exist).
+  const degraded = (projects ?? []).some((p) => isDegradedRunStatus(p.last_scan_status));
+  const statusSignature = (projects ?? []).map((p) => p.last_scan_status ?? "").join("|");
+  const { data: runs } = useAsync(async () => (degraded ? api.scans() : null), [degraded, statusSignature], { tick: false });
+  // Rows arrive newest-first (core/src/api.rs scans): the first row seen per project is its latest run.
+  const lastRunOf = useMemo(() => {
+    const m = new Map<string, ScanRun>();
+    for (const r of runs ?? []) if (!m.has(r.project_id)) m.set(r.project_id, r);
+    return m;
+  }, [runs]);
 
   return (
     <div className="page">
@@ -63,7 +53,7 @@ export function AssetsPage() {
         </div>
       ) : (
         <div className="proj-grid">
-          {projects!.map((p) => <ProjectCard key={p.id} p={p} />)}
+          {projects!.map((p) => <ProjectCard key={p.id} p={p} run={lastRunOf.get(p.id)} />)}
           <button className="add-card" onClick={() => setAddOpen(true)}><span className="ac-ic"><Plus size={16} /></span>{t("assets.addAnother")}</button>
         </div>
       )}
@@ -73,7 +63,7 @@ export function AssetsPage() {
   );
 }
 
-function ProjectCard({ p }: { p: Project }) {
+function ProjectCard({ p, run }: { p: Project; run?: ScanRun | null }) {
   const { t } = useI18n();
   // B3-UI: open_findings includes "unknown"-severity findings (e.g. RUSTSEC without
   // scores) that the four named buckets miss — derive them so the card total matches
@@ -94,7 +84,11 @@ function ProjectCard({ p }: { p: Project }) {
             <span className="pc-path ellipsis" title={p.local_path ?? p.source_uri ?? ""}>{p.local_path ?? p.source_uri ?? t(srcKey(p.source_type))}</span>
           </span>
         </span>
-        {p.last_scan_status ? <Chip tone={runStatusTone(p.last_scan_status)}>{runStatusLabel(t, p.last_scan_status)}</Chip> : <Chip outline>{t("assets.notScanned")}</Chip>}
+        {/* P3.24: the degraded states explain themselves — partial names the engines that
+            did not finish ok (from the last run), error/failed carry the run's error line.
+            ok/running stay quiet (no tooltip). Without run data no tooltip is shown at all:
+            never claim engines we cannot name. */}
+        {p.last_scan_status ? <Chip tone={runStatusTone(p.last_scan_status)} title={runChipTooltip(t, p.last_scan_status, run)}>{runStatusLabel(t, p.last_scan_status)}</Chip> : <Chip outline>{t("assets.notScanned")}</Chip>}
       </div>
       <div className="pc-stats">
         <span><b>{p.components}</b> {t("w.components")}</span>
@@ -285,6 +279,9 @@ export function ProjectPage({ id }: { id: string }) {
   const open = findings.filter((f) => f.status === "open" || f.status === "in_progress");
   const resolvedPending = findings.filter((f) => f.status === "resolved");
   const verified = findings.filter((f) => f.status === "verified");
+  // Yuki follow-up (P3.26): one vocabulary of counting bases everywhere — the tab counter
+  // reads the DB-backed bases (open_findings / resolved_findings), not its own row sums.
+  const bases = findingsCountBases(p.open_findings, p.resolved_findings);
   const severityCounts = { critical: 0, high: 0, medium: 0, low: 0, unknown: 0 } as Record<string, number>;
   for (const f of open) severityCounts[sev(f.severity)]++;
 
@@ -351,7 +348,7 @@ export function ProjectPage({ id }: { id: string }) {
 
       <div style={{ height: 14 }} />
       <Tabs value={tab} onChange={setTab} tabs={[
-        { value: "findings", label: t("nav.findings"), count: open.length + resolvedPending.length },
+        { value: "findings", label: t("nav.findings"), count: bases.total },
         { value: "components", label: t("assets.tabComponents"), count: components.length },
         { value: "graph", label: t("assets.tabGraph") },
         { value: "scans", label: t("assets.tabScans"), count: runs.length },
@@ -362,7 +359,8 @@ export function ProjectPage({ id }: { id: string }) {
           the project cards and the Findings page. */}
       {tab === "findings" ? (
         <div className="muted" style={{ fontSize: 12, margin: "-8px 0 12px" }}>
-          {t("find.basesTotalLine", findingsCountBases(p.open_findings, p.resolved_findings))}
+          {/* P3.26: same bases object as the tab counter above — one source, one vocabulary. */}
+          {t("find.basesTotalLine", bases)}
         </div>
       ) : null}
 
@@ -448,7 +446,12 @@ function ScheduleControl({ p, onDone }: { p: Project; onDone: () => void }) {
 function ProjectFindings({ project, findings, verif, loading, onScan, scanning }: { project: Project; findings: Finding[]; verif: { items: { finding: Finding; evidence: any }[] } | null; loading: boolean; onScan: () => void; scanning: boolean }) {
   const { t } = useI18n();
   const [filter, setFilter] = useState<"active" | "resolved" | "verified" | "ignored" | "all">("active");
-  const count = (s: string[]) => findings.filter((f) => s.includes(f.status)).length;
+  // P3.26: the open/awaiting segment counts come from the DB-backed counting bases
+  // (findingsCountBases — same vocabulary as the project cards and the Findings page),
+  // not from summing the loaded rows. verified/ignored/all have no API base field, so
+  // they keep counting the loaded rows — no invented numbers there.
+  const bases = findingsCountBases(project.open_findings, project.resolved_findings);
+  const rowCount = (s: string[]) => findings.filter((f) => s.includes(f.status)).length;
   const shown = findings.filter((f) => filter === "all" ? true : filter === "active" ? f.status === "open" || f.status === "in_progress" : f.status === filter);
   const evMap = new Map((verif?.items ?? []).map((i) => [i.finding.id, i.evidence]));
 
@@ -456,7 +459,7 @@ function ProjectFindings({ project, findings, verif, loading, onScan, scanning }
     <div>
       <div className="row gap-8" style={{ marginBottom: 10, flexWrap: "wrap" }}>
         <Segmented value={filter} onChange={setFilter} options={[
-          { value: "active", label: t("st.open"), count: count(["open", "in_progress"]) }, { value: "resolved", label: t("find.awaiting"), count: count(["resolved"]) }, { value: "verified", label: t("st.verified"), count: count(["verified"]) }, { value: "ignored", label: t("st.ignored"), count: count(["ignored"]) }, { value: "all", label: t("feed.everything"), count: findings.length },
+          { value: "active", label: t("st.open"), count: bases.open }, { value: "resolved", label: t("find.awaiting"), count: bases.awaiting }, { value: "verified", label: t("st.verified"), count: rowCount(["verified"]) }, { value: "ignored", label: t("st.ignored"), count: rowCount(["ignored"]) }, { value: "all", label: t("feed.everything"), count: findings.length },
         ]} />
         <div className="grow" />
         <Button size="sm" icon={<ShieldAlert />} onClick={() => navigate(`/findings?project=${project.id}`)}>{t("assets.openInFindings")}</Button>
