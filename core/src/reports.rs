@@ -194,6 +194,24 @@ table{width:100%;border-collapse:collapse;font-size:12px} th{text-align:left;fon
     ));
     h.push_str("<div class=\"note\"><b>Scope.</b> This report reflects only the projects, components and findings recorded in this local EPHEMORA TRACE installation. It does not claim a complete inventory of your software. Local software inventory is not automatically complete.</div>");
 
+    // Petra#3: the same "was tun wir dagegen?" block as in the PDF exposure
+    // summary, so both exports of a scope carry the recommendations.
+    if data.title.contains("Exposure") || data.title.contains("Full") {
+        let plan = action_plan(data);
+        if !plan.actions.is_empty() {
+            h.push_str("<h2>Empfohlene Maßnahmen</h2><ol>");
+            for (action, detail) in &plan.actions {
+                h.push_str(&format!("<li><b>{}</b><div class=\"small\">{}</div></li>", esc(action), esc(detail)));
+            }
+            h.push_str("</ol>");
+            h.push_str(&format!("<p class=\"small\">{} von {} offenen Funden sind mit einem Update behebbar</p>", plan.fixable, plan.open_total));
+        }
+    }
+    // Petra#3: an empty remediation report says honestly why it is empty.
+    if data.title.contains("Remediation") && data.findings.is_empty() {
+        h.push_str("<div class=\"note\"><b>Nichts zu beheben.</b> Für diesen Berichtsumfang sind keine Findings erfasst — das bedeutet fehlende Scan-Daten, nicht einen geprüften fehlerfreien Zustand. Starte einen Scan, um diesen Bericht zu füllen.</div>");
+    }
+
     if data.title.contains("Exposure") || data.title.contains("Full") || data.title.contains("Projects") {
         h.push_str("<h2>Projects</h2><table><tr><th>Project</th><th>Source</th><th>Components</th><th>Critical</th><th>High</th><th>Medium</th><th>Low</th><th>Open</th></tr>");
         for p in &e.projects {
@@ -276,7 +294,24 @@ pub fn to_pdf(data: &ReportData) -> Vec<u8> {
     let e = &data.exposure;
     push(&mut lines, &format!("Projects: {}   Components recorded: {}   Affected assets: {}   Critical: {}   High: {}   Open: {}", e.projects_total, e.components_total, e.affected_assets, e.critical_findings, e.high_findings, e.open_findings));
     push(&mut lines, &format!("Verified remediations: {}   Resolved (unverified): {}   CISA KEV findings open: {}", e.verified_findings, e.resolved_unverified, e.kev_findings));
+    // Petra#4: KEV is jargon — explain it where it first appears. The KPI line
+    // above always mentions KEV, so the header legend is unconditional.
+    push(&mut lines, "Legende: KEV = CISA Known Exploited Vulnerability — wird aktiv ausgenutzt");
     push(&mut lines, "Scope note: reflects only projects, components and findings recorded in this local installation. Local software inventory is not automatically complete.");
+    // Petra#3: the "was tun wir dagegen?" block of the exposure summary.
+    let plan = action_plan(data);
+    if !plan.actions.is_empty() && (data.title.contains("Exposure") || data.title.contains("Full")) {
+        merge_title(&mut lines, "Empfohlene Maßnahmen");
+        for (i, (action, detail)) in plan.actions.iter().enumerate() {
+            push(&mut lines, &format!("{}. {}  ({})", i + 1, action, detail));
+        }
+        push(&mut lines, &format!("{} von {} offenen Funden sind mit einem Update behebbar", plan.fixable, plan.open_total));
+    }
+    // Petra#3: an empty remediation report must not stay silent — say honestly
+    // what "empty" means instead of leaving a bare header page.
+    if data.title.contains("Remediation") && data.findings.is_empty() {
+        push(&mut lines, "Für diesen Berichtsumfang sind keine Findings erfasst, daher gibt es noch nichts zu beheben. Das bedeutet fehlende Scan-Daten, nicht einen geprüften fehlerfreien Zustand — starte einen Scan, um diesen Bericht zu füllen.");
+    }
     lines.push((7, String::new()));
 
     if !e.projects.is_empty() {
@@ -295,7 +330,7 @@ pub fn to_pdf(data: &ReportData) -> Vec<u8> {
         merge_title(&mut lines, &format!("Findings ({})", data.findings.len()));
         for f in data.findings.iter().take(160) {
             let ver = if f.verified_at.is_some() { "verified" } else if f.status == "resolved" { "resolved, unverified" } else { f.status.as_str() };
-            push(&mut lines, &format!("[{}] {}  {} {}  ({}) — {} · {} · engine {}", f.severity.to_uppercase(), f.cve_id.as_deref().unwrap_or(&f.vuln_id), f.project_name, f.component_name, f.component_version.clone().unwrap_or_default(), ver, f.fix_versions.first().map(|x| format!("fix {x}")).unwrap_or_else(|| "no fix recorded".into()), f.engine));
+            push(&mut lines, &format!("[{}] {}  {} {}  ({}) — {} · {} · engine {}", f.severity.to_uppercase(), f.cve_id.as_deref().unwrap_or(&f.vuln_id), f.project_name, f.component_name, f.component_version.clone().unwrap_or_default(), ver, fix_display(&f.fix_versions), f.engine));
         }
     }
     if !data.cves.is_empty() {
@@ -303,7 +338,10 @@ pub fn to_pdf(data: &ReportData) -> Vec<u8> {
         for c in data.cves.iter().take(120) {
             let score = c.cvss31_score.or(c.cvss40_score).map(|s| format!("CVSS {s:.1}")).unwrap_or_else(|| "CVSS n/a".into());
             let mut tags = vec![c.severity.clone(), score];
-            if c.kev { tags.push("CISA KEV".into()); }
+            if c.kev {
+                tags.push("CISA KEV".into());
+                if let Some(d) = &c.kev_due_date { tags.push(kev_due_text(d)); }
+            }
             if let Some(ep) = c.epss_score { tags.push(format!("EPSS {:.0}%", ep * 100.0)); }
             push(&mut lines, &format!("{}  [{}]  {}", c.id, tags.join(", "), trunc_text(&c.title.clone().unwrap_or_default().replace('\n', " "), 90)));
         }
@@ -321,6 +359,99 @@ pub fn to_pdf(data: &ReportData) -> Vec<u8> {
 
 fn trunc_text(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_string() } else { s.chars().take(max.saturating_sub(1)).collect::<String>() + "…" }
+}
+
+/// True when a fix reference looks like a released version: a numeric dotted
+/// form (SemVer-like, 1–4 parts, optional v-prefix / pre-release / build
+/// suffix — e.g. "3.0.9", "v1.2.3-beta.1", "120.0.6099.129"). VCS revisions
+/// (git hashes like "c45d7c49ea…"), branch names and other identifiers do not
+/// count — the report shows an honest placeholder instead of the hash (Petra#9).
+fn is_version_like(s: &str) -> bool {
+    let s = s.trim();
+    if s.is_empty() || s.len() > 32 {
+        return false; // SHA-1/SHA-256 hashes exceed any sane version string
+    }
+    let core = if s.starts_with('v') || s.starts_with('V') { &s[1..] } else { s };
+    let core = core.split(|c| c == '-' || c == '+').next().unwrap_or(core);
+    if core.is_empty() {
+        return false;
+    }
+    // A long all-hex run is a VCS revision even inside the length cap.
+    if core.len() >= 16 && core.chars().all(|c| c.is_ascii_hexdigit()) {
+        return false;
+    }
+    let parts: Vec<&str> = core.split('.').collect();
+    (1..=4).contains(&parts.len()) && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Display text for a finding's recorded fix versions: the version when it is
+/// one, Petra#9's honest placeholder when the value is a VCS revision or other
+/// non-version identifier, and "no fix recorded" when nothing is known.
+fn fix_display(fix_versions: &[String]) -> String {
+    match fix_versions.first() {
+        Some(v) if is_version_like(v) => format!("fix {v}"),
+        Some(_) => "Fix per Entwicklerstand (noch nicht als Version veröffentlicht)".into(),
+        None => "no fix recorded".into(),
+    }
+}
+
+/// "due YYYY-MM-DD" plus an "(overdue Nd)" marker once the CISA KEV
+/// remediation deadline has passed (Petra#5) — same date style as the CLI.
+fn kev_due_text(due: &str) -> String {
+    let day: String = due.chars().take(10).collect();
+    let mut out = format!("due {day}");
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(&day, "%Y-%m-%d") {
+        let overdue = (chrono::Utc::now().date_naive() - d).num_days();
+        if overdue > 0 {
+            out.push_str(&format!(" (overdue {overdue}d)"));
+        }
+    }
+    out
+}
+
+/// The "was tun wir dagegen?" payload for the exposure/full reports (Petra#3):
+/// up to three concrete actions from the open findings (most urgent first per
+/// the app's own risk model) plus the honest count of findings that a recorded
+/// fix version makes updateable. Everything derives from stored data —
+/// findings without a released version ask for review instead of promising
+/// an update, and no number is invented.
+struct ActionPlan {
+    /// (action label, detail) pairs, most urgent first.
+    actions: Vec<(String, String)>,
+    open_total: usize,
+    fixable: usize,
+}
+
+fn action_plan(data: &ReportData) -> ActionPlan {
+    let mut ranked: Vec<&Finding> = data.findings.iter().filter(|f| matches!(f.status.as_str(), "open" | "in_progress")).collect();
+    let fixable = ranked.iter().filter(|f| f.fix_versions.iter().any(|v| is_version_like(v))).count();
+    ranked.sort_by(|a, b| {
+        let ra = crate::exposure::risk_priority(a.score, a.epss, a.kev, &a.severity);
+        let rb = crate::exposure::risk_priority(b.score, b.epss, b.kev, &b.severity);
+        rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut actions = Vec::new();
+    for f in ranked.iter().take(3) {
+        let id = f.cve_id.as_deref().unwrap_or(&f.vuln_id);
+        let sev = match f.score {
+            Some(s) => format!("{} {s:.1}", crate::models::severity_display(&f.severity)),
+            None => crate::models::severity_display(&f.severity).to_string(),
+        };
+        let mut detail = format!("{id} · {sev}");
+        if f.kev {
+            // Petra#3: the "actively exploited" hint belongs on the action.
+            detail.push_str(" · wird aktiv ausgenutzt (CISA KEV)");
+            if let Some(d) = f.cve_id.as_deref().and_then(|cid| data.cves.iter().find(|c| c.id == cid)).and_then(|c| c.kev_due_date.as_deref()) {
+                detail.push_str(&format!(" · {}", kev_due_text(d)));
+            }
+        }
+        let action = match f.fix_versions.iter().find(|v| is_version_like(v)) {
+            Some(v) => format!("{} in {} auf {} aktualisieren", f.component_name, f.project_name, v),
+            None => format!("{} in {} prüfen — noch keine veröffentlichte Fix-Version", f.component_name, f.project_name),
+        };
+        actions.push((action, detail));
+    }
+    ActionPlan { actions, open_total: ranked.len(), fixable }
 }
 
 fn merge_title(lines: &mut Vec<(u8, String)>, t: &str) { lines.push((12, String::new())); lines.push((12, t.to_string())); }
@@ -341,20 +472,79 @@ fn wrap_simple(s: &str, width: usize) -> Vec<String> {
 
 fn wrap(s: &str, width: usize) -> Vec<String> { wrap_simple(s, width) }
 
-fn pdf_escape(s: &str) -> String {
-    // PDF WinAnsi: replace characters outside Latin-1 with approximations
-    let mut out = String::new();
+/// WinAnsiEncoding (= CP1252) byte for a character of the embedded Helvetica
+/// font, or None when the font has no glyph for it. ASCII passes through;
+/// the CP1252 0x80–0x9F specials (…, —, –, ", €) and the Latin-1 supplement
+/// (é, ü, ·, ß) are single bytes in WinAnsi and must never be written in
+/// their multi-byte UTF-8 form — viewers decode those bytes as two wrong
+/// characters (a middot arrived as "Â·", Petra#1).
+fn win_ansi_byte(ch: char) -> Option<u8> {
+    match ch {
+        c if (c as u32) < 0x80 => Some(c as u8),
+        // The CP1252 slot table for 0x80–0x9F (0x81, 0x8D, 0x8F, 0x90 and
+        // 0x9D are unassigned and stay unused).
+        '\u{20AC}' => Some(0x80), // €
+        '\u{201A}' => Some(0x82),
+        '\u{0192}' => Some(0x83),
+        '\u{201E}' => Some(0x84),
+        '\u{2026}' => Some(0x85), // …
+        '\u{2020}' => Some(0x86),
+        '\u{2021}' => Some(0x87),
+        '\u{02C6}' => Some(0x88),
+        '\u{2030}' => Some(0x89),
+        '\u{0160}' => Some(0x8A),
+        '\u{2039}' => Some(0x8B),
+        '\u{0152}' => Some(0x8C),
+        '\u{017D}' => Some(0x8E),
+        '\u{2018}' => Some(0x91),
+        '\u{2019}' => Some(0x92),
+        '\u{201C}' => Some(0x93),
+        '\u{201D}' => Some(0x94),
+        '\u{2022}' => Some(0x95),
+        '\u{2013}' => Some(0x96), // –
+        '\u{2014}' => Some(0x97), // —
+        '\u{02DC}' => Some(0x98),
+        '\u{2122}' => Some(0x99),
+        '\u{0161}' => Some(0x9A),
+        '\u{203A}' => Some(0x9B),
+        '\u{0153}' => Some(0x9C),
+        '\u{017E}' => Some(0x9E),
+        '\u{0178}' => Some(0x9F),
+        // Latin-1 supplement: byte-identical in CP1252.
+        c if (0xA0..=0xFF).contains(&(c as u32)) => Some(c as u8),
+        // C1 control codepoints have no printable WinAnsi glyph.
+        _ => None,
+    }
+}
+
+/// ASCII approximation for a character WinAnsi cannot show, if one exists.
+fn ascii_fallback(ch: char) -> Option<&'static str> {
+    match ch {
+        '→' => Some("->"),
+        '≥' => Some(">="),
+        '≤' => Some("<="),
+        _ => None,
+    }
+}
+
+/// Encode one text line as a PDF string literal body under WinAnsiEncoding,
+/// with PDF's \ ( ) escaped. Characters without a WinAnsi glyph fall back to
+/// a short ASCII approximation or '?'. The result is always exactly one byte
+/// per character — never UTF-8, which was the "Â·" mojibake (Petra#1).
+fn pdf_escape(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
-            '\\' => out.push_str("\\\\"),
-            '(' => out.push_str("\\("),
-            ')' => out.push_str("\\)"),
-            c if (c as u32) < 256 => out.push(c),
-            '—' | '–' => out.push('-'),
-            '→' => out.push_str("->"),
-            '·' => out.push('-'),
-            '≥' => out.push_str(">="),
-            c => out.push(if c.is_ascii() { c } else { '?' }),
+            '\\' => out.extend_from_slice(b"\\\\"),
+            '(' => out.extend_from_slice(b"\\("),
+            ')' => out.extend_from_slice(b"\\)"),
+            c => match win_ansi_byte(c) {
+                Some(b) => out.push(b),
+                None => match ascii_fallback(c) {
+                    Some(rep) => out.extend_from_slice(rep.as_bytes()),
+                    None => out.push(b'?'),
+                },
+            },
         }
     }
     out
@@ -394,14 +584,23 @@ fn build_pdf(lines: &[(u8, String)]) -> Vec<u8> {
     let _ = &mut catalog;
     for (pi, plines) in pages.iter().enumerate() {
         let content_id = first_page + pi * 2 + 1;
-        let mut stream = String::from("BT\n");
+        // The content stream is assembled as raw bytes: pdf_escape already
+        // yields WinAnsi single bytes, and routing them through a UTF-8
+        // String would re-encode them (the "Â·" mojibake this fixes).
+        let mut stream: Vec<u8> = b"BT\n".to_vec();
         for (size, text, yy) in plines {
-            stream.push_str(&format!("/F1 {} Tf 1 0 0 1 {:.1} {:.1} Tm ({}) Tj\n", size, margin, yy, pdf_escape(text)));
+            stream.extend_from_slice(format!("/F1 {} Tf 1 0 0 1 {:.1} {:.1} Tm ", size, margin, yy).as_bytes());
+            stream.push(b'(');
+            stream.extend_from_slice(&pdf_escape(text));
+            stream.extend_from_slice(b") Tj\n");
         }
-        stream.push_str("ET\n");
+        stream.extend_from_slice(b"ET\n");
         let page = format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 {}] /Resources << /Font << /F1 {font_id} 0 R >> >> /Contents {content_id} 0 R >>", page_h as i32).into_bytes();
         objects.push(page);
-        objects.push(format!("<< /Length {} >>\nstream\n{}endstream", stream.len(), stream).into_bytes());
+        let mut content = format!("<< /Length {} >>\nstream\n", stream.len()).into_bytes();
+        content.extend_from_slice(&stream);
+        content.extend_from_slice(b"endstream");
+        objects.push(content);
     }
     // assemble
     let mut out: Vec<u8> = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
@@ -841,5 +1040,216 @@ mod tests {
         let html = to_html(&data);
         assert!(!html.contains("<b>not-markup</b>"), "verified_in_scan leaked as HTML");
         assert!(html.contains("&lt;b&gt;not-markup&lt;/b&gt;"), "expected escaped scan id");
+    }
+
+    /// Test-side inverse of the PDF writer's WinAnsi encoding: decode one
+    /// content-stream byte back to its character (CP1252).
+    fn win_ansi_char(b: u8) -> char {
+        match b {
+            0x80 => '\u{20AC}', 0x82 => '\u{201A}', 0x83 => '\u{0192}', 0x84 => '\u{201E}',
+            0x85 => '\u{2026}', 0x86 => '\u{2020}', 0x87 => '\u{2021}', 0x88 => '\u{02C6}',
+            0x89 => '\u{2030}', 0x8A => '\u{0160}', 0x8B => '\u{2039}', 0x8C => '\u{0152}',
+            0x8E => '\u{017D}', 0x91 => '\u{2018}', 0x92 => '\u{2019}', 0x93 => '\u{201C}',
+            0x94 => '\u{201D}', 0x95 => '\u{2022}', 0x96 => '\u{2013}', 0x97 => '\u{2014}',
+            0x98 => '\u{02DC}', 0x99 => '\u{2122}', 0x9A => '\u{0161}', 0x9B => '\u{203A}',
+            0x9C => '\u{0153}', 0x9E => '\u{017E}', 0x9F => '\u{0178}',
+            other => other as char,
+        }
+    }
+
+    /// The honest automated proof for this hand-rolled writer: it emits
+    /// UNCOMPRESSED content streams, so a tiny extractor reads the visible
+    /// text exactly the way a viewer's text extractor does — pull the bytes
+    /// of every `(…) Tj` literal out of the streams and decode them as
+    /// WinAnsi/CP1252 against the embedded Helvetica font's encoding.
+    /// (Simplification: text containing the literal words "stream"/"endstream"
+    /// is not expected in these tests.)
+    fn pdf_visible_text(pdf: &[u8]) -> String {
+        fn find(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+            hay.get(from..)?.windows(needle.len()).position(|w| w == needle).map(|p| p + from)
+        }
+        let mut out = String::new();
+        let mut search = 0;
+        while let Some(pos) = find(pdf, search, b"stream\n") {
+            let start = pos + b"stream\n".len();
+            let end = find(pdf, start, b"endstream").unwrap_or(pdf.len());
+            let seg = &pdf[start..end];
+            // Collect (…) string literals; the writer escapes \ ( ) inside them.
+            let mut i = 0;
+            while i < seg.len() {
+                if seg[i] == b'(' {
+                    i += 1;
+                    let mut buf: Vec<u8> = Vec::new();
+                    while i < seg.len() && seg[i] != b')' {
+                        if seg[i] == b'\\' && i + 1 < seg.len() {
+                            i += 1;
+                            buf.push(match seg[i] { b'n' => b'\n', b'r' => b'\r', b't' => b'\t', other => other });
+                        } else {
+                            buf.push(seg[i]);
+                        }
+                        i += 1;
+                    }
+                    for b in buf {
+                        out.push(win_ansi_char(b));
+                    }
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            search = end + 1;
+        }
+        // Normalize whitespace: push() wraps lines at 96 bytes, so assertions
+        // must not depend on where the wrap cut a phrase.
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    // ----- Petra#1: encoding / mojibake (byte contract + extraction) -----
+
+    #[test]
+    fn pdf_escape_emits_winansi_single_bytes() {
+        // Byte contract of the encoder: one WinAnsi byte per character, no
+        // UTF-8 lead bytes, documented ASCII approximations for → and ≥.
+        assert_eq!(pdf_escape("·éüß"), vec![0xB7, 0xE9, 0xFC, 0xDF]);
+        assert_eq!(pdf_escape("—–…"), vec![0x97, 0x96, 0x85]);
+        assert_eq!(pdf_escape("→≥"), b"->>=".to_vec());
+        assert_eq!(pdf_escape("a(b)\\c"), b"a\\(b\\)\\\\c".to_vec());
+        // Unknown glyphs fall back to '?' — never to raw multi-byte UTF-8.
+        assert_eq!(pdf_escape("日本語"), vec![b'?', b'?', b'?']);
+    }
+
+    #[test]
+    fn pdf_renders_special_characters_without_mojibake() {
+        let data = ReportData {
+            title: "Prüfung · spécial — Bericht".into(),
+            generated_at: "2099-01-01T00:00:00.000Z".into(),
+            version: "0.0.0".into(),
+            scope: "Scopé → Tëst ≥ 5".into(),
+            ..Default::default()
+        };
+        let pdf = to_pdf(&data);
+        let text = pdf_visible_text(&pdf);
+        // Round-trip: the characters a viewer should see are all there.
+        assert!(text.contains("Prüfung · spécial — Bericht"), "decoded text: {text}");
+        for probe in ["·", "é", "ü", "—"] {
+            assert!(text.contains(probe), "character {probe:?} missing from decoded PDF text");
+        }
+        // Mojibake signatures must be gone: the old writer emitted UTF-8
+        // pairs (0xC2 0xB7 for ·, 0xC3 0xA9 for é) that viewers decode as
+        // "Â·" / "Ã©".
+        assert!(!pdf.windows(2).any(|w| w == [0xC2, 0xB7]), "middot still double-encoded");
+        assert!(!pdf.windows(2).any(|w| w == [0xC3, 0xA9]), "é still double-encoded");
+        // '→'/'≥' have no WinAnsi glyph and are approximated as ASCII.
+        assert!(text.contains("Scopé -> Tëst >= 5"), "ASCII approximations missing: {text}");
+    }
+
+    #[test]
+    fn pdf_truncates_long_titles_with_ellipsis_not_question_mark() {
+        // Petra#1b: "…via Unexpected memory ?" — the old writer replaced the
+        // truncation ellipsis (U+2026) with '?'. It must now render as the
+        // WinAnsi ellipsis glyph (0x85).
+        let mut data = ReportData {
+            title: "Truncation probe".into(),
+            generated_at: "2099-01-01T00:00:00.000Z".into(),
+            version: "0.0.0".into(),
+            ..Default::default()
+        };
+        data.cves.push(Cve {
+            id: "CVE-2099-0001".into(),
+            severity: "high".into(),
+            title: Some("Crash via Unexpected memory allocation when the scanner misses one long advisory title after another until truncation kicks in here".into()),
+            ..Default::default()
+        });
+        let text = pdf_visible_text(&to_pdf(&data));
+        assert!(text.contains('…'), "truncated title must end in an ellipsis glyph: {text}");
+        assert!(!text.contains('?'), "the '?' fallback must not stand in for glyphs: {text}");
+    }
+
+    // ----- Petra#3/#4/#5/#9: report content -----
+
+    #[test]
+    fn exposure_pdf_recommends_actions_and_explains_kev() {
+        let (_dir, db) = seed();
+        let (_, bytes, _) = export(&db, "exposure", "pdf", None).unwrap();
+        let text = pdf_visible_text(&bytes);
+        // Header legend explains KEV at its first occurrence (Petra#4).
+        assert!(text.contains("Legende: KEV = CISA Known Exploited Vulnerability — wird aktiv ausgenutzt"));
+        // "Was tun wir dagegen?" block (Petra#3).
+        assert!(text.contains("Empfohlene Maßnahmen"), "actions block missing: {text}");
+        assert!(text.contains("openssl in Report Demo Project auf 3.0.9 aktualisieren"), "action line missing: {text}");
+        assert!(text.contains("wird aktiv ausgenutzt (CISA KEV)"), "KEV hint missing: {text}");
+        assert!(text.contains("1 von 1 offenen Funden sind mit einem Update behebbar"), "coverage line missing: {text}");
+    }
+
+    #[test]
+    fn html_exposure_report_has_the_same_actions_block() {
+        let (_dir, db) = seed();
+        let (_, bytes, _) = export(&db, "exposure", "html", None).unwrap();
+        let html = String::from_utf8(bytes).unwrap();
+        assert!(html.contains("Empfohlene Maßnahmen"));
+        assert!(html.contains("openssl in Report Demo Project auf 3.0.9 aktualisieren"));
+        assert!(html.contains("1 von 1 offenen Funden sind mit einem Update behebbar"));
+    }
+
+    #[test]
+    fn pdf_shows_placeholder_instead_of_git_hash_fix_versions() {
+        let (_dir, db) = seed();
+        {
+            let c = db.lock();
+            c.execute(
+                "UPDATE findings SET fix_versions = '[\"c45d7c49ea75133e52ab22a8e9e13173938e36ff\"]' WHERE id = ?1",
+                params![FINDING_ID],
+            )
+            .unwrap();
+        }
+        let (_, bytes, _) = export(&db, "findings", "pdf", None).unwrap();
+        let text = pdf_visible_text(&bytes);
+        assert!(!text.contains("c45d7c49"), "raw hash leaked into the PDF: {text}");
+        assert!(text.contains("Fix per Entwicklerstand (noch nicht als Version veröffentlicht)"), "placeholder missing: {text}");
+        // A real version keeps printing as one.
+        let (_d2, db2) = seed();
+        let (_, b2, _) = export(&db2, "findings", "pdf", None).unwrap();
+        assert!(pdf_visible_text(&b2).contains("fix 3.0.9"));
+    }
+
+    #[test]
+    fn pdf_marks_overdue_kev_deadlines() {
+        let (_dir, db) = seed();
+        {
+            let c = db.lock();
+            c.execute("UPDATE cves SET kev_due_date = '2000-01-01' WHERE id = ?1", params![CVE_ID]).unwrap();
+        }
+        let (_, bytes, _) = export(&db, "exposure", "pdf", None).unwrap();
+        let text = pdf_visible_text(&bytes);
+        assert!(text.contains("due 2000-01-01 (overdue "), "overdue marker missing: {text}");
+        // A future deadline carries no marker.
+        {
+            let c = db.lock();
+            c.execute("UPDATE cves SET kev_due_date = '2099-12-31' WHERE id = ?1", params![CVE_ID]).unwrap();
+        }
+        let (_, bytes, _) = export(&db, "exposure", "pdf", None).unwrap();
+        let text = pdf_visible_text(&bytes);
+        assert!(text.contains("due 2099-12-31"), "future due date missing: {text}");
+        assert!(!text.contains("overdue"), "future deadline must not be marked overdue");
+    }
+
+    #[test]
+    fn empty_remediation_reports_explain_themselves() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("trace.db")).unwrap();
+        let (_, pdf, _) = export(&db, "remediation", "pdf", None).unwrap();
+        let text = pdf_visible_text(&pdf);
+        assert!(text.contains("keine Findings erfasst"), "honest empty-state missing in PDF: {text}");
+        let (_, html, _) = export(&db, "remediation", "html", None).unwrap();
+        assert!(String::from_utf8(html).unwrap().contains("keine Findings erfasst"), "honest empty-state missing in HTML");
+    }
+
+    #[test]
+    fn version_like_distinguishes_versions_from_revisions() {
+        for v in ["3.0.9", "1.2.3", "v1.2.3-beta.1", "120.0.6099.129", "2.0", "20240101"] {
+            assert!(is_version_like(v), "{v} should count as a released version");
+        }
+        for v in ["c45d7c49ea75133e52ab22a8e9e13173938e36ff", "deadbeef", "0123456789abcdef0123", "next", "main", "", "HEAD", "release/1.2", "1..2", "v"] {
+            assert!(!is_version_like(v), "{v} should NOT count as a released version");
+        }
     }
 }
