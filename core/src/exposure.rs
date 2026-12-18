@@ -129,18 +129,85 @@ pub struct Explanation {
     pub risk_level: String,
 }
 
+/// Findings the user ignored for this vulnerability. `asset_hits_for_cve`
+/// excludes ignored findings, but the explanation must still name the ignore
+/// decision instead of wrongly claiming that nothing matches (B5).
+fn ignored_hits_for_cve(c: &rusqlite::Connection, vuln: &str) -> Result<Vec<AssetHit>> {
+    let mut stmt = c.prepare(
+        "SELECT f.id, p.id, p.name, f.component_id, comp.name, comp.version, f.status, f.severity, f.engine, f.fix_versions, f.verified_at IS NOT NULL
+         FROM findings f JOIN projects p ON p.id = f.project_id JOIN components comp ON comp.id = f.component_id
+         WHERE (f.cve_id = ?1 OR f.vuln_id = ?1) AND f.status = 'ignored' ORDER BY f.severity, p.name LIMIT 200",
+    )?;
+    let rows = stmt
+        .query_map(params![vuln], |r| {
+            Ok(AssetHit {
+                finding_id: r.get(0)?,
+                project_id: r.get(1)?,
+                project_name: r.get(2)?,
+                component_id: r.get(3)?,
+                component_name: r.get(4)?,
+                component_version: r.get(5)?,
+                status: r.get(6)?,
+                severity: r.get::<_, String>(7)?,
+                engine: r.get::<_, String>(8)?,
+                fix_versions: json_vec(r.get(9)?),
+                verified: r.get::<_, i64>(10)? != 0,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Reason and date of the recorded ignore decision for this vulnerability
+/// (the project-level ignore API stores them in `ignored_vulns`).
+fn ignore_reason_and_date(c: &rusqlite::Connection, vuln: &str) -> Option<(String, String)> {
+    let mut stmt = c.prepare(
+        "SELECT reason, created_at FROM ignored_vulns
+         WHERE vuln_id = ?1 OR vuln_id IN (SELECT vuln_id FROM findings WHERE cve_id = ?1 OR vuln_id = ?1)
+         ORDER BY created_at LIMIT 1",
+    ).ok()?;
+    match stmt.query_row(params![vuln], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))) {
+        Ok((reason, date)) => Some((reason.filter(|r| !r.trim().is_empty()).unwrap_or_else(|| "no reason recorded".into()), date.chars().take(10).collect())),
+        Err(_) => None,
+    }
+}
+
+/// The smallest fix version above the installed one — the upgrade target.
+/// Finding-level fix versions (scanner view) and the CVE's branch list are
+/// one candidate set; versions at or below the installed one are not
+/// applicable (S18).
+fn pick_applicable_fix(installed: Option<&str>, finding_fixes: &[String], cve_fixes: &[String]) -> Option<String> {
+    let installed = installed?;
+    let mut candidates: Vec<&str> = finding_fixes.iter().chain(cve_fixes.iter()).map(|s| s.as_str())
+        .filter(|f| *f != "*" && !f.trim().is_empty() && crate::version::compare(installed, f) == std::cmp::Ordering::Less)
+        .collect();
+    candidates.sort_by(|a, b| crate::version::compare(a, b));
+    candidates.dedup();
+    candidates.first().map(|f| (*f).to_string())
+}
+
 /// Plain-language risk explanation for a CVE, built only from evidence held
 /// in the local database.
 pub fn explain(db: &Db, cve_id: &str) -> Result<Explanation> {
     let cve = crate::cve::cve_detail(db, cve_id)?;
-    let c = db.lock();
-    let hits = crate::feed::asset_hits_for_cve(&c, cve_id)?;
-    drop(c);
+    let (hits, ignored, ignore_meta) = {
+        let c = db.lock();
+        let hits = crate::feed::asset_hits_for_cve(&c, cve_id)?;
+        let ignored = ignored_hits_for_cve(&c, cve_id)?;
+        let meta = ignore_reason_and_date(&c, cve_id);
+        (hits, ignored, meta)
+    };
     let cve = cve.unwrap_or_else(|| Cve { id: cve_id.to_string(), severity: "unknown".into(), ..Default::default() });
     let mut s: Vec<String> = Vec::new();
     let mut signals: Vec<(String, String)> = Vec::new();
     let active: Vec<&AssetHit> = hits.iter().filter(|h| h.status == "open" || h.status == "in_progress" || h.status == "resolved").collect();
     let verified_only = !hits.is_empty() && active.is_empty();
+    let ignored_only = hits.is_empty() && !ignored.is_empty();
+    let ignore_clause = match &ignore_meta {
+        Some((reason, date)) if !date.is_empty() => format!(" on {date} ({reason})"),
+        Some((reason, _)) => format!(" ({reason})"),
+        None => " (no reason recorded)".to_string(),
+    };
     let title = cve.title.clone().or_else(|| cve.summary.clone()).unwrap_or_else(|| cve.id.clone());
 
     if cve.id.starts_with("GHSA-") || cve.id.starts_with("PYSEC-") || cve.id.starts_with("RUSTSEC-") || cve.id.starts_with("GO-") {
@@ -149,6 +216,23 @@ pub fn explain(db: &Db, cve_id: &str) -> Result<Explanation> {
     if active.is_empty() {
         if verified_only {
             s.push("No current component in your projects is affected. The previously matched finding was verified as remediated.".into());
+        } else if ignored_only {
+            let projects: Vec<String> = {
+                let mut v: Vec<String> = ignored.iter().map(|h| h.project_name.clone()).collect();
+                v.dedup();
+                v
+            };
+            let first = &ignored[0];
+            s.push(format!(
+                "You ignored this advisory{} — treated as accepted risk.",
+                ignore_clause
+            ));
+            s.push(format!(
+                "This advisory still matches {} ({}) in {} of your projects.",
+                first.component_name,
+                first.component_version.clone().unwrap_or_else(|| "version unknown".into()),
+                projects.len()
+            ));
         } else {
             s.push("None of the components recorded in your projects currently match this vulnerability.".into());
         }
@@ -168,14 +252,32 @@ pub fn explain(db: &Db, cve_id: &str) -> Result<Explanation> {
             if active.len() == 1 { "" } else { "s" },
             projects.join(", ")
         ));
-        let verified = active.iter().any(|h| h.status == "resolved");
+        let verified = active.iter().any(|h| h.status == "resolved" && h.verified);
+        let resolved_unverified = active.iter().any(|h| h.status == "resolved" && !h.verified);
         let open = active.iter().any(|h| h.status == "open" || h.status == "in_progress");
         if verified { s.push("At least one finding is remediated and verified by rescan.".into()); }
+        if resolved_unverified { s.push("At least one finding is marked resolved but has not been verified by a rescan yet.".into()); }
         if open { s.push(format!("{} finding{} still open or in progress.", active.iter().filter(|a| a.status != "resolved").count(), if active.len() == 1 { "" } else { "s" })); }
     }
+    let installed_version = active.first().and_then(|h| h.component_version.clone());
+    let applicable_fix = if active.is_empty() { None } else { pick_applicable_fix(installed_version.as_deref(), &active[0].fix_versions, &cve.fix_versions) };
+    let fix_list = cve.fix_versions.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
     let fix_known = !cve.fix_versions.is_empty();
-    if fix_known {
-        s.push(format!("A fix version is known: {}.", cve.fix_versions.iter().take(4).cloned().collect::<Vec<_>>().join(", ")));
+    if fix_known && !active.is_empty() {
+        match &applicable_fix {
+            Some(f) => {
+                let mut others: Vec<String> = active[0].fix_versions.iter().chain(cve.fix_versions.iter())
+                    .filter(|x| x.as_str() != "*" && x.as_str() != f.as_str()).cloned().collect();
+                others.sort_by(|a, b| crate::version::compare(a, b));
+                others.dedup();
+                let mut t = format!("A fix version is known: {f} — the smallest applicable upgrade from installed version {}.", installed_version.clone().unwrap_or_default());
+                if !others.is_empty() { t.push_str(&format!(" Other fixed branches: {}.", others.join(", "))); }
+                s.push(t);
+            }
+            None => s.push(format!("A fix version is known: {fix_list}.")),
+        }
+    } else if fix_known {
+        s.push(format!("A fix version is known: {fix_list}."));
     } else if !active.is_empty() {
         match active[0].fix_versions.first() {
             Some(f) if f != "*" => s.push(format!("The scanner reports fix version {f} for this package.")),
@@ -198,19 +300,183 @@ pub fn explain(db: &Db, cve_id: &str) -> Result<Explanation> {
     if let Some(e) = cve.epss_score { signals.push(("EPSS".into(), format!("{:.4} · {:.1}%", e, e * 100.0))); }
     if cve.kev { signals.push(("CISA KEV".into(), cve.kev_date_added.clone().unwrap_or_else(|| "listed".into()))); }
     signals.push(("Known exploit".into(), if cve.has_exploit || cve.kev { cve.exploit_maturity.clone().unwrap_or_else(|| "public reporting".into()) } else { "none identified".into() }));
-    signals.push(("Affected assets".into(), if active.is_empty() { if verified_only { "verified remediated".into() } else { "none".into() } } else { format!("{} finding(s) in {}", active.len(), {
+    signals.push(("Affected assets".into(), if active.is_empty() { if verified_only { "verified remediated".into() } else if ignored_only { "ignored (accepted risk)".into() } else { "none".into() } } else { format!("{} finding(s) in {}", active.len(), {
         let mut v: Vec<String> = active.iter().map(|h| h.project_name.clone()).collect(); v.dedup(); v.join(", ")
     }) }));
-    signals.push(("Fix".into(), if fix_known { cve.fix_versions.iter().take(3).cloned().collect::<Vec<_>>().join(", ") } else if active.is_empty() { "—".into() } else { active[0].fix_versions.first().cloned().unwrap_or_else(|| "not available".into()) }));
+    signals.push(("Fix".into(), if !active.is_empty() {
+        let mut v: Vec<String> = Vec::new();
+        if let Some(f) = &applicable_fix { v.push(f.clone()); }
+        for x in active[0].fix_versions.iter().chain(cve.fix_versions.iter()) { if x.as_str() != "*" && !v.contains(x) { v.push(x.clone()); } }
+        if v.is_empty() { "not available".into() } else { v.join(", ") }
+    } else if fix_known { cve.fix_versions.iter().take(3).cloned().collect::<Vec<_>>().join(", ") } else { "—".into() }));
 
     let recommendation = if !active.is_empty() && active.iter().any(|h| h.status != "resolved") {
-        if let Some(f) = active[0].fix_versions.first().filter(|f| *f != "*") {
+        let fix_target = applicable_fix.clone().or_else(|| active[0].fix_versions.first().filter(|f| *f != "*").cloned());
+        if let Some(f) = fix_target {
             format!("Update {} ({}) to {} or later, then run a rescan to verify.", active[0].component_name, active[0].component_version.clone().unwrap_or_default(), f)
         } else if cve.kev {
             "No fix is recorded. Treat as urgent: apply vendor workarounds, restrict exposure and re-check for an update.".into()
         } else { "Check the vendor advisory and package registry for a fixed version, then rescan.".into() }
-    } else if verified_only { "No action required. The fix was verified.".into() } else { "No action required for your recorded assets.".into() };
+    } else if verified_only {
+        "No action required. The fix was verified.".into()
+    } else if ignored_only {
+        format!("No action required — ignored by you{}.", ignore_clause)
+    } else {
+        "No action required for your recorded assets.".into()
+    };
 
     let risk_level = if active.is_empty() { "none".into() } else if cve.kev || cve.severity == "critical" { "urgent".into() } else if cve.severity == "high" { "high".into() } else { "moderate".into() };
     Ok(Explanation { headline: format!("{} · {}", cve.id, title), sentences: s, signals, recommendation, risk_level })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Db;
+    use rusqlite::params;
+
+    fn seed_asset(db: &Db, component: &str, version: &str) {
+        let ts = crate::db::now();
+        let c = db.lock();
+        c.execute("INSERT INTO projects (id, name, kind, source_type, created_at, updated_at) VALUES ('p1','Alpha','repo','local',?1,?1)", params![ts]).unwrap();
+        c.execute("INSERT INTO components (id, project_id, name, version, ecosystem, created_at, updated_at) VALUES ('c1','p1',?1,?2,'cargo',?3,?3)", params![component, version, ts]).unwrap();
+    }
+
+    fn seed_finding(db: &Db, id: &str, vid: &str, status: &str, fixes: &str, verified_at: Option<&str>) {
+        let ts = crate::db::now();
+        let c = db.lock();
+        c.execute(
+            "INSERT INTO findings (id, project_id, component_id, vuln_id, cve_id, engine, severity, status, fix_versions, first_seen, last_seen, status_changed_at, verified_at)
+             VALUES (?1,'p1','c1',?2,?2,'test','high',?3,?4,?5,?5,?5,?6)",
+            params![id, vid, status, fixes, ts, verified_at],
+        ).unwrap();
+    }
+
+    /// B5 red test: a finding the user ignored (with reason) must be explained
+    /// as an accepted risk naming the ignore decision — never as "none match".
+    #[test]
+    fn ignored_finding_is_named_as_accepted_risk_not_no_match() {
+        let db = Db::open_in_memory().unwrap();
+        seed_asset(&db, "zbus_names", "4.3.5");
+        seed_finding(&db, "f1", "RUSTSEC-2026-0543", "ignored", "[]", None);
+        {
+            let c = db.lock();
+            c.execute("INSERT INTO ignored_vulns (project_id, vuln_id, reason, created_at) VALUES ('p1','RUSTSEC-2026-0543','not network-exposed','2026-09-14T08:00:00.000Z')", []).unwrap();
+        }
+        let e = explain(&db, "RUSTSEC-2026-0543").unwrap();
+        let joined = e.sentences.join("\n");
+        assert!(joined.contains("You ignored this advisory on 2026-09-14 (not network-exposed) — treated as accepted risk"), "must name date before reason, got: {joined}");
+        assert!(joined.contains("treated as accepted risk"), "must state accepted risk, got: {joined}");
+        assert!(joined.contains("zbus_names") && joined.contains("4.3.5"), "must state the still-matching component, got: {joined}");
+        assert!(!joined.contains("None of the components recorded in your projects currently match"), "B5: must never claim no match, got: {joined}");
+        assert!(!e.recommendation.contains("No action required for your recorded assets."), "B5: must not use the no-match recommendation, got: {}", e.recommendation);
+        assert!(e.recommendation.starts_with("No action required — ignored by you on"), "got: {}", e.recommendation);
+    }
+
+    /// F1 must keep its verified form: open finding, no verification claims.
+    #[test]
+    fn open_finding_keeps_the_verified_explanation_form() {
+        let db = Db::open_in_memory().unwrap();
+        seed_asset(&db, "zbus_names", "4.3.5");
+        seed_finding(&db, "f1", "CVE-2026-0001", "open", "[\"6.4.6\"]", None);
+        let e = explain(&db, "CVE-2026-0001").unwrap();
+        let joined = e.sentences.join("\n");
+        assert!(joined.contains("This vulnerability affects zbus_names (4.3.5)"), "got: {joined}");
+        assert!(joined.contains("1 finding still open or in progress."), "got: {joined}");
+        assert_eq!(e.recommendation, "Update zbus_names (4.3.5) to 6.4.6 or later, then run a rescan to verify.", "got: {}", e.recommendation);
+        assert!(!joined.contains("verified by rescan"), "open + never verified must carry no verification sentence, got: {joined}");
+    }
+
+    fn seed_cve(db: &Db, id: &str, fix_versions: &str) {
+        let ts = crate::db::now();
+        let c = db.lock();
+        c.execute("INSERT INTO cves (id, severity, fix_versions, created_at, updated_at) VALUES (?1,'high',?2,?3,?3)", params![id, fix_versions, ts]).unwrap();
+    }
+
+    /// S18: the sentence must lead with the smallest applicable branch and
+    /// label the rest, and the recommendation must agree with it.
+    #[test]
+    fn fix_versions_are_consolidated_to_the_smallest_applicable_branch() {
+        let db = Db::open_in_memory().unwrap();
+        seed_asset(&db, "zbus_names", "5.4.21");
+        seed_finding(&db, "f1", "CVE-2026-0002", "open", "[\"6.4.6\"]", None);
+        seed_cve(&db, "CVE-2026-0002", "[\"8.3.7\",\"8.2.5\",\"8.1.7\",\"7.3.8\",\"6.4.6\"]");
+        let e = explain(&db, "CVE-2026-0002").unwrap();
+        let fix_sentence = e.sentences.iter().find(|s| s.contains("fix version")).expect("a fix sentence exists").clone();
+        assert!(fix_sentence.starts_with("A fix version is known: 6.4.6"), "must lead with the applicable branch, got: {fix_sentence}");
+        assert!(fix_sentence.contains("smallest applicable upgrade from installed version 5.4.21"), "got: {fix_sentence}");
+        assert!(fix_sentence.contains("Other fixed branches: 7.3.8, 8.1.7, 8.2.5, 8.3.7."), "got: {fix_sentence}");
+        assert!(fix_sentence.find("6.4.6").unwrap() < fix_sentence.find("8.3.7").unwrap(), "applicable branch before the rest");
+        assert_eq!(e.recommendation, "Update zbus_names (5.4.21) to 6.4.6 or later, then run a rescan to verify.", "got: {}", e.recommendation);
+    }
+
+    /// S10 (lib side): resolved without a verifying rescan must not claim
+    /// "verified by rescan" — it must say the verification is missing.
+    #[test]
+    fn resolved_without_verification_is_labelled_not_verified() {
+        let db = Db::open_in_memory().unwrap();
+        seed_asset(&db, "lodash", "4.17.20");
+        seed_finding(&db, "f1", "CVE-2026-0003", "resolved", "[\"4.17.21\"]", None);
+        let e = explain(&db, "CVE-2026-0003").unwrap();
+        let joined = e.sentences.join("\n");
+        assert!(!joined.contains("verified by rescan"), "resolved-unverified must not claim verification, got: {joined}");
+        assert!(joined.contains("not been verified"), "must state the missing verification, got: {joined}");
+    }
+
+    /// F3 must keep its verified form.
+    #[test]
+    fn verified_finding_keeps_the_verified_explanation_form() {
+        let db = Db::open_in_memory().unwrap();
+        seed_asset(&db, "lodash", "4.17.21");
+        seed_finding(&db, "f1", "CVE-2026-0004", "verified", "[\"4.17.21\"]", Some("2026-09-14T08:00:00.000Z"));
+        let e = explain(&db, "CVE-2026-0004").unwrap();
+        let joined = e.sentences.join("\n");
+        assert!(joined.contains("The previously matched finding was verified as remediated."), "got: {joined}");
+        assert_eq!(e.recommendation, "No action required. The fix was verified.");
+    }
+
+    /// F5 must keep its no-match form (a CVE with no findings at all).
+    #[test]
+    fn no_findings_keeps_the_no_match_form() {
+        let db = Db::open_in_memory().unwrap();
+        let e = explain(&db, "CVE-2026-9999").unwrap();
+        assert!(e.sentences.iter().any(|s| s == "None of the components recorded in your projects currently match this vulnerability."));
+        assert_eq!(e.recommendation, "No action required for your recorded assets.");
+    }
+
+    /// B5 guard: ignored findings must not override an active one — the open
+    /// form stays authoritative when both exist.
+    #[test]
+    fn ignored_findings_do_not_override_active_ones() {
+        let db = Db::open_in_memory().unwrap();
+        seed_asset(&db, "zbus_names", "4.3.5");
+        seed_finding(&db, "f1", "CVE-2026-0005", "open", "[\"6.4.6\"]", None);
+        {
+            // second engine so the (project, component, vuln, engine) unique
+            // key allows a parallel ignored finding for the same advisory
+            let ts = crate::db::now();
+            let c = db.lock();
+            c.execute("INSERT INTO findings (id, project_id, component_id, vuln_id, cve_id, engine, severity, status, fix_versions, first_seen, last_seen, status_changed_at) VALUES ('f2','p1','c1','CVE-2026-0005','CVE-2026-0005','test2','high','ignored','[]',?1,?1,?1)", params![ts]).unwrap();
+            c.execute("INSERT INTO ignored_vulns (project_id, vuln_id, reason, created_at) VALUES ('p1','CVE-2026-0005','duplicate tracking','2026-09-10T08:00:00.000Z')", []).unwrap();
+        }
+        let e = explain(&db, "CVE-2026-0005").unwrap();
+        let joined = e.sentences.join("\n");
+        assert!(joined.contains("This vulnerability affects zbus_names (4.3.5)"), "got: {joined}");
+        assert!(!joined.contains("You ignored this advisory"), "ignored branch must not fire next to an active finding, got: {joined}");
+    }
+
+    /// B5 robustness: an ignored finding without an ignored_vulns row (ignore
+    /// set only via status change) still names the ignore state, with a
+    /// "(no reason recorded)" clause and the finding's own date.
+    #[test]
+    fn ignored_finding_without_ignore_record_falls_back_to_no_reason() {
+        let db = Db::open_in_memory().unwrap();
+        seed_asset(&db, "zbus_names", "4.3.5");
+        seed_finding(&db, "f1", "RUSTSEC-2026-0544", "ignored", "[]", None);
+        let e = explain(&db, "RUSTSEC-2026-0544").unwrap();
+        let joined = e.sentences.join("\n");
+        assert!(joined.contains("You ignored this advisory") && joined.contains("treated as accepted risk"), "got: {joined}");
+        assert!(joined.contains("(no reason recorded)"), "got: {joined}");
+        assert!(e.recommendation.starts_with("No action required — ignored by you"), "got: {}", e.recommendation);
+    }
 }
