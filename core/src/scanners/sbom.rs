@@ -18,16 +18,25 @@ pub async fn syft_version(client: &reqwest::Client) -> Option<String> {
 }
 
 /// Run syft against a local path or container image and return CycloneDX JSON text.
-pub async fn generate_with_syft(target: &str, is_image: bool, timeout_secs: u64) -> Result<String> {
+/// `excludes` (WP4) carries the project's exclude patterns translated into
+/// Syft's `--exclude` glob dialect (see `crate::exclude::Excludes::syft_args`);
+/// an empty slice passes no flags, so image scans and non-scoped projects are
+/// unchanged. Excluded directories are pruned by Syft itself, so packages from
+/// excluded trees never enter the generated SBOM.
+pub async fn generate_with_syft(target: &str, is_image: bool, timeout_secs: u64, excludes: &[String]) -> Result<String> {
     dbg_which(ENGINE_SYFT)?;
     let dir = super::temp_workdir("sbom")?;
     let out = dir.join("sbom.cdx.json");
     let spec = if is_image { format!("registry:{target}") } else { format!("dir:{target}") };
-    let args = vec![
+    let mut args = vec![
         "scan".to_string(), spec,
         "-o".to_string(), format!("cyclonedx-json={}", out.display()),
         "-q".to_string(),
     ];
+    for e in excludes {
+        args.push("--exclude".to_string());
+        args.push(e.clone());
+    }
     let res = run_cmd(ENGINE_SYFT, &args, timeout_secs, &[]).await?;
     let text = std::fs::read_to_string(&out).map_err(|_| anyhow!("syft did not produce an SBOM. {} {}", res.stderr.trim(), res.stdout.trim()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -340,7 +349,7 @@ pub fn export_vex(project: &Project, findings: &[Finding]) -> Value {
 /// Try to create a CycloneDX SBOM from a plain directory using Syft. Returns
 /// None when Syft is unavailable so callers can fall back to package parsers.
 pub async fn generate_sbom_text(target: &str, is_image: bool, timeout_secs: u64) -> Result<String> {
-    generate_with_syft(target, is_image, timeout_secs).await
+    generate_with_syft(target, is_image, timeout_secs, &[]).await
 }
 
 pub fn engine_name_for_osv() -> &'static str { ENGINE_OSV }

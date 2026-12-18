@@ -78,6 +78,23 @@ go install github.com/google/osv-scanner/v2/cmd/osv-scanner@latest
 - Disable an engine that is slow or unwanted: **System → Scanners**, `trace settings set engines '{"syft":true,"grype":false,"osv":true,"trivy":true}'` or the `{"engines": {...}}` settings patch — the per-engine toggles live in the `engines` object.
 - `scanner_timeout_seconds` (default 900) bounds each external tool; grype gets an additional allowance for its database update.
 
+## Excluding paths
+
+Every project can carry **exclude patterns** — directories or files taken out of *every* scan of that project, so intentional example/vulnerable apps or test fixtures do not distort the picture of the real codebase.
+
+- **Set them** in the UI (**Assets → project → Edit → Exclude patterns**, comma- or newline-separated), via the API (`PATCH /api/projects/{id}` with `"exclude_patterns": [...]`), or from the CLI (`trace project add <name> --path <dir> --exclude examples --exclude '*.spec.js'` to set them at creation, `trace project exclude <id> --set examples --set '*.spec.js'` to replace the list, `--clear` to remove all, no flags to show them).
+- **Semantics** — patterns match paths relative to the project root, case-insensitively:
+  | Pattern | Effect |
+  |---|---|
+  | `examples` | a directory (or file) of that name is excluded at **every** depth |
+  | `test-fixtures` | same segment rule for a bare name |
+  | `examples/**` | `examples/` itself and everything below it |
+  | `*.spec.js` | any file (or directory) whose name matches the glob, at every depth (`*` never crosses `/`) |
+  | `src/generated` | exactly this path relative to the root, including the directory itself |
+- **Limits**: at most 64 patterns, each at most 200 characters; duplicates, empties and `./`/`/` decorations are normalized away; invalid globs are rejected (API: 400, CLI: error).
+- **Enforced everywhere the inventory is discovered**: the shared walker (manifests and standalone SBOM files), the Cargo direct-flag walker and the Syft catalog scan (patterns are translated to Syft `--exclude` globs). Image, machine and SBOM-import scans have no project tree and are never filtered. OSV-Scanner/Trivy still walk the tree, but their findings can only attach to recorded components — packages from excluded paths are never recorded, so their findings cannot surface.
+- **Effect on rescans**: the inventory is replaced per scan. Components that live under a now-excluded path disappear from the project on the next rescan and their findings leave the open set with their component (a package that also exists outside the excluded paths keeps its component and finding). Removing the patterns and rescanning re-detects everything — both directions are deterministic.
+
 ## SBOM
 
 - **Recorded**: the last scan's SBOM is stored (`sboms` table) and downloadable from the project's **SBOM** tab or `GET /api/projects/{id}/sbom`.

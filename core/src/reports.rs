@@ -485,6 +485,7 @@ mod tests {
                 local_path: None,
                 description: Some("seeded for report tests".into()),
                 tags: vec!["test".into()],
+                ..Default::default()
             },
         )
         .unwrap();

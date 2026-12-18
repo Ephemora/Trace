@@ -8,6 +8,7 @@ pub mod cve;
 pub mod db;
 pub mod engine;
 pub mod evidence;
+pub mod exclude;
 pub mod exposure;
 pub mod log;
 pub mod machine;

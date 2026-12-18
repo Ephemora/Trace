@@ -211,6 +211,9 @@ pub struct Project {
     pub last_scan_status: Option<String>,
     pub schedule: Option<ScanSchedule>,
     pub tags: Vec<String>,
+    /// Scan exclude patterns (WP4): directories/files taken out of every scan
+    /// of this project. Semantics documented in `crate::exclude`.
+    pub exclude_patterns: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

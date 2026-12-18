@@ -61,10 +61,15 @@ fn record_git_path(db: &Db, project_id: &str, path: &str) {
 /// for scanning nor offered to the fixers — a "fix" click can therefore
 /// never rewrite files of other projects. The skip list is shared with the
 /// manifest walkers in `manifests.rs` so both discoveries stay in sync.
-fn collect_project_files(root: &Path, want: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
+///
+/// WP4: the project's exclude patterns prune matching directories before
+/// descent (the whole subtree disappears) and drop matching files before they
+/// are reported — for manifests and standalone SBOM files alike. See
+/// `crate::exclude` for the pattern semantics.
+fn collect_project_files(root: &Path, want: &dyn Fn(&str) -> bool, excl: &crate::exclude::Excludes) -> Vec<PathBuf> {
     let skip = crate::manifests::WALK_SKIP_DIRS;
     let mut out = Vec::new();
-    fn walk(dir: &Path, depth: usize, skip: &[&str], out: &mut Vec<PathBuf>, want: &dyn Fn(&str) -> bool) {
+    fn walk(dir: &Path, rel: &str, depth: usize, skip: &[&str], excl: &crate::exclude::Excludes, out: &mut Vec<PathBuf>, want: &dyn Fn(&str) -> bool) {
         if depth > 5 || out.len() > 400 { return; }
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         for e in rd.flatten() {
@@ -75,15 +80,19 @@ fn collect_project_files(root: &Path, want: &dyn Fn(&str) -> bool) -> Vec<PathBu
             // and never inventoried.
             let Ok(ft) = e.file_type() else { continue };
             if ft.is_symlink() { continue; }
+            let erel = if rel.is_empty() { fname.clone() } else { format!("{rel}/{fname}") };
+            // WP4: an excluded directory is pruned before descent, an excluded
+            // file is never reported (checked before every other rule).
+            if excl.matches(&erel) { continue; }
             if ft.is_dir() {
                 if skip.contains(&fname.as_str()) || fname.starts_with('.') && fname != "." { continue; }
-                walk(&p, depth + 1, skip, out, want);
+                walk(&p, &erel, depth + 1, skip, excl, out, want);
             } else if want(&fname) {
                 out.push(p);
             }
         }
     }
-    walk(root, 0, &skip, &mut out, want);
+    walk(root, "", 0, &skip, excl, &mut out, want);
     out.sort();
     out
 }
@@ -91,7 +100,15 @@ fn collect_project_files(root: &Path, want: &dyn Fn(&str) -> bool) -> Vec<PathBu
 /// Collect dependency manifests inside a directory (bounded depth, skipping
 /// dependency and build directories).
 pub fn find_manifests(root: &Path) -> Vec<PathBuf> {
-    let mut out = collect_project_files(root, &|fname| crate::manifests::is_manifest(fname));
+    find_manifests_excluding(root, &crate::exclude::Excludes::default())
+}
+
+/// Same as `find_manifests`, but with the project's exclude patterns applied
+/// (WP4). Used by the scan pipeline; the fixer paths keep the unfiltered
+/// variant (a fix must still be able to reach a manifest the user scoped out
+/// of *scanning*).
+pub fn find_manifests_excluding(root: &Path, excl: &crate::exclude::Excludes) -> Vec<PathBuf> {
+    let mut out = collect_project_files(root, &|fname| crate::manifests::is_manifest(fname), excl);
     // Prefer lockfiles over manifests when both exist in the same directory
     let locks = ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "Pipfile.lock", "Cargo.lock", "go.mod", "packages.lock.json", "Gemfile.lock", "composer.lock"];
     out.retain(|p| {
@@ -115,7 +132,13 @@ pub fn find_manifests(root: &Path) -> Vec<PathBuf> {
 /// a file is trusted, so a foreign JSON that happens to end in `.cdx.json` is
 /// reported as a warning, never ingested. See `merge_standalone_sboms`.
 pub fn find_sbom_files(root: &Path) -> Vec<PathBuf> {
-    collect_project_files(root, &|fname| fname.ends_with(".cdx.json") || fname.ends_with(".spdx.json"))
+    find_sbom_files_excluding(root, &crate::exclude::Excludes::default())
+}
+
+/// Same as `find_sbom_files`, but with the project's exclude patterns applied
+/// (WP4): a standalone SBOM under an excluded path is not ingested.
+pub fn find_sbom_files_excluding(root: &Path, excl: &crate::exclude::Excludes) -> Vec<PathBuf> {
+    collect_project_files(root, &|fname| fname.ends_with(".cdx.json") || fname.ends_with(".spdx.json"), excl)
 }
 
 /// Read one candidate SBOM file under the ingestion guards: symlinks are never
@@ -160,7 +183,10 @@ struct SbomFileMerge {
 /// OSV-Scanner (`--sbom`) and Grype engines consume, so SBOM-only components
 /// are vulnerability-matched like lockfile components.
 fn merge_standalone_sboms(project: &Project, root: &Path, current: &str) -> Result<(String, SbomFileMerge)> {
-    let files = find_sbom_files(root);
+    // WP4: standalone SBOM files under an excluded path are not ingested —
+    // the discovery walkers enforce the same patterns as the manifest walk.
+    let excl = crate::exclude::Excludes::from_normalized(&project.exclude_patterns);
+    let files = find_sbom_files_excluding(root, &excl);
     let mut summary = SbomFileMerge { files: files.len(), ..Default::default() };
     if files.is_empty() {
         return Ok((current.to_string(), summary));
@@ -307,6 +333,9 @@ struct Prepared {
     path: PathBuf,
     sbom_text: String,
     generated_by: String,
+    /// WP4: the project's compiled exclude patterns. Empty for sources without
+    /// a project tree (image, machine, sbom import).
+    excl: crate::exclude::Excludes,
 }
 
 async fn prepare_source(db: &Db, project: &Project, run: &mut ScanRun, req: &ScanRequest) -> Result<Option<Prepared>, anyhow::Error> {
@@ -315,6 +344,9 @@ async fn prepare_source(db: &Db, project: &Project, run: &mut ScanRun, req: &Sca
     let mut sbom_text;
     let generated_by;
     let path;
+    // WP4: exclude patterns only scope real project trees (local/git); image,
+    // machine and SBOM-import sources have no project tree to walk.
+    let mut excl = crate::exclude::Excludes::default();
     match project.source_type.as_str() {
         "sbom" => {
             let p = Path::new(project.local_path.as_deref().ok_or_else(|| anyhow!("SBOM file missing"))?);
@@ -322,7 +354,7 @@ async fn prepare_source(db: &Db, project: &Project, run: &mut ScanRun, req: &Sca
             generated_by = Some("Imported SBOM".to_string());
             run.engines.push(EngineOutcome { engine: "sbom-import".into(), status: "ok".into(), version: None, detail: format!("Imported {}", p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()), findings: 0, duration_ms: 0 });
             path = p.to_path_buf();
-            return Ok(Some(Prepared { run: std::mem::take(run), path, sbom_text, generated_by: "Imported SBOM".into() }));
+            return Ok(Some(Prepared { run: std::mem::take(run), path, sbom_text, generated_by: "Imported SBOM".into(), excl: crate::exclude::Excludes::default() }));
         }
         "image" => {
             let image = project.source_uri.clone().ok_or_else(|| anyhow!("Image reference missing"))?;
@@ -331,7 +363,7 @@ async fn prepare_source(db: &Db, project: &Project, run: &mut ScanRun, req: &Sca
             }
             let t0 = std::time::Instant::now();
             set_step(db, &project.id, &run.id, "syft", "generating SBOM from container image with Syft");
-            match sbom::generate_with_syft(&image, true, timeout as u64).await {
+            match sbom::generate_with_syft(&image, true, timeout as u64, &[]).await {
                 Ok(text) => {
                     syft_ok = true;
                     sbom_text = text;
@@ -440,11 +472,19 @@ async fn prepare_source(db: &Db, project: &Project, run: &mut ScanRun, req: &Sca
                 p
             };
             path = p;
-            let manifests = find_manifests(&path);
+            // WP4: the project's exclude patterns scope every discovery path of
+            // this scan — the shared walker (manifests + standalone SBOM files),
+            // the Cargo direct-flag walker and the Syft catalog (which receives
+            // the patterns translated as `--exclude` arguments). Without them
+            // the engines would catalog excluded trees and their packages would
+            // re-enter the inventory behind the walker's back.
+            excl = crate::exclude::Excludes::from_normalized(&project.exclude_patterns);
+            let manifests = find_manifests_excluding(&path, &excl);
             if scanners::engine_on(db, "syft") && scanners::engine_available(ENGINE_SYFT) {
                 let t0 = std::time::Instant::now();
                 set_step(db, &project.id, &run.id, "syft", "generating SBOM with Syft");
-                match sbom::generate_with_syft(&path.to_string_lossy(), false, timeout as u64).await {
+                let syft_excludes = excl.syft_args();
+                match sbom::generate_with_syft(&path.to_string_lossy(), false, timeout as u64, &syft_excludes).await {
                     Ok(text) => {
                         let parsed = sbom::parse_sbom(&text, &project.id)?;
                         if manifests.is_empty() {
@@ -503,7 +543,7 @@ async fn prepare_source(db: &Db, project: &Project, run: &mut ScanRun, req: &Sca
         }
     }
     let _ = (req, syft_ok);
-    Ok(Some(Prepared { run: std::mem::take(run), path, sbom_text, generated_by: generated_by.unwrap_or_default() }))
+    Ok(Some(Prepared { run: std::mem::take(run), path, sbom_text, generated_by: generated_by.unwrap_or_default(), excl }))
 }
 
 fn manifest_covered(root: &Path, manifest: &Path, comps: &[Component]) -> bool {
@@ -530,10 +570,14 @@ fn manifest_covered(root: &Path, manifest: &Path, comps: &[Component]) -> bool {
 /// When the lockfile records several versions of one declared crate, only the
 /// version the workspace members actually depend on is direct; a second,
 /// transitively pulled version of the same crate stays indirect.
-fn apply_cargo_direct_flags(comps: &mut [Component], root: &Path) {
-    let direct = crate::manifests::cargo_direct_names(root);
+///
+/// WP4: the walker behind these lookups applies the project's exclude
+/// patterns, so a manifest under an excluded path neither marks its
+/// dependencies direct nor defines the locked member versions.
+fn apply_cargo_direct_flags(comps: &mut [Component], root: &Path, excl: &crate::exclude::Excludes) {
+    let direct = crate::manifests::cargo_direct_names_excluding(root, excl);
     if direct.is_empty() { return; }
-    let member_purls = crate::manifests::cargo_lock_member_purls(root);
+    let member_purls = crate::manifests::cargo_lock_member_purls_excluding(root, excl);
     let pinned_names: std::collections::HashSet<&str> = member_purls.iter().filter_map(|p| {
         p.split('/').nth(1).map(|n| n.split('@').next().unwrap_or(""))
     }).filter(|n| !n.is_empty()).collect();
@@ -734,7 +778,7 @@ async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRe
     // manifests do. Only real project trees (local directory / git clone)
     // have manifests to read — never SBOM/image/machine sources.
     if !is_image && !is_sbom_import && !is_machine {
-        apply_cargo_direct_flags(&mut comps, &prepared.path);
+        apply_cargo_direct_flags(&mut comps, &prepared.path, &prepared.excl);
     }
     // Container image scanning by Syft marks the image itself as a component; it is the subject, not a dependency.
     let comps: Vec<Component> = if is_image { comps.into_iter().filter(|c| c.ecosystem != "oci").collect() } else { comps };
@@ -1280,7 +1324,7 @@ mod tests {
             comp("first-party", "0.1.0", "cargo"),
             comp("lodash", "4.17.20", "npm"),
         ];
-        apply_cargo_direct_flags(&mut comps, dir.path());
+        apply_cargo_direct_flags(&mut comps, dir.path(), &crate::exclude::Excludes::default());
         assert!(comps[0].direct, "the member-pinned version must be direct");
         assert!(!comps[1].direct, "a second, transitively locked version of the same crate stays indirect");
         assert!(!comps[2].direct, "undeclared crate must stay indirect");
@@ -1290,7 +1334,7 @@ mod tests {
         // No manifests in the tree: nothing changes, nothing panics.
         let empty = tempfile::tempdir().unwrap();
         let mut comps2 = vec![comp("serde", "1.0.100", "cargo")];
-        apply_cargo_direct_flags(&mut comps2, empty.path());
+        apply_cargo_direct_flags(&mut comps2, empty.path(), &crate::exclude::Excludes::default());
         assert!(!comps2[0].direct);
     }
 
@@ -1329,6 +1373,100 @@ mod tests {
         assert_eq!(run.components, 1, "the lockfile dependency must be inventoried");
         assert_eq!(run.findings_total, 0);
     }
+
+    /// WP4: a project tree with a package-lock.json AND a standalone
+    /// CycloneDX SBOM under an excluded directory inventories neither of them,
+    /// while the root inventory (lockfile + root-level standalone SBOM) stays
+    /// complete. Both discovery walkers enforce the same patterns.
+    #[tokio::test]
+    async fn exclude_patterns_remove_excluded_trees_from_the_inventory() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let root = dir.path().join("app");
+        std::fs::create_dir_all(root.join("examples")).unwrap();
+        std::fs::write(root.join("package-lock.json"), r#"{"name":"app","lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/lodash":{"version":"4.17.20"}}}"#).unwrap();
+        std::fs::write(root.join("root.cdx.json"), r#"{"bomFormat":"CycloneDX","specVersion":"1.5","components":[{"type":"library","name":"root-extra","version":"1.0.0"}]}"#).unwrap();
+        std::fs::write(root.join("examples/package-lock.json"), r#"{"name":"vuln-app","lockfileVersion":3,"packages":{"":{"name":"vuln-app"},"node_modules/elliptic":{"version":"6.5.4"}}}"#).unwrap();
+        std::fs::write(root.join("examples/sample.cdx.json"), r#"{"bomFormat":"CycloneDX","specVersion":"1.5","components":[{"type":"library","name":"sbom-evil","version":"1.0.0"}]}"#).unwrap();
+        let p = project(&db, &NewProject {
+            name: "scoped".into(), source_type: "local".into(),
+            local_path: Some(root.to_string_lossy().to_string()),
+            exclude_patterns: vec!["examples".into()],
+            ..Default::default()
+        });
+        let run = run_scan(&db, &p.id, &ScanRequest { trigger: "test".into(), use_network: false }).await.unwrap();
+        assert_eq!(run.status, "ok");
+        let names = inventory_names(&db, &p.id);
+        assert!(names.contains(&"lodash".to_string()), "root lockfile inventoried: {names:?}");
+        assert!(names.contains(&"root-extra".to_string()), "root standalone SBOM ingested: {names:?}");
+        for evil in ["elliptic", "sbom-evil"] {
+            assert!(!names.contains(&evil.to_string()), "{evil} lives under the excluded dir and must not be inventoried: {names:?}");
+        assert!(!names.contains(&"vuln-app".to_string()), "the examples lockfile root package is not a dependency and is never inventoried");
+        }
+        // and the reverse: clearing the patterns brings the excluded tree back
+        crate::projects::update_project(&db, &p.id, None, None, None, None, None, Some(vec![])).unwrap();
+        let run = run_scan(&db, &p.id, &ScanRequest { trigger: "test".into(), use_network: false }).await.unwrap();
+        assert_eq!(run.status, "ok");
+        let names = inventory_names(&db, &p.id);
+        for expected in ["lodash", "root-extra", "elliptic", "sbom-evil"] {
+            assert!(names.contains(&expected.to_string()), "{expected} must be back after the pattern was removed: {names:?}");
+        }
+    }
+
+    /// WP4: rescanning under (changing) exclude patterns is deterministic —
+    /// the same patterns always produce the same inventory, and component ids
+    /// stay stable across rescans so findings stay attached.
+    #[tokio::test]
+    async fn rescan_with_exclude_patterns_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let root = dir.path().join("app");
+        std::fs::create_dir_all(root.join("examples")).unwrap();
+        std::fs::write(root.join("package-lock.json"), r#"{"name":"app","lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/lodash":{"version":"4.17.20"}}}"#).unwrap();
+        std::fs::write(root.join("examples/package-lock.json"), r#"{"name":"vuln-app","lockfileVersion":3,"packages":{"":{"name":"vuln-app"},"node_modules/elliptic":{"version":"6.5.4"}}}"#).unwrap();
+        let p = project(&db, &NewProject {
+            name: "scoped".into(), source_type: "local".into(),
+            local_path: Some(root.to_string_lossy().to_string()),
+            exclude_patterns: vec!["examples".into()],
+            ..Default::default()
+        });
+        let req = ScanRequest { trigger: "test".into(), use_network: false };
+        let first = run_scan(&db, &p.id, &req).await.unwrap();
+        let ids_first = inventory_ids(&db, &p.id);
+        let names_first = inventory_names(&db, &p.id);
+        let second = run_scan(&db, &p.id, &req).await.unwrap();
+        assert_eq!(first.components, second.components, "same patterns, same inventory size");
+        assert_eq!(ids_first, inventory_ids(&db, &p.id), "component ids are stable across rescans (findings stay attached)");
+        // widening the scope to `**` inventories nothing and does not corrupt state;
+        // narrowing back restores exactly the first inventory. (Ids are only
+        // stable while a component row survives: `**` removes the row, so the
+        // restored component gets a fresh id — names and counts stay equal.)
+        crate::projects::update_project(&db, &p.id, None, None, None, None, None, Some(vec!["**".into()])).unwrap();
+        let run = run_scan(&db, &p.id, &req).await.unwrap();
+        assert_eq!(run.status, "ok");
+        assert_eq!(run.components, 0, "** excludes everything");
+        crate::projects::update_project(&db, &p.id, None, None, None, None, None, Some(vec!["examples".into()])).unwrap();
+        let run = run_scan(&db, &p.id, &req).await.unwrap();
+        assert_eq!(run.components, first.components, "back to the same deterministic inventory");
+        assert_eq!(inventory_names(&db, &p.id), names_first);
+    }
+
+    fn inventory_names(db: &Db, project_id: &str) -> Vec<String> {
+        let c = db.lock();
+        let sql = format!("{} WHERE c.project_id = ?1", crate::projects::COMPONENT_SELECT);
+        let comps: Vec<Component> = c.prepare(&sql).unwrap().query_map(params![project_id], crate::projects::component_from_row).unwrap()
+            .collect::<rusqlite::Result<Vec<Component>>>().unwrap();
+        comps.into_iter().map(|c| c.name).collect()
+    }
+
+    fn inventory_ids(db: &Db, project_id: &str) -> Vec<String> {
+        let c = db.lock();
+        let sql = format!("{} WHERE c.project_id = ?1 ORDER BY c.name", crate::projects::COMPONENT_SELECT);
+        let comps: Vec<Component> = c.prepare(&sql).unwrap().query_map(params![project_id], crate::projects::component_from_row).unwrap()
+            .collect::<rusqlite::Result<Vec<Component>>>().unwrap();
+        comps.into_iter().map(|c| c.id).collect()
+    }
+
 
     // --- container image ---------------------------------------------------
 

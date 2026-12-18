@@ -192,6 +192,7 @@ mod tests {
             local_path: None,
             description: None,
             tags: vec![],
+            ..Default::default()
         })
         .unwrap();
         let comp_id = new_id();

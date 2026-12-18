@@ -11,6 +11,7 @@ use ephemora_core::*;
 use ephemora_core::feed::{FeedQuery, list_feed, mark_all_feed_read, get_feed_item};
 use ephemora_core::cve::{get_cve, cve_detail};
 use ephemora_core::projects::list_projects;
+use ephemora_core::exclude;
 use ephemora_core::findings::list_findings;
 use ephemora_core::engine::Status;
 use std::io::Write;
@@ -141,7 +142,22 @@ enum ProjectCmd {
         /// Add "This computer" — scans the software installed on this machine (no path/URL needed, idempotent)
         #[arg(long)] machine: bool,
         #[arg(long)] description: Option<String>,
+        /// Exclude pattern: a directory/file name or glob taken out of every
+        /// scan of this project (repeatable). Examples: examples, examples/**, *.spec.js
+        #[arg(long = "exclude")] exclude: Vec<String>,
         #[arg(long)] scan: bool,
+    },
+    /// Show or set the project's scan exclude patterns (WP4)
+    ///
+    /// With --set, the given patterns (repeatable) REPLACE the whole list;
+    /// with --clear all patterns are removed; without either the current
+    /// patterns are printed. Patterns take effect on the next scan.
+    Exclude {
+        id: String,
+        /// Replace the pattern list with these (repeatable)
+        #[arg(long = "set")] set: Vec<String>,
+        /// Remove all patterns
+        #[arg(long)] clear: bool,
     },
     /// Scan a project now
     Scan { id: String, #[arg(long, default_value = "cli")] trigger: String, #[arg(long)] json: bool },
@@ -534,7 +550,7 @@ async fn run(cli: Cli) -> Result<()> {
                 if ps.is_empty() { println!("No projects yet. Add one: trace project add <name> --path <dir> --scan"); }
                 for p in ps { println!("{:<36} {:<10} comps {:>4}  crit {:>2} high {:>2} open {:>3}  {}", p.id, p.source_type, p.components, p.critical_findings, p.high_findings, p.open_findings, p.name); }
             }
-            ProjectCmd::Add { name, r#type, path, git, image, sbom, machine, description, scan } => {
+            ProjectCmd::Add { name, r#type, path, git, image, sbom, machine, description, exclude, scan } => {
                 // --machine: idempotent "This computer" project, no path/URL.
                 if machine {
                     let host = machine::hostname();
@@ -556,8 +572,9 @@ async fn run(cli: Cli) -> Result<()> {
                     "sbom" => ("sbom", None, sbom.clone()),
                     _ => ("local", None, path.clone()),
                 };
-                let p = projects::create_project(&db, &projects::NewProject { name: name.clone(), source_type: st.into(), source_uri: uri, local_path: lp, description, tags: vec![] })?;
+                let p = projects::create_project(&db, &projects::NewProject { name: name.clone(), source_type: st.into(), source_uri: uri, local_path: lp, description, tags: vec![], exclude_patterns: exclude })?;
                 println!("Created project {} ({})", p.name, p.id);
+                if !p.exclude_patterns.is_empty() { println!("Exclude patterns (next scans only):"); for pat in &p.exclude_patterns { println!("  - {pat}"); } }
                 if scan {
                     let engine = Engine::new(Arc::new(db))?;
                     let run = engine.run_scan_now(&p.id, "cli", None).await?;
@@ -572,6 +589,22 @@ async fn run(cli: Cli) -> Result<()> {
                     println!("Scan {} · {} components · open findings {} · new {} · resolved {} · verified {} · reopened {}", run.status, run.components, run.findings_total, run.findings_new, run.resolved_now, run.verified_now, run.reopened);
                     for e in &run.engines { println!("  {:<18} {:<14} {:>4}  {}", e.engine, e.status, e.findings, trunc(&e.detail, 100)); }
                     if let Some(err) = &run.error { println!("  error: {err}"); }
+                }
+            }
+            ProjectCmd::Exclude { id, set, clear } => {
+                let p = projects::get_project(&db, &id)?.ok_or_else(|| anyhow!("project not found"))?;
+                if clear {
+                    projects::update_project(&db, &id, None, None, None, None, None, Some(vec![]))?;
+                    println!("Exclude patterns cleared for {}", p.name);
+                } else if !set.is_empty() {
+                    let norm = exclude::normalize_exclude_patterns(&set).map_err(|e| anyhow!(e))?;
+                    projects::update_project(&db, &id, None, None, None, None, None, Some(norm.clone()))?;
+                    println!("Exclude patterns set for {} ({} pattern(s), effective on the next scan):", p.name, norm.len());
+                    for pat in &norm { println!("  - {pat}"); }
+                } else {
+                    println!("Exclude patterns for {} ({}):", p.name, p.exclude_patterns.len());
+                    if p.exclude_patterns.is_empty() { println!("  (none — every path is scanned)"); }
+                    for pat in &p.exclude_patterns { println!("  - {pat}"); }
                 }
             }
             ProjectCmd::Schedule { id, enable, disable, every } => {

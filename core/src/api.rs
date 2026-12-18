@@ -433,6 +433,7 @@ mod tests {
             local_path: None,
             description: None,
             tags: vec![],
+            ..Default::default()
         })
         .unwrap();
         let comp_id = crate::db::new_id();
@@ -483,6 +484,52 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
+    /// WP4: PATCH /api/projects/{id} accepts exclude patterns, stores them
+    /// normalized, caps the list and rejects invalid input with a 400.
+    #[tokio::test]
+    async fn project_patch_normalizes_validates_and_caps_exclude_patterns() {
+        let st = test_state(None);
+        let p = crate::projects::create_project(&st.db, &crate::projects::NewProject {
+            name: "scoped".into(), ..Default::default()
+        }).unwrap();
+
+        let patch = |st: AppState, pid: String, body: String| {
+            let app = router(st);
+            async move {
+                app.oneshot(
+                    HttpRequest::builder().method("PATCH").uri(format!("/api/projects/{pid}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body)).unwrap(),
+                ).await.unwrap()
+            }
+        };
+
+        // valid: stored normalized (trim, dedupe, empty dropped)
+        let res = patch(st.clone(), p.id.clone(), r#"{"exclude_patterns":["  examples ", "", "examples/", "docs/**"]}"#.into()).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let stored = crate::projects::get_project(&st.db, &p.id).unwrap().unwrap();
+        assert_eq!(stored.exclude_patterns, vec!["examples".to_string(), "docs/**".to_string()], "API stores the normalized list");
+
+        // a pattern over 200 characters is a 400, never silently truncated
+        let long = "x".repeat(201);
+        let res = patch(st.clone(), p.id.clone(), format!(r#"{{"exclude_patterns":["{long}"]}}"#)).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        // a pattern the glob crate cannot compile is a 400 too
+        let res = patch(st.clone(), p.id.clone(), r#"{"exclude_patterns":["["]}"#.into()).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        // rejected patches changed nothing
+        let stored = crate::projects::get_project(&st.db, &p.id).unwrap().unwrap();
+        assert_eq!(stored.exclude_patterns.len(), 2);
+
+        // the list is capped at 64 entries
+        let many: Vec<String> = (0..70).map(|i| format!("dir{i}")).collect();
+        let res = patch(st.clone(), p.id.clone(), serde_json::to_string(&serde_json::json!({ "exclude_patterns": many })).unwrap()).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let stored = crate::projects::get_project(&st.db, &p.id).unwrap().unwrap();
+        assert_eq!(stored.exclude_patterns.len(), 64, "cap at 64 patterns");
+        assert_eq!(stored.exclude_patterns[0], "dir0", "the first patterns win");
+    }
+
     #[tokio::test]
     async fn project_detail_returns_every_component_beyond_one_page() {
         // Regression: project_detail once requested per_page 5000 while the
@@ -497,6 +544,7 @@ mod tests {
             local_path: None,
             description: None,
             tags: vec![],
+            ..Default::default()
         })
         .unwrap();
         let comps: Vec<Component> = (0..600)
@@ -1095,6 +1143,8 @@ struct ProjectCreate {
     local_path: Option<String>,
     description: Option<String>,
     tags: Vec<String>,
+    /// WP4: optional scan exclude patterns, normalized at creation.
+    exclude_patterns: Vec<String>,
     scan: Option<bool>,
 }
 
@@ -1106,7 +1156,7 @@ async fn project_create(State(st): State<AppState>, Json(b): Json<ProjectCreate>
         crate::projects::ensure_machine_project(&st.db, &crate::machine::hostname()).map_err(bad)?.0
     } else {
         crate::projects::create_project(&st.db, &crate::projects::NewProject {
-            name: b.name, source_type: b.source_type.unwrap_or_else(|| "local".into()), source_uri: b.source_uri, local_path: b.local_path, description: b.description, tags: b.tags,
+            name: b.name, source_type: b.source_type.unwrap_or_else(|| "local".into()), source_uri: b.source_uri, local_path: b.local_path, description: b.description, tags: b.tags, exclude_patterns: b.exclude_patterns,
         }).map_err(bad)?
     };
     if b.scan.unwrap_or(false) {
@@ -1151,10 +1201,18 @@ struct ProjectPatch {
     local_path: Option<String>,
     source_uri: Option<String>,
     tags: Option<Vec<String>>,
+    /// WP4: replace the project's scan exclude patterns. Normalized and
+    /// validated (trim, dedupe, cap at 64 patterns of max 200 chars) before
+    /// they are stored; an invalid list is a 400, never a silent fallback.
+    exclude_patterns: Option<Vec<String>>,
 }
 
 async fn project_update(State(st): State<AppState>, Path(id): Path<String>, Json(b): Json<ProjectPatch>) -> ApiResult {
-    crate::projects::update_project(&st.db, &id, b.name.as_deref(), b.description.as_deref(), b.local_path.as_deref(), b.source_uri.as_deref(), b.tags).map_err(bad)?;
+    let exclude_patterns = match b.exclude_patterns {
+        None => None,
+        Some(list) => Some(crate::exclude::normalize_exclude_patterns(&list).map_err(bad)?),
+    };
+    crate::projects::update_project(&st.db, &id, b.name.as_deref(), b.description.as_deref(), b.local_path.as_deref(), b.source_uri.as_deref(), b.tags, exclude_patterns).map_err(bad)?;
     ok(json!({"ok": true}))
 }
 

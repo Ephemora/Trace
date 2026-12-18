@@ -36,6 +36,8 @@ export interface Project {
   created_at: string; updated_at: string;
   components: number; open_findings: number; critical_findings: number; high_findings: number; medium_findings: number; low_findings: number;
   resolved_findings: number; outdated_components: number; last_scan_at?: string | null; last_scan_status?: string | null; schedule?: ScanSchedule | null; tags: string[];
+  /** Scan exclude patterns (directories/files taken out of every scan of this project). */
+  exclude_patterns?: string[];
 }
 
 export interface Component {

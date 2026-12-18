@@ -1077,6 +1077,7 @@ dependencies = [
  "clap",
  "flate2",
  "futures",
+ "glob",
  "hex",
  "http-body-util",
  "parking_lot",

@@ -78,7 +78,7 @@ A 30-second visual tour — from live feed to verified fix:
 ## How it works
 
 1. **Add an asset** — a local folder, a git repository, a container image, an SBOM file, or this computer with its installed software.
-2. **Scan** — manifests and lockfiles are read in place; optional external engines run alongside the built-in one; every step appears live on the project page.
+2. **Scan** — manifests and lockfiles are read in place; optional external engines run alongside the built-in one; every step appears live on the project page. Exclude patterns per project (e.g. `examples`, `*.spec.js`) take directories or files out of every scan.
 3. **Correlate** — findings are created per component × vulnerability, deduplicated across engines and annotated with fix versions, EPSS, KEV status and a plain-language explanation.
 4. **Decide & fix** — priorities, tasks, notes, dispositions; one-click lockfile fixes with a preview before anything is written.
 5. **Verify** — a rescan confirms the fix; only then does the finding flip to *verified*, with the before/after evidence attached.

@@ -444,9 +444,17 @@ pub const WALK_SKIP_DIRS: [&str; 13] = [
 /// M-01: the walk never follows symbolic links and skips dependency/build
 /// directories, so manifests outside the project folder are never read.
 pub fn cargo_direct_names(root: &Path) -> std::collections::HashSet<String> {
+    cargo_direct_names_excluding(root, &crate::exclude::Excludes::default())
+}
+
+/// Same as `cargo_direct_names`, but with the project's exclude patterns
+/// applied (WP4): manifests under excluded paths contribute no names, so the
+/// direct flags stay consistent with an inventory that was discovered under
+/// the same rules.
+pub fn cargo_direct_names_excluding(root: &Path, excl: &crate::exclude::Excludes) -> std::collections::HashSet<String> {
     let mut manifests = Vec::new();
     let mut _locks = Vec::new();
-    walk_cargo_files(root, 0, &mut manifests, &mut _locks);
+    walk_cargo_files_excluding(root, 0, "", &mut manifests, &mut _locks, excl);
     let mut first_party: std::collections::HashSet<String> = Default::default();
     let mut direct: std::collections::HashSet<String> = Default::default();
     for m in &manifests {
@@ -466,9 +474,15 @@ pub fn cargo_direct_names(root: &Path) -> std::collections::HashSet<String> {
 /// version apart from a transitive second version of the same crate (e.g. a
 /// member pins `sha2 = "0.10"` while another crate still pulls `sha2 0.11`).
 pub fn cargo_lock_member_purls(root: &Path) -> std::collections::HashSet<String> {
+    cargo_lock_member_purls_excluding(root, &crate::exclude::Excludes::default())
+}
+
+/// Same as `cargo_lock_member_purls`, but with the project's exclude patterns
+/// applied (WP4): lockfiles under excluded paths define no direct versions.
+pub fn cargo_lock_member_purls_excluding(root: &Path, excl: &crate::exclude::Excludes) -> std::collections::HashSet<String> {
     let mut tomls = Vec::new();
     let mut locks = Vec::new();
-    walk_cargo_files(root, 0, &mut tomls, &mut locks);
+    walk_cargo_files_excluding(root, 0, "", &mut tomls, &mut locks, excl);
     let mut out: std::collections::HashSet<String> = Default::default();
     for l in &locks {
         let Ok(content) = std::fs::read_to_string(l) else { continue };
@@ -524,7 +538,10 @@ pub fn cargo_lock_member_purls_content(content: &str) -> std::collections::HashS
 }
 
 /// Bounded, symlink-safe walk collecting every Cargo.toml and Cargo.lock under `dir`.
-fn walk_cargo_files(dir: &Path, depth: usize, tomls: &mut Vec<PathBuf>, locks: &mut Vec<PathBuf>) {
+/// `rel` is the walk position relative to `dir` (`""` at the root); WP4: a
+/// directory whose relative path matches one of the project's exclude patterns
+/// is pruned before descent, so excluded manifests never contribute.
+fn walk_cargo_files_excluding(dir: &Path, depth: usize, rel: &str, tomls: &mut Vec<PathBuf>, locks: &mut Vec<PathBuf>, excl: &crate::exclude::Excludes) {
     if depth > 5 || tomls.len() + locks.len() > 800 { return; }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
@@ -535,9 +552,13 @@ fn walk_cargo_files(dir: &Path, depth: usize, tomls: &mut Vec<PathBuf>, locks: &
         // entirely (M-01) — an outside manifest can never contribute names.
         let Ok(ft) = e.file_type() else { continue };
         if ft.is_symlink() { continue; }
+        let erel = if rel.is_empty() { fname.clone() } else { format!("{rel}/{fname}") };
+        // WP4: exclude patterns prune directories and drop matching files
+        // before they are collected (checked before every other rule).
+        if excl.matches(&erel) { continue; }
         if ft.is_dir() {
             if WALK_SKIP_DIRS.contains(&fname.as_str()) || fname.starts_with('.') && fname != "." { continue; }
-            walk_cargo_files(&p, depth + 1, tomls, locks);
+            walk_cargo_files_excluding(&p, depth + 1, &erel, tomls, locks, excl);
         } else if fname.eq_ignore_ascii_case("Cargo.toml") {
             tomls.push(p);
         } else if fname.eq_ignore_ascii_case("Cargo.lock") {
@@ -1084,6 +1105,36 @@ lto = "thin"
         assert!(cargo_direct_names(dir.path()).is_empty());
         // a missing path must not panic either
         assert!(cargo_direct_names(&dir.path().join("gone")).is_empty());
+    }
+
+    /// WP4: manifests under an excluded path contribute neither direct names
+    /// nor member purls — the direct flags stay consistent with an inventory
+    /// discovered under the same exclude rules.
+    #[test]
+    fn cargo_walker_respects_exclude_patterns() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let write = |rel: &str, content: &str| {
+            let p = base.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, content).unwrap();
+        };
+        write("Cargo.toml", "[dependencies]\nserde = \"1\"\n");
+        write("examples/Cargo.toml", "[dependencies]\nevil = \"1\"\n");
+        write("deep/nested/examples/Cargo.toml", "[dependencies]\nevil2 = \"1\"\n");
+        write("docs/Cargo.toml", "[dependencies]\ndocsdep = \"1\"\n");
+
+        let all = cargo_direct_names(base);
+        assert_eq!(all, ["docsdep", "evil", "evil2", "serde"].into_iter().map(String::from).collect(), "without excludes every manifest counts");
+        let e = crate::exclude::Excludes::from_raw(&["examples".to_string()]);
+        let direct = cargo_direct_names_excluding(base, &e);
+        assert_eq!(direct, ["docsdep", "serde"].into_iter().map(String::from).collect(), "excluded dir at any depth is ignored");
+        let e = crate::exclude::Excludes::from_raw(&["docs/**".to_string()]);
+        let direct = cargo_direct_names_excluding(base, &e);
+        assert_eq!(direct, ["evil", "evil2", "serde"].into_iter().map(String::from).collect(), "dir/** prunes the subtree");
+        let e = crate::exclude::Excludes::from_raw(&["*.toml".to_string()]);
+        let direct = cargo_direct_names_excluding(base, &e);
+        assert!(direct.is_empty(), "a file-name glob excludes the manifests themselves");
     }
 
     #[test]

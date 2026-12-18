@@ -678,11 +678,14 @@ function EditProjectModal({ p, onClose, onSaved }: { p: Project; onClose: () => 
   const [path, setPath] = useState(p.local_path ?? "");
   const [uri, setUri] = useState(p.source_uri ?? "");
   const [tags, setTags] = useState(p.tags.join(", "));
+  // Exclude patterns are entered comma- or newline-separated (WP4)
+  const [excludes, setExcludes] = useState((p.exclude_patterns ?? []).join("\n"));
   const [busy, setBusy] = useState(false);
   const save = async () => {
     setBusy(true);
     try {
       const patch: any = { name: name.trim(), description: desc.trim() || null, tags: tags.split(",").map((x) => x.trim()).filter(Boolean) };
+      patch.exclude_patterns = excludes.split(/[\n,]+/).map((x) => x.trim()).filter(Boolean);
       if (p.source_type === "local" || p.source_type === "sbom") patch.local_path = path.trim() || null;
       else if (p.source_type !== "machine") patch.source_uri = uri.trim() || null; // machine has no path/URI
       await api.projectUpdate(p.id, patch); toast(t("assets.projectUpdated"), "ok"); onSaved(); onClose();
@@ -698,6 +701,9 @@ function EditProjectModal({ p, onClose, onSaved }: { p: Project; onClose: () => 
         ) : p.source_type === "machine" ? null : (
           <div className="field full"><label htmlFor="ep-uri">{p.source_type === "image" ? t("assets.fImage") : t("assets.fUri")}</label><input id="ep-uri" className="input mono" style={{ fontSize: 12.5 }} value={uri} onChange={(e) => setUri(e.target.value)} /></div>
         )}
+        {(p.source_type === "local" || p.source_type === "git") ? (
+          <div className="field full"><label htmlFor="ep-exclude">{t("assets.fExclude")}</label><textarea id="ep-exclude" className="textarea mono" rows={3} value={excludes} onChange={(e) => setExcludes(e.target.value)} placeholder={t("assets.fExcludePh")} /><div className="faint" style={{ fontSize: 11.5, marginTop: 4 }}>{t("assets.fExcludeHint")}</div></div>
+        ) : null}
         <div className="field full"><label htmlFor="ep-desc">{t("assets.fDesc")}</label><input id="ep-desc" className="input" value={desc} onChange={(e) => setDesc(e.target.value)} /></div>
       </div>
     </Modal>
