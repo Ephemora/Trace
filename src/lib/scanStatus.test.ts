@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { translate, type MessageKey } from "./i18n";
-import { degradedEngines, engineStatusLabel, isDegradedRunStatus, okRunGaps, runChipTooltip, runStatusLabel, runStatusTone, triggerLabel } from "./scanStatus";
+import { setCurrentLang, translate, type MessageKey } from "./i18n";
+import { degradedEngines, engineStatusLabel, isDegradedRunStatus, okRunGaps, runChipTooltip, runStatusLabel, runStatusTone, scheduleDisplay, scanProgressLabel, scanStepDetailLabel, triggerLabel } from "./scanStatus";
 import type { ScanRun } from "./types";
 
 // Live translator (en is the default language in the test env). A missing key would come
@@ -155,5 +155,76 @@ describe("triggerLabel (Sandra#5)", () => {
   it("passes unknown future triggers through untranslated", () => {
     expect(triggerLabel(t, "webhook")).toBe("webhook");
     expect(triggerLabel(t, "")).toBe("");
+  });
+});
+
+describe("scheduleDisplay (S4/Sandra#1: schedule shows runs that never start)", () => {
+  it("schedule enabled + gate off → paused (the engine would never start these runs)", () => {
+    expect(scheduleDisplay(true, false)).toBe("paused");
+  });
+  it("schedule enabled + gate on → next run may be shown", () => {
+    expect(scheduleDisplay(true, true)).toBe("next");
+  });
+  it("no schedule at all → off, regardless of the gate", () => {
+    expect(scheduleDisplay(false, true)).toBe("off");
+    expect(scheduleDisplay(false, false)).toBe("off");
+    expect(scheduleDisplay(false, null)).toBe("off");
+  });
+  it("gate not loaded yet (or engine unreachable) → unknown, no claim either way", () => {
+    expect(scheduleDisplay(true, null)).toBe("unknown");
+    expect(scheduleDisplay(true, undefined)).toBe("unknown");
+  });
+  it("the paused label exists in every dictionary (live translator returns the key itself when missing)", () => {
+    expect(translate("gate.schedulePaused")).toBe("Schedule paused — automatic rescans are off (global setting)");
+    expect(translate("gate.schedulePausedHint")).toBe("Enable under Settings → Automatic rescans");
+  });
+});
+
+describe("scanStepDetailLabel / scanProgressLabel (K13: raw backend step strings)", () => {
+  it("translates every known backend detail string (core/src/scan.rs set_step)", () => {
+    // Missing keys come back as the key itself — these assertions also prove the
+    // gate.step.* keys exist in the English dictionary.
+    expect(scanStepDetailLabel(t, "generating SBOM with Syft")).toBe("Generating SBOM with Syft");
+    expect(scanStepDetailLabel(t, "generating SBOM from container image with Syft")).toBe("Generating SBOM from container image with Syft");
+    expect(scanStepDetailLabel(t, "scanning installed software on this computer")).toBe("Scanning installed software on this computer");
+    expect(scanStepDetailLabel(t, "resolving source and collecting inventory")).toBe("Resolving source and collecting inventory");
+    expect(scanStepDetailLabel(t, "matching packages against OSV advisories")).toBe("Matching packages against OSV advisories");
+    expect(scanStepDetailLabel(t, "vulnerability DB update required — first run downloads ~3 GB, can take 10+ min")).toBe("Vulnerability DB update required — first run downloads ~3 GB, can take 10+ min");
+    expect(scanStepDetailLabel(t, "matching SBOM against the Anchore vulnerability DB")).toBe("Matching SBOM against the Anchore vulnerability DB");
+    expect(scanStepDetailLabel(t, "correlating findings with components")).toBe("Correlating findings with components");
+  });
+
+  it("passes unknown future step strings through raw (never a wrong claim)", () => {
+    expect(scanStepDetailLabel(t, "some future engine step")).toBe("some future engine step");
+  });
+
+  it("builds the banner line \"step: detail\" and tolerates missing parts", () => {
+    expect(scanProgressLabel(t, "syft", "generating SBOM with Syft")).toBe("syft: Generating SBOM with Syft");
+    expect(scanProgressLabel(t, "syft", "unknown detail")).toBe("syft: unknown detail");
+    expect(scanProgressLabel(t, "syft", null)).toBe("syft");
+    expect(scanProgressLabel(t, null, "generating SBOM with Syft")).toBe("Generating SBOM with Syft");
+    expect(scanProgressLabel(t, null, null)).toBe("");
+  });
+
+  it("JA: known details are translated, unknown ones stay raw", () => {
+    setCurrentLang("ja");
+    try {
+      expect(scanStepDetailLabel(t, "generating SBOM with Syft")).toBe("SyftでSBOMを生成中");
+      expect(scanProgressLabel(t, "syft", "generating SBOM with Syft")).toBe("syft: SyftでSBOMを生成中");
+      expect(scanStepDetailLabel(t, "some future engine step")).toBe("some future engine step");
+      expect(translate("gate.schedulePaused")).toBe("スケジュールは一時停止中 — 自動再スキャンがグローバル設定でオフ");
+    } finally {
+      setCurrentLang("en");
+    }
+  });
+
+  it("DE: the paused label and a step label are translated", () => {
+    setCurrentLang("de");
+    try {
+      expect(translate("gate.schedulePaused")).toBe("Zeitplan pausiert — automatische Rescans sind global deaktiviert");
+      expect(scanStepDetailLabel(t, "correlating findings with components")).toBe("Findings werden mit Komponenten korreliert");
+    } finally {
+      setCurrentLang("en");
+    }
   });
 });
