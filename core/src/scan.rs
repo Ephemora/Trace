@@ -241,6 +241,15 @@ fn merge_component_metadata_sidecar(
     before != after
 }
 
+/// Return a project-relative path with `/` separators for diagnostics and
+/// serialized SBOM metadata.
+fn relative_path_for_display(path: &Path, root: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/")
+}
+
 /// Ingest standalone SBOM files (`*.cdx.json` / `*.spdx.json`) found in the
 /// project tree into the scan's inventory document. Components are merged by
 /// package identity (ecosystem, name, version):
@@ -269,7 +278,7 @@ fn merge_standalone_sboms(project: &Project, root: &Path, current: &str) -> Resu
     let edges = parsed.edges;
     let mut component_metadata_entries = parsed.component_metadata_entries;
     for f in &files {
-        let rel = f.strip_prefix(root).unwrap_or(f).to_string_lossy().to_string();
+        let rel = relative_path_for_display(f, root);
         let content = match read_sbom_file(f, sbom::SBOM_FILE_MAX_BYTES) {
             Ok(c) => c,
             Err(w) => { summary.warnings.push(w); continue; }
@@ -366,8 +375,8 @@ fn scan_lease_is_live(row: &ScanLeaseRow) -> bool {
     if heartbeat < owner_started || row.owner_pid <= 0 { return true; }
     let Ok(pid) = u32::try_from(row.owner_pid) else { return true; };
     if !crate::engine::pid_alive(pid) { return false; }
-    chrono::Utc::now().signed_duration_since(heartbeat)
-        <= chrono::Duration::minutes(SCAN_LEASE_STALE_AFTER_MINUTES)
+    (crate::time_util::now_utc() - heartbeat)
+        <= time::Duration::minutes(SCAN_LEASE_STALE_AFTER_MINUTES)
 }
 
 fn clear_stale_scan_lease(c: &Connection, project_id: &str, row: &ScanLeaseRow) -> Result<()> {
@@ -1017,7 +1026,7 @@ fn build_manual_sbom(db: &Db, project: &Project, root: &Path, manifests: &[PathB
     let mut blocked: Vec<String> = Vec::new();
     for m in manifests {
         let Ok(content) = std::fs::read_to_string(m) else { continue };
-        let rel = m.strip_prefix(root).unwrap_or(m).to_string_lossy().to_string();
+        let rel = relative_path_for_display(m, root);
         match crate::manifests::parse_manifest(m, &content) {
             Ok(pkgs) => {
                 if pkgs.is_empty() && !dir_has_lock(m) {
@@ -2542,7 +2551,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside_sbom, root.path().join("link.cdx.json")).unwrap();
 
         let found = find_sbom_files(root.path());
-        let names: Vec<String> = found.iter().map(|p| p.strip_prefix(root.path()).unwrap().to_string_lossy().to_string()).collect();
+        let names: Vec<String> = found.iter().map(|p| relative_path_for_display(p, root.path())).collect();
         assert_eq!(names, vec!["sbom.cdx.json".to_string(), "sub/doc.spdx.json".to_string()], "only the project's own candidate files, sorted: {names:?}");
         #[cfg(unix)]
         assert!(found.iter().all(|p| !p.starts_with(outside.path())), "the symlinked SBOM must not be reported: {found:?}");

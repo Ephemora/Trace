@@ -2,6 +2,7 @@
 //! the local API toggle, the CLI in server mode and the GitHub Action helper.
 
 use crate::db::Db;
+use crate::time_util::{format_rfc3339, now_utc, parse_date};
 use crate::engine::Engine;
 use crate::models::*;
 use crate::feed::FeedQuery;
@@ -932,7 +933,7 @@ mod tests {
         };
 
         // valid ignore with reason + governance dates → 200 and one event
-        let future = (chrono::Utc::now() + chrono::Duration::days(30)).format("%Y-%m-%d").to_string();
+        let future = crate::time_util::format_date((now_utc() + time::Duration::days(30)).date());
         let res = ignore(format!(r#"{{"vuln_id":"GHSA-route-test-1","reason":"not reachable in this deployment","review_by":"2026-01-31","expires_at":"{future}"}}"#)).await;
         assert_eq!(res.status(), StatusCode::OK);
         let body = body_json(res).await;
@@ -1146,7 +1147,7 @@ mod tests {
         assert!(body["ignore"].is_null(), "no ignore row → ignore: null");
 
         // ignore via the cve_id with governance → the fields come through
-        let future = (chrono::Utc::now() + chrono::Duration::days(30)).format("%Y-%m-%d").to_string();
+        let future = crate::time_util::format_date((now_utc() + time::Duration::days(30)).date());
         let res = post_ignore(format!(r#"{{"vuln_id":"CVE-2026-31337","reason":"not reachable","review_by":"2026-01-31","expires_at":"{future}"}}"#)).await;
         assert_eq!(res.status(), StatusCode::OK);
         let body = body_json(get_detail().await).await;
@@ -1940,7 +1941,7 @@ mod tests {
             let c = st.db.lock();
             c.execute("INSERT INTO sboms (project_id, sbom, component_count, generated_by, generated_at) VALUES (?1,'{\"bomFormat\":\"CycloneDX\"}',1,'test',?2)", rusqlite::params![pid, crate::db::now()]).unwrap();
         }
-        let future = (chrono::Utc::now() + chrono::Duration::days(30)).format("%Y-%m-%d").to_string();
+        let future = crate::time_util::format_date((now_utc() + time::Duration::days(30)).date());
         let app = test_router(st.clone());
         let res = app.oneshot(HttpRequest::builder().method("POST").uri(format!("/api/projects/{pid}/ignore"))
             .header(header::CONTENT_TYPE, "application/json")
@@ -2282,7 +2283,7 @@ async fn list_feed(State(st): State<AppState>, Query(mut q): Query<FeedQuery>) -
 
 fn parse_range(r: &str) -> Option<String> {
     let h: i64 = match r { "24h" => 24, "7d" => 24 * 7, "30d" => 24 * 30, "90d" => 24 * 90, _ => return None };
-    Some((chrono::Utc::now() - chrono::Duration::hours(h)).to_rfc3339())
+    Some(format_rfc3339(now_utc() - time::Duration::hours(h)))
 }
 
 async fn feed_stats(State(st): State<AppState>) -> ApiResult {
@@ -3476,9 +3477,9 @@ fn validate_ignore_date(value: &str, field: &str, require_future: bool) -> Resul
     if value.len() != 10 || value.as_bytes()[4] != b'-' || value.as_bytes()[7] != b'-' {
         return Err(bad(format!("{field} must be an ISO date (YYYY-MM-DD), got {value:?}")));
     }
-    let date = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+    let date = parse_date(value)
         .map_err(|_| bad(format!("{field} must be an ISO date (YYYY-MM-DD), got {value:?}")))?;
-    if require_future && date <= chrono::Utc::now().date_naive() {
+    if require_future && date <= now_utc().date() {
         return Err(bad(format!("{field} must be a date in the future, got {value}")));
     }
     Ok(())

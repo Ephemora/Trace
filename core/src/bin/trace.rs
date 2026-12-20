@@ -4,6 +4,7 @@ use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
 use ephemora_core::api::{self, AppState};
 use ephemora_core::db::Db;
+use ephemora_core::time_util::{date_at_utc_midnight, format_rfc3339_millis_utc, now_utc, parse_date, parse_rfc3339};
 use ephemora_core::engine::Engine;
 use ephemora_core::models::*;
 use ephemora_core::*;
@@ -541,9 +542,9 @@ fn fmt_interval(minutes: i64) -> String {
 /// Days a CISA KEV remediation deadline (`YYYY-MM-DD`) is overdue relative to
 /// `today`: `Some(0)` = due today, `None` = unparseable date or not yet due.
 /// Pure function so the rule is unit-testable with a fixed today.
-fn kev_overdue_days(due: &str, today: chrono::NaiveDate) -> Option<i64> {
-    let d = chrono::NaiveDate::parse_from_str(due.trim(), "%Y-%m-%d").ok()?;
-    let n = (today - d).num_days();
+fn kev_overdue_days(due: &str, today: time::Date) -> Option<i64> {
+    let d = parse_date(due.trim()).ok()?;
+    let n = (today - d).whole_days();
     (n >= 0).then_some(n)
 }
 
@@ -551,7 +552,7 @@ fn kev_overdue_days(due: &str, today: chrono::NaiveDate) -> Option<i64> {
 /// " — KEV deadline overdue (4 d)" (or "due today" on the deadline itself).
 fn kev_due_suffix(due: Option<&str>, color: bool) -> String {
     let Some(due) = due else { return String::new() };
-    match kev_overdue_days(due, chrono::Utc::now().date_naive()) {
+    match kev_overdue_days(due, now_utc().date()) {
         Some(0) => format!(" — {}", paint("1;33", "KEV deadline: due today", color)),
         Some(n) => format!(" — {}", paint("1;97;41", &format!("KEV deadline overdue ({n} d)"), color)),
         None => String::new(),
@@ -626,7 +627,6 @@ fn resolve_project(db: &Db, id_or_prefix: &str) -> Result<String> {
 /// intelligence window is useful and silently dropping a working feature
 /// would only shrink the CLI.
 fn parse_since(s: &str) -> Result<Option<String>, String> {
-    const RFC: chrono::SecondsFormat = chrono::SecondsFormat::Millis;
     let n = s.trim();
     let hours = match n {
         "24h" => Some(24),
@@ -636,13 +636,13 @@ fn parse_since(s: &str) -> Result<Option<String>, String> {
         _ => None,
     };
     if let Some(h) = hours {
-        return Ok(Some((chrono::Utc::now() - chrono::Duration::hours(h)).to_rfc3339_opts(RFC, true)));
+        return Ok(Some(format_rfc3339_millis_utc(now_utc() - time::Duration::hours(h))));
     }
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(n) {
-        return Ok(Some(dt.with_timezone(&chrono::Utc).to_rfc3339_opts(RFC, true)));
+    if let Ok(dt) = parse_rfc3339(n) {
+        return Ok(Some(format_rfc3339_millis_utc(dt.to_offset(time::UtcOffset::UTC))));
     }
-    if let Ok(d) = chrono::NaiveDate::parse_from_str(n, "%Y-%m-%d") {
-        return Ok(Some(d.and_hms_opt(0, 0, 0).expect("00:00:00 is a valid time").and_utc().to_rfc3339_opts(RFC, true)));
+    if let Ok(d) = parse_date(n) {
+        return Ok(Some(format_rfc3339_millis_utc(date_at_utc_midnight(d))));
     }
     Err(format!("invalid --since value '{s}' (allowed: 24h, 7d, 30d, 90d, or an ISO date like 2026-01-31 / RFC 3339 timestamp)"))
 }
@@ -1641,7 +1641,7 @@ async fn run(cli: Cli) -> Result<()> {
                     let rows: Vec<(String, String)> = c.prepare("SELECT id, kev_due_date FROM cves WHERE kev = 1 AND kev_due_date IS NOT NULL AND TRIM(kev_due_date) != ''")?
                         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
-                    let today = chrono::Utc::now().date_naive();
+                    let today = now_utc().date();
                     rows.into_iter().filter_map(|(id, due)| kev_overdue_days(&due, today).filter(|n| *n > 0).map(|n| (id, n))).collect()
                 };
                 if !overdue.is_empty() {
@@ -1860,7 +1860,7 @@ mod cli_validation_tests {
         for w in ["24h", "7d", "30d", "90d"] {
             let v = parse_since(w).unwrap().expect("window maps to a timestamp");
             assert!(v.ends_with('Z'), "{w} must normalize to the db::now format (…Z), got {v}");
-            assert!(chrono::DateTime::parse_from_rfc3339(&v).is_ok());
+            assert!(parse_rfc3339(&v).is_ok());
         }
         // 90d window reaches further back than 7d
         let v7 = parse_since("7d").unwrap().unwrap();
@@ -2054,7 +2054,7 @@ mod cli_validation_tests {
 
     #[test]
     fn kev_overdue_rule_relative_to_today() {
-        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        let today = time::Date::from_calendar_date(2026, time::Month::December, 18).unwrap();
         assert_eq!(kev_overdue_days("2026-12-14", today), Some(4), "past due date = days overdue");
         assert_eq!(kev_overdue_days("2026-12-18", today), Some(0), "due today = 0, not yet overdue");
         assert_eq!(kev_overdue_days("2026-12-25", today), None, "future due date = not overdue");

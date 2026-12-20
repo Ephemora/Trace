@@ -13,7 +13,7 @@
 
 [License: FSL-1.1-ALv2](LICENSE.md) · [Installation](docs/INSTALL.md) · [Security](docs/SECURITY.md)
 
-> **Beta status:** TRACE by Ephemora is currently a **public beta**. The source repository is public and the current source version is `0.1.1-beta.1`. This is not a stable release. Prebuilt downloads and release channels are maintained separately. See [docs/INSTALL.md](docs/INSTALL.md) for source and bundle instructions.
+> **Beta status:** TRACE by Ephemora is currently a **public beta**. The source repository is public and the current source version is `0.1.1-beta.1`. This is not a stable release. The `v0.1.1-beta.1` prerelease is the beta download channel; prebuilt bundles are distributed separately from source builds. See [docs/INSTALL.md](docs/INSTALL.md) for download, source and bundle instructions.
 
 > **Know which vulnerabilities affect your projects — and verify fixes locally.**
 >
@@ -75,7 +75,7 @@ Detailed behavior is documented in [docs/SCANNERS.md](docs/SCANNERS.md), [docs/C
 | Requirement | Beta expectation |
 | --- | --- |
 | **Rust** | **1.94+** — candidate MSRV for desktop/workspace |
-| **Node.js** | **20+** with npm |
+| **Node.js** | **22.12+** with npm |
 | **Tauri 2** | Platform prerequisites for your OS; see [docs/INSTALL.md](docs/INSTALL.md) |
 | **Optional scanners** | `syft`, `grype`, `osv-scanner`, `trivy`; `git` and container tools for git/image projects |
 
@@ -85,7 +85,9 @@ Source builds target macOS, Windows and Linux. The built-in engine works without
 
 ### Beta distribution
 
-The source repository is public on [GitHub](https://github.com/Ephemora/Trace). Prebuilt bundles, when provided, are distributed separately by the maintainer. For bundle names, checksum verification and platform notes, see [docs/INSTALL.md](docs/INSTALL.md).
+Download the [`v0.1.1-beta.1` prerelease](https://github.com/Ephemora/Trace/releases/tag/v0.1.1-beta.1) and choose the bundle for your platform. Verify the downloaded asset against `SHA256SUMS.txt` before opening it. For bundle names, checksum verification and platform notes, see [docs/INSTALL.md](docs/INSTALL.md).
+
+**macOS beta:** the prerelease bundles are unsigned/ad-hoc and are not notarized. Gatekeeper may ask for explicit approval when you open one. Only open downloads you trust; if macOS offers **Open Anyway** under *System Settings → Privacy & Security*, use it only for this trusted beta download. Stable releases require codesign, notarization, stapling and Gatekeeper checks.
 
 ### From source
 
@@ -206,12 +208,13 @@ The `examples/` folder contains a deliberately outdated npm project and a Cyclon
 
 ## Known beta limitations
 
-- **Beta distribution:** prebuilt downloads and update channels are maintained separately. No stable release is claimed.
+- **Beta distribution:** prebuilt downloads are provided through the `v0.1.1-beta.1` prerelease; automatic update channels are maintained separately. No stable release is claimed.
+- **macOS beta signing:** prerelease macOS bundles are unsigned/ad-hoc and not notarized, so Gatekeeper may require explicit approval. Stable releases retain the signed and notarized release path.
 - **Coverage depends on setup:** external scanners are optional, and feed results depend on enabled sources and network access. The first `grype` run can download a large vulnerability database and take considerable time; partial scans are reported explicitly.
 - **Evidence is not exploitability proof:** inventory, reachability and other metadata can be incomplete. Unknown values remain unknown, and a finding does not by itself prove that a vulnerability is exploitable.
 - **Remediation is bounded:** only supported lockfiles inside the local project folder are edited, after preview and explicit apply. Other formats need the documented manual command. Applying a fix does not automatically verify it; run a rescan afterwards.
 - **AI has a trust boundary:** AI is disabled by default. A cloud endpoint receives the finding pack and question when you explicitly use **Ask AI** or `trace finding advise`; use a local endpoint if the brief must remain local.
-- **No release evidence is implied:** this README does not claim public-release validation, platform signing/notarization evidence or a stable support commitment.
+- **No stable support commitment:** stable signing/notarization evidence and stable support are not claimed. The unsigned macOS limitation above applies to prerelease downloads.
 
 ## License, trademark and support
 

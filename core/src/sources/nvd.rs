@@ -10,7 +10,8 @@ use crate::feed::{ingest_batch, NewFeedItem};
 use crate::models::*;
 use crate::util::truncate;
 use anyhow::{anyhow, Result};
-use chrono::{DateTime, Duration, Utc};
+use crate::time_util::{format_rfc3339_millis_utc, now_utc};
+use time::{Duration, OffsetDateTime};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -33,12 +34,12 @@ impl NvdConfig {
 }
 
 fn fix_fmt(s: String) -> String {
-    // ensure trailing Z (to_rfc3339 for UTC already yields "...Z")
+    // Ensure a trailing Z for UTC timestamps.
     s.trim_end_matches('+').to_string()
 }
 
-pub fn format_nvd_time(dt: DateTime<Utc>) -> String {
-    dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+pub fn format_nvd_time(dt: OffsetDateTime) -> String {
+    format_rfc3339_millis_utc(dt)
 }
 
 async fn fetch_page(client: &reqwest::Client, params: &[(&str, String)], api_key: Option<&str>) -> Result<Value> {
@@ -249,12 +250,12 @@ pub async fn sync_structured(db: &Db, client: &reqwest::Client) -> Result<Source
     let cfg = NvdConfig::from_db(db);
     let api_key = db.get_setting("nvd_api_key").and_then(|v| v.as_str().map(|s| s.to_string())).filter(|s| !s.is_empty());
     let state = db.get_source_state("nvd");
-    let now_dt = Utc::now();
+    let now_dt = now_utc();
     let first_run = state.get("last_mod").and_then(|v| v.as_str()).is_none();
     // On the very first run the backfill covers at least the time since the
     // engine was installed, so nothing published before install is missed.
     let installed_at = db.setting_str("installed_at", "");
-    let since_install_days = parse_dt(&installed_at).map(|d| (now_dt - d).num_days() + 1).unwrap_or(1);
+    let since_install_days = parse_dt(&installed_at).map(|d| (now_dt - d).whole_days() + 1).unwrap_or(1);
     let base_backfill = db.setting_i64("initial_backfill_days", 7);
     let backfill_days = if installed_at.is_empty() {
         base_backfill
@@ -574,3 +575,14 @@ pub async fn enrich_local_cves(db: &Db, client: &reqwest::Client, limit: usize) 
 
 #[allow(dead_code)]
 pub fn outcome(source: &str) -> SyncOutcome { SyncOutcome { source: source.into(), ..Default::default() } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nvd_timestamps_keep_milliseconds() {
+        let dt = crate::time_util::parse_rfc3339("2026-01-02T03:04:05.006007008Z").unwrap();
+        assert_eq!(format_nvd_time(dt), "2026-01-02T03:04:05.006Z");
+    }
+}

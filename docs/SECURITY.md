@@ -48,7 +48,7 @@ The browser/desktop shell also keeps local preferences in `localStorage`/`sessio
 - Requests without a valid token get `401`; cross-origin requests from an origin outside the allowlist (the Tauri webview and loopback dev servers on ports 5178/47820) get `403`. A token-less `AppState` is a development/test mode only and must not be used for a productive server. For that reason:
   - prefer the desktop app (reserved loopback port, token injected automatically, authenticated startup probe) for day-to-day use;
   - run `trace serve` only while you need it and only with a loopback `--addr`; non-loopback addresses are rejected.
-- Tauri capabilities are minimal (`core:default`, window show/hide/focus/drag, dialog, opener, notification). The webview CSP restricts connections to `self` and loopback.
+- Tauri capabilities are minimal (`core:default`, window show/hide/focus/drag and dialog). External URLs are restricted to a validated HTTP/HTTPS shell command, and preview files use the authenticated byte-based command; no opener or notification plugin permissions are granted. The webview CSP restricts connections to `self` and loopback.
 
 ## Scanning safety
 

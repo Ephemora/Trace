@@ -1,6 +1,8 @@
 //! Feed ingestion, deduplication, asset correlation, notifications and reads.
 
 use crate::db::{json_opt, json_vec, new_id, now, to_json, Db};
+use crate::time_util::{format_rfc3339, now_utc};
+use time::Duration;
 use crate::util::bool_col;
 use crate::models::*;
 use anyhow::Result;
@@ -278,7 +280,7 @@ pub fn ingest_batch(db: &Db, items: &[NewFeedItem], min_severity: &str) -> Resul
                 // Cooldown: no repeated notification for the same CVE + kind within N minutes.
                 let recent: i64 = tx.query_row(
                     "SELECT COUNT(*) FROM notifications WHERE kind = ?1 AND cve_id = ?2 AND created_at > ?3",
-                    params![kind, cve, (chrono::Utc::now() - chrono::Duration::minutes(cooldown.max(1))).to_rfc3339()],
+                    params![kind, cve, format_rfc3339(now_utc() - Duration::minutes(cooldown.max(1)))],
                     |r| r.get(0),
                 )?;
                 if recent == 0 {

@@ -1,6 +1,7 @@
 //! SBOM generation (Syft, CycloneDX JSON) and import/export for CycloneDX and SPDX.
 
 use crate::models::*;
+use crate::time_util::{format_datetime_seconds_utc, now_utc};
 use anyhow::{anyhow, Result};
 use serde_json::Value;
 
@@ -458,7 +459,7 @@ pub fn export_cyclonedx_with_metadata(
 }
 
 pub fn export_spdx(project: &Project, components: &[Component]) -> Value {
-    let ts = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let ts = format_datetime_seconds_utc(now_utc());
     let pkgs: Vec<Value> = components.iter().enumerate().map(|(i, c)| {
         let mut o = serde_json::json!({
             "SPDXID": format!("SPDXRef-Package-{i}"),

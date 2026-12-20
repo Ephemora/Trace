@@ -452,8 +452,7 @@ export async function openExternal(url: string): Promise<boolean> {
   if (!/^https?:\/\//i.test(url)) return externalUrlError(url);
   if (window.__TAURI_INTERNALS__) {
     try {
-      const { openUrl } = await import("@tauri-apps/plugin-opener");
-      await openUrl(url);
+      await shell("shell_open_external", { url });
       return true;
     } catch { /* try the browser fallback below */ }
   }

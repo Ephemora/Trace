@@ -1,6 +1,7 @@
 //! Report generation: HTML, JSON, CSV and PDF (local, no external service).
 
 use crate::db::{now, Db};
+use crate::time_util::{format_compact_utc, now_utc, parse_date};
 use crate::models::*;
 use anyhow::{anyhow, Result};
 use serde::Serialize;
@@ -796,8 +797,8 @@ fn fix_value_display(lang: ReportLang, fix_versions: &[String]) -> String {
 fn kev_due_text(due: &str) -> String {
     let day: String = due.chars().take(10).collect();
     let mut out = format!("due {day}");
-    if let Ok(d) = chrono::NaiveDate::parse_from_str(&day, "%Y-%m-%d") {
-        let overdue = (chrono::Utc::now().date_naive() - d).num_days();
+    if let Ok(d) = parse_date(&day) {
+        let overdue = (now_utc().date() - d).whole_days();
         if overdue > 0 {
             out.push_str(&format!(" (overdue {overdue}d)"));
         }
@@ -1037,7 +1038,7 @@ pub fn export(db: &Db, scope: &str, format: &str, project_id: Option<&str>) -> R
         return Err(anyhow!("unsupported report scope {scope}: use exposure, projects, findings, remediation, intelligence, full or feed"));
     }
     let data = build(db, scope, project_id)?;
-    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let stamp = format_compact_utc(now_utc());
     let base = format!("ephemora-trace-{scope}-{stamp}");
     match format {
         "html" => Ok((format!("{base}.html"), to_html(&data).into_bytes(), "text/html")),

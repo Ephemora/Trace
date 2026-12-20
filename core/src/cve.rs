@@ -1,6 +1,8 @@
 //! CVE record helpers: upsert, merge from multiple sources, detail queries and timelines.
 
 use crate::db::{json_vec, now, to_json, Db};
+use crate::time_util::{format_rfc3339, now_utc};
+use time::Duration;
 use crate::util::bool_col;
 use crate::feed::asset_hits_for_cve;
 use crate::models::*;
@@ -225,7 +227,7 @@ pub fn list_cves(db: &Db, q: &CveQuery) -> Result<(Vec<Cve>, i64)> {
     if q.exploit == Some(true) { where_sql.push("c.has_exploit = 1".into()); }
     if q.mine == Some(true) { where_sql.push("c.local_match = 1".into()); }
     if let Some(e) = q.min_epss { where_sql.push("c.epss_score >= ?".into()); args.push(crate::db::SqlVal::F(e)); }
-    if let Some(d) = q.days { where_sql.push("c.published >= ?".into()); args.push(crate::db::SqlVal::S((chrono::Utc::now() - chrono::Duration::days(d)).to_rfc3339())); }
+    if let Some(d) = q.days { where_sql.push("c.published >= ?".into()); args.push(crate::db::SqlVal::S(format_rfc3339(now_utc() - Duration::days(d)))); }
     let w = if where_sql.is_empty() { String::new() } else { format!("WHERE {}", where_sql.join(" AND ")) };
     let order = match q.sort.as_deref() {
         Some("epss") => "ORDER BY c.epss_score DESC NULLS LAST",

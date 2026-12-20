@@ -16,11 +16,14 @@
 #      bundles, generates SHA256SUMS.txt over every asset and attaches
 #      everything to the GitHub Release for the tag.
 #
-# Apple code signing and notarization are REQUIRED for macOS release bundles.
-# Apple secrets are mapped only in macOS-only steps, never at job level for
-# Windows or Linux. Missing/partial credentials, codesign, spctl, notarization,
-# or stapling failures fail the release job. Notarization credentials are
-# used only by the explicit verification step, not exported for other platforms.
+# Apple code signing and notarization are REQUIRED for stable macOS releases.
+# Beta prereleases explicitly use an unsigned macOS build (--no-sign) and skip
+# notarization/stapling/Gatekeeper acceptance checks; this is a documented beta
+# risk decision, not a silent bypass. Stable releases still fail when Apple
+# credentials or verification fail. Apple secrets are mapped only in macOS-only
+# steps, never at job level for Windows or Linux. Notarization credentials are
+# used only by the explicit stable verification step, not exported for other
+# platforms.
 #
 # Action and runner versions are configuration inputs, not locally verified
 # facts. The release owner must resolve them on the actual GitHub-hosted
@@ -110,7 +113,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Install Linux packages (Tauri 2 prerequisites + patchelf for AppImage)
@@ -133,11 +136,14 @@ jobs:
           RELEASE_REQUIRE_TAG: "1"
         run: python3 -B scripts/check_version_sync.py
       - name: Check product facts, channel and exact tag
+        id: product-metadata
         env:
           GITHUB_REF_TYPE: ${{ github.ref_type }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
           RELEASE_REQUIRE_TAG: "1"
-        run: python3 -B scripts/check_product_sync.py --strict-ui
+        run: |
+          python3 -B scripts/check_product_sync.py --strict-ui
+          python3 -B scripts/check_product_sync.py --strict-ui --prerelease-output >> "$GITHUB_OUTPUT"
       - name: Check local documentation links
         run: python3 -B scripts/check_docs_links.py
 
@@ -153,13 +159,11 @@ jobs:
       - name: Test frontend (tsc + vite build)
         run: npm run build
 
-      # ---- Apple code signing (macOS only, required) ---------------------------
-      # Certificate secrets are scoped to the macOS-only configure/build steps.
-      # APPLE_CERTIFICATE is the base64 PKCS#12 input consumed by Tauri.
-      # Notarization credentials are mapped only to the explicit verification
-      # step below. Values are never printed and no job-level secrets exist.
-      - name: Configure Apple code signing (macOS only)
-        if: runner.os == 'macOS'
+      # ---- Apple code signing (stable macOS releases only) ---------------------
+      # Stable releases require Apple credentials. Beta prereleases explicitly
+      # use an unsigned build and never need Apple secrets.
+      - name: Configure Apple code signing (stable macOS only)
+        if: runner.os == 'macOS' && steps.product-metadata.outputs.prerelease != 'true'
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -168,23 +172,31 @@ jobs:
           set -euo pipefail
           for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY; do
             if [ -z "${!v}" ]; then
-              echo "::error::Missing required Apple secret: $v"
+              echo "::error::Missing required Apple secret for stable release: $v"
               exit 1
             fi
           done
-          echo "Apple signing credentials validated"
+          echo "Apple signing credentials validated for stable release"
 
       # ---- bundle build --------------------------------------------------------
-      - name: Build bundles (macOS)
-        if: runner.os == 'macOS'
+      - name: Build signed macOS bundles (stable)
+        if: runner.os == 'macOS' && steps.product-metadata.outputs.prerelease != 'true'
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: npm run tauri build -- --target ${{ matrix.rust-target }}
+
+      - name: Build unsigned macOS beta bundles
+        if: runner.os == 'macOS' && steps.product-metadata.outputs.prerelease == 'true'
         run: |
-          # Certificate/signing vars are scoped only to this macOS build step.
-          # Notarization is performed explicitly in the verification step below.
-          npm run tauri build -- --target ${{ matrix.rust-target }}
+          set -euo pipefail
+          # Do not let empty or accidentally present Apple variables engage
+          # Tauri signing. Beta bundles are deliberately unsigned.
+          for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            unset "$v"
+          done
+          npm run tauri build -- --target ${{ matrix.rust-target }} --no-sign
 
       - name: Stage canonical macOS app and DMG (macOS only)
         if: runner.os == 'macOS'
@@ -222,20 +234,27 @@ jobs:
           print(f"Staged canonical DMG: {canonical_dmg}")
           PY
 
-      - name: Verify staged macOS app and canonical DMG signature, notarization and stapling
+      - name: Verify staged macOS app and canonical DMG
         if: runner.os == 'macOS'
         env:
+          MACOS_BETA: ${{ steps.product-metadata.outputs.prerelease }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-          for v in APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
-            if [ -z "${!v}" ]; then
-              echo "::error::Missing required notarization secret: $v"
-              exit 1
-            fi
-          done
+          if [ "$MACOS_BETA" != "true" ]; then
+            for v in APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+              if [ -z "${!v}" ]; then
+                echo "::error::Missing required notarization secret for stable release: $v"
+                exit 1
+              fi
+            done
+          else
+            echo "macOS beta: Apple signing, notarization, stapling and Gatekeeper acceptance checks are not required"
+            mkdir -p signing-evidence
+            printf '%s\n' 'Beta macOS bundle: unsigned/ad-hoc; not notarized; Gatekeeper may require explicit user approval.' > signing-evidence/beta-unsigned.txt
+          fi
           PRODUCT_NAME="$(python3 -B -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["productName"])')"
           VERSION="$(jq -r .version src-tauri/tauri.conf.json)"
           APP_DIR="signing-staging/${PRODUCT_NAME}.app"
@@ -246,6 +265,7 @@ jobs:
           fi
           mkdir -p signing-evidence
 
+          if [ "$MACOS_BETA" != "true" ]; then
           codesign --verify --deep --strict --verbose=2 "$APP_DIR"
           SIGNATURE_INFO="$(codesign -dv --verbose=4 "$APP_DIR" 2>&1)"
           printf '%s\n' "$SIGNATURE_INFO" | tee signing-evidence/codesign-app.log
@@ -283,6 +303,7 @@ jobs:
           xcrun stapler staple "$DMG" 2>&1 | tee signing-evidence/staple-dmg.log
           xcrun stapler validate "$DMG" 2>&1 | tee signing-evidence/stapler-validate-dmg.log
           spctl -a -vv -t open "$DMG" 2>&1 | tee signing-evidence/gatekeeper-dmg.log
+          fi
 
           # Inspect the exact staged canonical DMG and its contained app.
           MOUNTPOINT="$RUNNER_TEMP/trace-dmg-mount"
@@ -304,7 +325,9 @@ jobs:
           mounted_app = Path(sys.argv[2]).resolve()
           mount = Path(sys.argv[3]).resolve()
           product = sys.argv[4]
-          allowed_dmg = {f"{product}.app", "Applications", ".DS_Store"}
+          # Tauri's DMG may contain Apple's standard volume-icon metadata.
+          # It is allowed only as a regular file; symlink checks below still apply.
+          allowed_dmg = {f"{product}.app", "Applications", ".DS_Store", ".VolumeIcon.icns"}
           allowed_contents = {
               "Info.plist", "PkgInfo", "MacOS", "Resources", "_CodeSignature",
               "Frameworks", "Plugins", "Helpers", "Library", "Services",
@@ -343,6 +366,10 @@ jobs:
           names = {p.name for p in mount.iterdir()}
           if f"{product}.app" not in names or not names <= allowed_dmg:
               raise SystemExit(f"DMG content allowlist violated: {sorted(names)}")
+          for metadata_name in (".DS_Store", ".VolumeIcon.icns"):
+              metadata = mount / metadata_name
+              if metadata.is_symlink() or (metadata.exists() and not metadata.is_file()):
+                  raise SystemExit(f"{metadata_name} must be a regular file, not a symlink or directory")
           app_entry = mount / f"{product}.app"
           if app_entry.is_symlink() or not app_entry.is_dir():
               raise SystemExit("DMG app entry must be a real directory")
@@ -359,6 +386,7 @@ jobs:
                       raise SystemExit(f"Unexpected DMG symlink: {path}")
           print("macOS content allowlist and symlink checks passed")
           PY
+          if [ "$MACOS_BETA" != "true" ]; then
           codesign --verify --deep --strict "$MOUNTED_APP"
           MOUNTED_SIGNATURE_INFO="$(codesign -dv --verbose=4 "$MOUNTED_APP" 2>&1)"
           printf '%s\n' "$MOUNTED_SIGNATURE_INFO" | tee signing-evidence/codesign-mounted-app.log
@@ -371,6 +399,7 @@ jobs:
             exit 1
           fi
           spctl -a -vv -t open "$MOUNTED_APP" 2>&1 | tee signing-evidence/gatekeeper-mounted-app.log
+          fi
           cleanup_mount
           trap - EXIT
 
@@ -478,7 +507,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Install Linux packages (Tauri 2 prerequisites)
@@ -530,7 +559,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - run: npm ci
       - run: npm run build
@@ -548,7 +577,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - name: Install locked npm dependencies
         run: npm ci --ignore-scripts
@@ -576,7 +605,7 @@ jobs:
           key: msrv-1.94
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - name: Install Linux packages (Tauri 2 prerequisites)
         run: |
@@ -612,6 +641,11 @@ jobs:
         run: |
           python3 -B scripts/check_version_sync.py
           python3 -B scripts/check_product_sync.py --strict-ui --prerelease-output >> "$GITHUB_OUTPUT"
+          if grep -qx 'prerelease=true' "$GITHUB_OUTPUT"; then
+            echo "macos_note=Beta macOS bundles are unsigned/ad-hoc and are not notarized. Gatekeeper may require explicit user approval." >> "$GITHUB_OUTPUT"
+          else
+            echo "macos_note=Stable macOS releases require codesign, notarization, stapling and Gatekeeper checks." >> "$GITHUB_OUTPUT"
+          fi
           python3 -B scripts/check_docs_links.py
 
       - name: Export expected asset names
@@ -829,6 +863,45 @@ jobs:
           print(f"OK checksums: {len(expected)} assets verified with no-follow reads")
           PY
 
+      - name: Guard existing release state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+
+          repo = os.environ["RELEASE_REPO"]
+          tag = os.environ["RELEASE_TAG"]
+          request = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/releases/tags/{tag}",
+              headers={
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "User-Agent": "trace-release-guard",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              },
+          )
+          try:
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  release = json.load(response)
+          except urllib.error.HTTPError as exc:
+              if exc.code == 404:
+                  print(f"No existing release for {tag}; draft creation is allowed.")
+                  raise SystemExit(0)
+              raise
+          if release.get("draft") is not True:
+              raise SystemExit(
+                  f"Refusing to update release {tag}: existing release is already published"
+              )
+          print(f"Existing draft release for {tag} approved for update.")
+          PY
+
       - name: Create / update draft GitHub Release
         uses: softprops/action-gh-release@v3
         with:
@@ -843,7 +916,7 @@ jobs:
           body: |
             **Download:** pick the file for your platform below. Prereleases use tag-specific download URLs; stable releases use `releases/latest`.
 
-            **macOS:** the release workflow is configured to require codesign, app/DMG notarization, stapling and Gatekeeper checks. Workflow artifacts are maintainer evidence, not a substitute for checking the downloaded bundle. Only unsigned local builds may need Gatekeeper approval.
+            **macOS:** ${{ steps.release-metadata.outputs.macos_note }} Workflow artifacts are maintainer evidence, not a substitute for checking the downloaded bundle.
 
             **Verify your download:** `SHA256SUMS.txt` contains the SHA-256 checksum of every asset (for example `shasum -a 256 -c SHA256SUMS.txt` on macOS/Linux). On Windows PowerShell, use `Get-FileHash <asset> -Algorithm SHA256` and compare the value with the checksum file.
           files: |

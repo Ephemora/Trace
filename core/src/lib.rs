@@ -27,6 +27,7 @@ pub mod scanners;
 pub mod settings;
 pub mod sources;
 pub mod tray;
+pub mod time_util;
 pub mod update;
 pub mod version;
 pub mod watchlists;
