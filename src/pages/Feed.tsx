@@ -3,16 +3,15 @@ import { Activity, AlarmClock, BellRing, Building2, CheckCheck, ChevronDown, Cro
 import { api } from "../lib/api";
 import { cls, dayStamp, eventLabel, pct, relativeTime, sev, trunc } from "../lib/format";
 import { useI18n, type MessageKey } from "../lib/i18n";
-import { navigate, useQueryState } from "../lib/router";
+import { navigate, useQueryState, type QueryPatch } from "../lib/router";
+import { FEED_PAGE_SIZE, feedItemHref, feedPageParam, hidePatchesParam, hidePatchesQuery } from "../lib/feedState";
 import { useAsync, useStore } from "../lib/store";
+import { sourceDescription } from "../lib/systemText";
 import type { FeedItem, FeedStats, SourceStatus } from "../lib/types";
 import { AssetTag, Button, Empty, ErrorState, KevTag, PageHead, Score, Segmented, SeverityBadge, Skeleton } from "../components/ui";
 import { FeedDrawer, DrawerScrim } from "../components/FeedDrawer";
 
 const RANGES = [{ value: "24h", labelKey: "feed.range24h" }, { value: "7d", labelKey: "feed.range7d" }, { value: "30d", labelKey: "feed.range30d" }, { value: "all", labelKey: "feed.rangeAll" }] as const;
-/** The engine caps feed per_page at 200 (feed.rs list_feed) — requesting more would loop the infinite scroll forever. */
-const FEED_PAGE_CAP = 200;
-
 /**
  * Event-type catalogue for the kind select and the row badges.
  *
@@ -74,51 +73,57 @@ export function FeedPage() {
   const affected = q.affected === "1";
   const text = q.q ?? "";
   const [search, setSearch] = useState(text);
-  const [limit, setLimit] = useState(50);
+  const page = feedPageParam(q.page);
   const [syncing, setSyncing] = useState<string | null>(null);
   // Patch/registry noise ("patch_update" events) drowns out security signals in the default view.
-  // Default ON; persisted in localStorage so the choice survives restarts (UX-13). Explicitly
-  // picking the "Patch update" kind bypasses the hide.
-  const [hidePatches, setHidePatchesState] = useState(() => {
-    try { return localStorage.getItem("eph_feed_hide_patches") !== "0"; } catch { return true; }
+  // The URL is the source of truth for copied links; localStorage is only the fallback
+  // when no explicit hide_patches parameter is present.
+  const [storedHidePatches, setStoredHidePatches] = useState(() => {
+    try {
+      const stored = localStorage.getItem("eph_feed_hide_patches");
+      return stored !== "0" && stored !== "false";
+    } catch { return true; }
   });
+  const hidePatches = hidePatchesParam(q.hide_patches, storedHidePatches);
   const setHidePatches = (v: boolean) => {
-    setHidePatchesState(v);
+    setStoredHidePatches(v);
     try { localStorage.setItem("eph_feed_hide_patches", v ? "1" : "0"); } catch { /* private mode */ }
+    setQ({ hide_patches: hidePatchesQuery(v), page: undefined, item: undefined });
   };
-  const sentinel = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const setPage = (next: number) => setQ({ page: next > 1 ? next : undefined, item: undefined });
+  const setFilter = (patch: QueryPatch) => setQ({ ...patch, page: undefined, item: undefined });
+  const hidePatchesQueryValue = hidePatchesQuery(hidePatches);
+
+  // Make the effective state explicit in the address bar as well as in row links.
+  // This keeps copied/open-in-new-tab URLs independent of the recipient's storage.
+  useEffect(() => {
+    if (q.hide_patches !== hidePatchesQueryValue) {
+      setQ({ hide_patches: hidePatchesQueryValue }, { replace: true });
+    }
+  }, [q.hide_patches, hidePatchesQueryValue, setQ]);
 
   useEffect(() => { setSearch(text); }, [text]);
-  useEffect(() => { const t = window.setTimeout(() => { if (search !== text) setQ({ q: search || undefined }); }, 250); return () => clearTimeout(t); }, [search]); // eslint-disable-line
-
-  useEffect(() => { setLimit(50); }, [rangeParam, kind, severity, source, unread, affected, text]);
+  useEffect(() => { const t = window.setTimeout(() => { if (search !== text) setFilter({ q: search || undefined }); }, 250); return () => clearTimeout(t); }, [search]); // eslint-disable-line
 
   const { data, loading, error, reload } = useAsync(async (signal) => {
-    const r = await api.feed({ since: range || undefined, event_type: kind || undefined, severity: severity || undefined, source: source || undefined, unread: unread ? "true" : undefined, affected_only: affected ? "true" : undefined, q: text || undefined, per_page: Math.min(limit, FEED_PAGE_CAP), sort: "recent" });
+    const r = await api.feed({ since: range || undefined, event_type: kind || undefined, severity: severity || undefined, source: source || undefined, unread: unread ? "true" : undefined, affected_only: affected ? "true" : undefined, q: text || undefined, hide_patch_updates: hidePatches && kind !== "patch" && kind !== "patch_update" ? "true" : undefined, page, per_page: FEED_PAGE_SIZE, sort: "recent" }, signal);
     return r;
-  }, [rangeParam, kind, severity, source, unread, affected, text, limit]);
+  }, [rangeParam, kind, severity, source, unread, affected, text, hidePatches, page]);
 
   const { data: stats } = useAsync(() => api.feedStats(), [data?.total]);
   const { data: sources } = useAsync(() => api.sources(), []);
-
-  // infinite scroll — stop growing at the engine's per_page cap, otherwise this loops refetching forever
+  const totalPages = Math.max(1, Math.ceil((data?.total ?? 0) / FEED_PAGE_SIZE));
   useEffect(() => {
-    const el = sentinel.current;
-    if (!el) return;
-    const io = new IntersectionObserver((entries) => {
-      if (entries[0].isIntersecting && data && data.items.length < data.total && data.items.length < FEED_PAGE_CAP && !loading) setLimit((l) => Math.min(l + 50, FEED_PAGE_CAP, data.total));
-    }, { rootMargin: "400px" });
-    io.observe(el);
-    return () => io.disconnect();
-  }, [data, loading]);
+    if (data && page > totalPages) setPage(totalPages);
+  }, [data, page, totalPages]);
 
   const items = data?.items ?? [];
   // The engine writes version-update noise as event_type "patch" (core/src/sources/patch_updates.rs);
   // "patch_update" is kept for safety in case older/other records use the longer key.
-  const isPatch = (et: string) => et === "patch" || et === "patch_update";
-  const hidePatchesActive = hidePatches && kind !== "patch" && kind !== "patch_update";
-  const visibleItems = hidePatchesActive ? items.filter((it) => !isPatch(it.event_type)) : items;
+  // Patch filtering happens in SQL before pagination; never hide rows only in
+  // the current client page and present that as the complete result set.
+  const visibleItems = items;
   const todayWord = t("dt.today");
   // Yuki#1: day-group headers follow the APP language (ephemora.lang), not the OS
   // locale — a Japanese UI must not show "Do., 17. Dez. 2026". Japanese reads
@@ -165,7 +170,7 @@ export function FeedPage() {
         sub={t("feed.sub")}
         actions={<>
           <div className="row gap-6">
-            <select className="select" value={rangeParam} onChange={(e) => setQ({ range: e.target.value === "7d" ? undefined : e.target.value })} aria-label={t("feed.ariaRange")}>
+            <select className="select" value={rangeParam} onChange={(e) => setFilter({ range: e.target.value === "7d" ? undefined : e.target.value })} aria-label={t("feed.ariaRange")}>
               {RANGES.map((r) => <option key={r.value} value={r.value}>{t(r.labelKey)}</option>)}
             </select>
           </div>
@@ -175,22 +180,22 @@ export function FeedPage() {
       />
 
       <div className="row wrap gap-8" style={{ marginBottom: 10, alignItems: "center" }}>
-        <Segmented value={affected ? "affected" : unread ? "unread" : "all"} onChange={(v) => setQ({ unread: v === "unread" ? "1" : undefined, affected: v === "affected" ? "1" : undefined, item: undefined })} options={[
+        <Segmented value={affected ? "affected" : unread ? "unread" : "all"} onChange={(v) => setFilter({ unread: v === "unread" ? "1" : undefined, affected: v === "affected" ? "1" : undefined })} options={[
           { value: "all", label: t("feed.everything"), count: stats?.total }, { value: "unread", label: t("feed.unread"), count: stats?.unread }, { value: "affected", label: t("top.kindAssetHit"), count: stats?.affected_unread },
         ]} />
         <div className="divider-v" style={{ height: 20 }} />
         <div className="row gap-6" style={{ flexWrap: "wrap" }}>
-          <select className="select sm" value={kind} onChange={(e) => setQ({ kind: e.target.value || undefined })} aria-label={t("feed.ariaKind")}>
+          <select className="select sm" value={kind} onChange={(e) => setFilter({ kind: e.target.value || undefined })} aria-label={t("feed.ariaKind")}>
             <option value="">{t("feed.allKinds")}</option>
             {kinds.map((k) => <option key={k} value={k}>{kindLabel(k)} ({typeCounts.get(k)})</option>)}
           </select>
           <button className={cls("btn sm", hidePatches && "primary")} onClick={() => setHidePatches(!hidePatches)} aria-pressed={hidePatches} title={t("feed.hideVersionUpdates")}>
             <EyeOff size={13} />{t("feed.hideVersionUpdates")}
           </button>
-          <select className="select sm" value={severity} onChange={(e) => setQ({ severity: e.target.value || undefined })} aria-label={t("feed.ariaSeverity")}>
+          <select className="select sm" value={severity} onChange={(e) => setFilter({ severity: e.target.value || undefined })} aria-label={t("feed.ariaSeverity")}>
             <option value="">{t("feed.anySeverity")}</option><option value="critical">{t("sev.critical")}</option><option value="high">{t("sev.high")}</option><option value="medium">{t("sev.medium")}</option><option value="low">{t("sev.low")}</option>
           </select>
-          <select className="select sm" value={source} onChange={(e) => setQ({ source: e.target.value || undefined })} aria-label={t("feed.ariaSource")}>
+          <select className="select sm" value={source} onChange={(e) => setFilter({ source: e.target.value || undefined })} aria-label={t("feed.ariaSource")}>
             <option value="">{t("feed.anySource")}</option>
             {(sources ?? []).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
           </select>
@@ -199,7 +204,7 @@ export function FeedPage() {
             <Filter className="sb-ic" style={{ top: 6, width: 13, height: 13 }} aria-hidden />
             {search ? <button type="button" className="icon-btn" style={{ position: "absolute", right: 1, top: 1, width: 24, height: 24 }} onClick={() => { setSearch(""); searchRef.current?.focus(); }} aria-label={t("feed.searchClear")} title={t("feed.searchClear")}><X /></button> : null}
           </div>
-          {activeFilters > 0 ? <button className="btn xs ghost" onClick={() => { setSearch(""); setQ({ kind: undefined, severity: undefined, source: undefined, unread: undefined, affected: undefined, q: undefined, range: undefined }); }}><X />{t("feed.clearFilters", { n: activeFilters, s: activeFilters === 1 ? "" : "s" })}</button> : null}
+          {activeFilters > 0 ? <button className="btn xs ghost" onClick={() => { setSearch(""); setFilter({ kind: undefined, severity: undefined, source: undefined, unread: undefined, affected: undefined, q: undefined, range: undefined }); }}><X />{t("feed.clearFilters", { n: activeFilters, s: activeFilters === 1 ? "" : "s" })}</button> : null}
         </div>
         <div className="grow" />
         {data ? <span className="muted" style={{ fontSize: 12.5 }}>{t("feed.itemCount", { n: data.total, s: data.total === 1 ? "" : "s" })}{data.items.length < data.total || visibleItems.length !== data.items.length ? ` ${t("feed.showing", { n: visibleItems.length })}` : ""}</span> : null}
@@ -207,19 +212,11 @@ export function FeedPage() {
 
       <SourceBar sources={sources ?? []} onSync={sync} syncing={syncing} />
 
-      {error && !data ? <ErrorState message={error} onRetry={reload} /> : null}
-
-      {loading && !data ? (
+      {error ? <ErrorState message={error} onRetry={reload} /> : loading && !data ? (
         <div className="paper">{[0, 1, 2, 3, 4].map((i) => <div key={i} style={{ padding: "16px 16px 16px 80px" }}><Skeleton h={13} w="30%" /><div style={{ height: 8 }} /><Skeleton h={16} w="80%" /><div style={{ height: 6 }} /><Skeleton h={12} w="55%" /></div>)}</div>
-      ) : items.length > 0 && visibleItems.length === 0 ? (
-        <div className="paper">
-          <Empty icon={<EyeOff />} title={t("feed.allPatchesHidden")} actions={<Button size="sm" onClick={() => setHidePatches(false)}>{t("feed.showVersionUpdates")}</Button>}>
-            {t("feed.allPatchesHiddenBody")}
-          </Empty>
-        </div>
       ) : items.length === 0 ? (
         <div className="paper">
-          <Empty icon={<Radio />} title={activeFilters ? t("feed.noMatchFilters") : t("feed.noIntel")} actions={activeFilters ? <Button size="sm" onClick={() => { setSearch(""); setQ({ kind: undefined, severity: undefined, source: undefined, unread: undefined, affected: undefined, q: undefined, range: undefined }); }}>{t("feed.clearFiltersBtn")}</Button> : <Button size="sm" icon={<RefreshCw />} onClick={() => sync("all")}>{t("feed.fetchFirst")}</Button>}>
+          <Empty icon={<Radio />} title={activeFilters ? t("feed.noMatchFilters") : t("feed.noIntel")} actions={activeFilters ? <Button size="sm" onClick={() => { setSearch(""); setFilter({ kind: undefined, severity: undefined, source: undefined, unread: undefined, affected: undefined, q: undefined, range: undefined }); }}>{t("feed.clearFiltersBtn")}</Button> : <Button size="sm" icon={<RefreshCw />} onClick={() => sync("all")}>{t("feed.fetchFirst")}</Button>}>
             {activeFilters ? t("feed.emptyFilters") : status?.paused ? t("feed.emptyPaused") : t("feed.emptyNone")}
           </Empty>
           {/* Ravi#10: honest scope of the text search — it matches CVE IDs and
@@ -233,19 +230,20 @@ export function FeedPage() {
           {grouped.map((g) => (
             <div key={g.day}>
               <div style={{ padding: "0 14px" }}><div className="feed-day" style={{ padding: "14px 0 6px", margin: 0 }}>{g.day} <span className="mono faint" style={{ fontSize: 11 }}>{g.items.length}</span></div></div>
-              {g.items.map((it) => <FeedRow key={it.id} item={it} onOpen={() => setQ({ item: it.id })} />)}
+              {g.items.map((it) => <FeedRow key={it.id} item={it} query={{ ...q, hide_patches: hidePatchesQueryValue }} onOpen={() => setQ({ item: it.id, hide_patches: hidePatchesQueryValue })} />)}
             </div>
           ))}
-          <div ref={sentinel} style={{ height: 1 }} />
-          {items.length < (data?.total ?? 0) ? (
-            items.length >= FEED_PAGE_CAP
-              ? <div className="faint" style={{ textAlign: "center", padding: "14px 0 18px", fontSize: 12 }}>{t("feed.capped", { n: FEED_PAGE_CAP, m: data?.total ?? 0 })}</div>
-              : <div className="row" style={{ justifyContent: "center", padding: 14 }}><Loader2 size={15} className="spin faint" /></div>
-          ) : <div className="faint" style={{ textAlign: "center", padding: "14px 0 18px", fontSize: 12 }}>{t("feed.caughtUp")}</div>}
+          {data && data.total > 0 ? (
+            <div className="row gap-8" style={{ justifyContent: "center", padding: "14px 0 18px", flexWrap: "wrap" }}>
+              <Button size="sm" variant="ghost" disabled={page <= 1 || loading} onClick={() => setPage(Math.max(1, page - 1))}>{t("feed.previousPage")}</Button>
+              <span className="muted" style={{ fontSize: 12.5 }}>{t("feed.pageStatus", { page, pages: totalPages })}</span>
+              <Button size="sm" variant="ghost" disabled={page >= totalPages || loading} onClick={() => setPage(Math.min(totalPages, page + 1))}>{t("feed.nextPage")}</Button>
+            </div>
+          ) : null}
         </div>
       )}
 
-      {itemParam ? (<><DrawerScrim onClose={() => setQ({ item: undefined })} /><FeedDrawer id={itemParam} onClose={() => setQ({ item: undefined })} /></>) : null}
+      {itemParam ? (<><DrawerScrim onClose={() => setQ({ item: undefined })} /><FeedDrawer key={itemParam} id={itemParam} onClose={() => setQ({ item: undefined })} /></>) : null}
     </div>
   );
 }
@@ -260,7 +258,7 @@ function SourceBar({ sources, onSync, syncing }: { sources: SourceStatus[]; onSy
       <div className="row gap-8 wrap" style={{ fontSize: 12.5 }}>
         <button className="btn xs ghost" onClick={() => setOpen(!open)} aria-expanded={open}><ChevronDown size={13} style={{ transform: open ? undefined : "rotate(-90deg)" }} />{t("feed.sources", { n: enabled.length })}</button>
         {sources.map((s) => (
-          <button key={s.id} className="row gap-6" style={{ background: "none", border: "1px solid var(--rule)", borderRadius: 3, padding: "2px 8px", cursor: "pointer", height: 24 }} onClick={() => onSync(s.id)} aria-label={s.last_run_at ? t("a11y.syncSourceNow", { name: s.name, when: relativeTime(s.last_run_at) }) : t("a11y.syncSourceNever", { name: s.name })} title={`${s.description}${s.last_error ? `\n${t("feed.lastError")}${s.last_error}` : ""}\n${t("feed.clickSync")}`}>
+          <button key={s.id} className="row gap-6" style={{ background: "none", border: "1px solid var(--rule)", borderRadius: 3, padding: "2px 8px", cursor: "pointer", height: 24 }} onClick={() => onSync(s.id)} aria-label={s.last_run_at ? t("a11y.syncSourceNow", { name: s.name, when: relativeTime(s.last_run_at) }) : t("a11y.syncSourceNever", { name: s.name })} title={`${sourceDescription(t, s.id, s.description)}${s.last_error ? `\n${t("feed.lastError")}${s.last_error}` : ""}\n${t("feed.clickSync")}`}>
             <span className={cls("health-dot", !s.enabled ? "idle" : s.last_error ? "err" : s.last_run_at ? "ok" : "idle")} />
             <span style={{ fontWeight: 550, fontSize: 12 }}>{s.name}</span>
             <span className="faint" style={{ fontSize: 11.5 }}>{syncing === s.id ? t("feed.syncing") : s.last_run_at ? relativeTime(s.last_run_at) : t("feed.notSynced")}</span>
@@ -274,7 +272,7 @@ function SourceBar({ sources, onSync, syncing }: { sources: SourceStatus[]; onSy
             <div key={s.id} className="row" style={{ padding: "7px 0", borderBottom: "1px solid var(--rule)", fontSize: 12.5 }}>
               <span className={cls("health-dot", !s.enabled ? "idle" : s.last_error ? "err" : s.last_run_at ? "ok" : "idle")} />
               <span style={{ width: 130, fontWeight: 550 }}>{s.name}</span>
-              <span className="muted grow">{s.description}</span>
+              <span className="muted grow">{sourceDescription(t, s.id, s.description)}</span>
               <span className="faint mono" style={{ fontSize: 11 }}>{t("feed.itemsEvery", { n: s.items_total, m: s.interval_minutes })}</span>
               {s.last_error ? <span className="red" style={{ fontSize: 11.5 }} title={s.last_error}>{t("feed.error")}</span> : null}
             </div>
@@ -285,7 +283,7 @@ function SourceBar({ sources, onSync, syncing }: { sources: SourceStatus[]; onSy
   );
 }
 
-function FeedRow({ item, onOpen }: { item: FeedItem; onOpen: () => void }) {
+function FeedRow({ item, query, onOpen }: { item: FeedItem; query: Record<string, string>; onOpen: () => void }) {
   const { t } = useI18n();
   const unread = !item.read_at;
   const sevKey = sev(item.severity);
@@ -293,7 +291,7 @@ function FeedRow({ item, onOpen }: { item: FeedItem; onOpen: () => void }) {
   const badge = KIND_BADGE[item.event_type] ?? KIND_FALLBACK;
   return (
     // data-event-type / data-severity: stable hooks for e2e checks (row selector is .feed-row).
-    <div tabIndex={0} role="button" data-item-id={item.id} data-event-type={item.event_type} data-severity={sevKey} className={cls("feed-row", unread ? "unread" : "read")} onClick={onOpen} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpen(); } }}>
+    <a href={`#${feedItemHref(item.id, query)}`} data-item-id={item.id} data-event-type={item.event_type} data-severity={sevKey} className={cls("feed-row", unread ? "unread" : "read")} onClick={(e) => { if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return; e.preventDefault(); onOpen(); }} onKeyDown={(e) => { if (e.key === " ") { e.preventDefault(); onOpen(); } }}>
       <div className="fr-gutter">
         <div className="fr-time" title={dayStamp(item.detected_at)}>{relativeTime(item.detected_at)}</div>
         {/* severity at a glance down the left rail — text label lives in the kicker badge below */}
@@ -316,6 +314,6 @@ function FeedRow({ item, onOpen }: { item: FeedItem; onOpen: () => void }) {
           {unread ? <span className="unread-dot" aria-label={t("feed.unreadAria")} /> : null}
         </div>
       </div>
-    </div>
+    </a>
   );
 }

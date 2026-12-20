@@ -7,10 +7,11 @@ Sources checked (all must match the Cargo workspace version):
   - src-tauri/Cargo.toml               inherits `version.workspace = true`
   - package.json                       "version"
   - package-lock.json                  root "version" (packages[""].version)
+  - Cargo.lock                         ephemora-core/ephemora-trace package versions
   - src-tauri/tauri.conf.json           "version"
-  - website/download.html              CONFIG.VERSION, every hard-coded asset
-                                       link (EPHEMORA-TRACE_<version>_…) and
-                                       every <span data-version-text> fallback
+  - GitHub tag environment             GITHUB_REF_NAME must match Cargo.toml
+                                       when GITHUB_REF_TYPE=tag; release jobs also
+                                       set RELEASE_REQUIRE_TAG=1 to require it
 
 Exit code 0 when everything matches, 1 otherwise. Standard library only;
 uses tomllib on Python 3.11+ and a narrow fallback parser on 3.9/3.10
@@ -19,6 +20,7 @@ uses tomllib on Python 3.11+ and a narrow fallback parser on 3.9/3.10
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -120,38 +122,42 @@ def main() -> int:
     lock_root = lock.get("packages", {}).get("", {})
     expect("package-lock.json root version", str(lock_root.get("version", "")), workspace_version)
     expect("package-lock.json top-level version", str(lock.get("version", "")), workspace_version)
+    expect("package-lock.json root name", str(lock_root.get("name", "")), str(pkg.get("name", "")))
+    expect("package-lock.json top-level name", str(lock.get("name", "")), str(pkg.get("name", "")))
 
     # --- Tauri config -------------------------------------------------------
     tauri_conf = json.loads(read_text("src-tauri/tauri.conf.json"))
     expect("src-tauri/tauri.conf.json version", str(tauri_conf.get("version", "")), workspace_version)
 
-    # --- website/download.html ---------------------------------------------
-    html = read_text("website/download.html")
-    config_versions = re.findall(r'VERSION:\s*"([^"]+)"', html)
-    if len(config_versions) != 1:
-        errors.append(f"website/download.html: expected exactly one CONFIG.VERSION, found {len(config_versions)}")
-    else:
-        expect("website/download.html CONFIG.VERSION", config_versions[0], workspace_version)
-
-    asset_versions = re.findall(r"EPHEMORA-TRACE_(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)_", html)
-    if not asset_versions:
-        errors.append("website/download.html: no hard-coded EPHEMORA-TRACE_<version>_ asset links found")
-    else:
-        bad = sorted({v for v in asset_versions if v != workspace_version})
-        if bad:
-            errors.append(f"website/download.html: asset links use unexpected version(s) {bad}; expected {workspace_version!r}")
+    # --- Cargo.lock workspace packages --------------------------------------
+    # Parse package blocks with regex so the Python 3.9/3.10 fallback also works.
+    cargo_lock = read_text("Cargo.lock")
+    lock_packages: dict[str, str] = {}
+    for block in re.findall(r"\[\[package\]\](.*?)(?=\[\[package\]\]|\Z)", cargo_lock, re.S):
+        name_match = re.search(r'^name = "([^"]+)"', block, re.M)
+        version_match = re.search(r'^version = "([^"]+)"', block, re.M)
+        if name_match and version_match:
+            lock_packages[name_match.group(1)] = version_match.group(1)
+    for package_name in ("ephemora-core", "ephemora-trace"):
+        if package_name not in lock_packages:
+            errors.append(f"Cargo.lock: missing package entry for {package_name}")
         else:
-            ok_lines.append(f"OK   {'website/download.html asset links':<48} {workspace_version} ({len(asset_versions)} links)")
+            expect(f"Cargo.lock {package_name} version", lock_packages[package_name], workspace_version)
 
-    fallback_versions = re.findall(r"<span data-version-text>([^<]+)</span>", html)
-    if not fallback_versions:
-        errors.append("website/download.html: no <span data-version-text> fallbacks found")
-    else:
-        bad = sorted({v for v in fallback_versions if v != workspace_version})
-        if bad:
-            errors.append(f"website/download.html: data-version-text fallbacks use {bad}; expected {workspace_version!r}")
+    # --- tag metadata (release workflow only) --------------------------------
+    # A normal local/CI run checks files only. Release jobs set RELEASE_REQUIRE_TAG=1
+    # so an absent or misleading tag environment can never produce a green gate.
+    semver = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+    require_tag = os.environ.get("RELEASE_REQUIRE_TAG") == "1"
+    ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+    if require_tag and ref_type != "tag":
+        errors.append("RELEASE_REQUIRE_TAG=1 requires GITHUB_REF_TYPE=tag")
+    if ref_type == "tag" or require_tag:
+        tag = os.environ.get("GITHUB_REF_NAME", "")
+        if not re.fullmatch(rf"v{semver}", tag):
+            errors.append(f"GitHub tag must be v<semver>, found {tag!r}")
         else:
-            ok_lines.append(f"OK   {'website/download.html data-version-text':<48} {workspace_version} ({len(fallback_versions)} spans)")
+            expect("GitHub tag version", tag[1:], workspace_version)
 
     if errors:
         for line in errors:

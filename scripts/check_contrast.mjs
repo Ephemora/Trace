@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * check_contrast.mjs — WCAG 2.x contrast guard for EPHEMORA TRACE.
+ * check_contrast.mjs — WCAG 2.x contrast guard for TRACE by Ephemora.
  *
  * Reads the design tokens straight from src/styles/app.css (light `:root` and
  * `:root[data-theme="dark"]`), composites translucent surfaces over their
@@ -216,7 +216,7 @@ for (const m of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
 /* ---------- report ---------- */
 
 const pad = (s, n) => String(s).padEnd(n);
-console.log("EPHEMORA TRACE — contrast check (WCAG 2.x)\n");
+console.log("TRACE by Ephemora — contrast check (WCAG 2.x)\n");
 for (const themeName of ["light", "dark"]) {
   console.log(`── ${themeName.toUpperCase()} ──`);
   for (const row of rows.filter((r) => r.themeName === themeName)) {

@@ -4,7 +4,8 @@
 # Fresh mode (default): builds the CLI if needed, starts `trace serve` on
 # 127.0.0.1:47820 with a throwaway database, seeds one SBOM project, starts the
 # Vite dev server on 127.0.0.1:5178, then runs:
-#   tests/e2e/api-e2e.py, tests/e2e/ui-smoke.mjs, tests/e2e/ui-interact.mjs
+#   tests/e2e/api-e2e.py, tests/e2e/ui-smoke.mjs, tests/e2e/ui-interact.mjs,
+#   tests/e2e/behaviour-checks.mjs, tests/e2e/ui-overflow-audit.mjs
 # Everything is stopped by the EXIT trap. No network access is required.
 #
 # External mode: if 47820 or 5178 is already in use, the script only runs the
@@ -25,7 +26,7 @@ mkdir -p "$SHOTS"
 
 API_PID=""
 VITE_PID=""
-TOKEN=""
+TOKEN="${EPHEMORA_API_TOKEN:-}"
 EXTERNAL=0
 
 port_open() {
@@ -87,29 +88,24 @@ else
     cargo build -p ephemora-core --bin trace
   fi
 
+  TOKEN="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+  export EPHEMORA_API_TOKEN="$TOKEN"
   echo "▸ starting engine on 127.0.0.1:${API_PORT} (throwaway db)"
   "$BIN" serve --addr "127.0.0.1:${API_PORT}" --db "${TMP}/trace.db" >"${TMP}/serve.out" 2>"${TMP}/serve.err" &
   API_PID=$!
   READY=0
   for _ in $(seq 1 150); do
-    if [[ -z "$TOKEN" && -f "${TMP}/serve.err" ]]; then
-      TOKEN=$(grep "API token:" "${TMP}/serve.err" 2>/dev/null | awk '{print $3}' | head -1 || true)
-    fi
-    if [[ -n "$TOKEN" ]]; then
-      if curl -fsS -m 2 -H "X-Ephemora-Token: ${TOKEN}" "${API_URL}/api/status" 2>/dev/null | grep -q '"online":true'; then
-        READY=1; break
-      fi
+    if curl -fsS -m 2 -H "X-Ephemora-Token: ${TOKEN}" "${API_URL}/api/status" 2>/dev/null | grep -q '"online":true'; then
+      READY=1; break
     fi
     if ! kill -0 "$API_PID" 2>/dev/null; then
       echo "ERROR: trace serve exited early:" >&2
-      tail -20 "${TMP}/serve.err" >&2 || true
       exit 1
     fi
     sleep 0.3
   done
-  if [[ "$READY" != "1" || -z "$TOKEN" ]]; then
-    echo "ERROR: trace serve did not become ready (token=${TOKEN:-missing}):" >&2
-    tail -20 "${TMP}/serve.err" >&2 || true
+  if [[ "$READY" != "1" ]]; then
+    echo "ERROR: trace serve did not become ready:" >&2
     exit 1
   fi
   echo "▸ seed project (SBOM import + scan)"
@@ -176,12 +172,19 @@ RC=0
 echo
 echo "════════ api-e2e.py ════════"
 python3 tests/e2e/api-e2e.py || RC=1
+
 echo
 echo "════════ ui-smoke.mjs ════════"
 node tests/e2e/ui-smoke.mjs || RC=1
 echo
 echo "════════ ui-interact.mjs ════════"
 node tests/e2e/ui-interact.mjs || RC=1
+echo
+echo "════════ behaviour-checks.mjs ════════"
+node tests/e2e/behaviour-checks.mjs || RC=1
+echo
+echo "════════ ui-overflow-audit.mjs ════════"
+node tests/e2e/ui-overflow-audit.mjs || RC=1
 
 echo
 if [[ "$RC" == "0" ]]; then echo "E2E OK"; else echo "E2E FAILED"; fi

@@ -19,6 +19,22 @@ describe("compareVersions (port of core version.rs)", () => {
     expect(compareVersions("1.0.0-rc1", "1.0.0")).toBe(-1);
     expect(compareVersions("1.0.0-rc2", "1.0.0-rc1")).toBe(1);
   });
+
+  it("compares large numeric identifiers without losing precision", () => {
+    expect(compareVersions("1.0.0-alpha.10", "1.0.0-alpha.2")).toBe(1);
+    expect(compareVersions("1.0.0-alpha.2", "1.0.0-alpha.10")).toBe(-1);
+    expect(compareVersions("1.0.0-alpha.9007199254740993", "1.0.0-alpha.9007199254740992")).toBe(1);
+    expect(compareVersions("1.0.0-alpha.9007199254740992", "1.0.0-alpha.9007199254740993")).toBe(-1);
+    expect(compareVersions("9007199254740993.0.0", "9007199254740992.0.0")).toBe(1);
+  });
+
+  it("follows SemVer prerelease identifier precedence", () => {
+    expect(compareVersions("1.0.0-alpha.1", "1.0.0-alpha.beta")).toBe(-1);
+    expect(compareVersions("1.0.0-alpha.beta", "1.0.0-beta")).toBe(-1);
+    expect(compareVersions("1.0.0-beta.2", "1.0.0-beta.11")).toBe(-1);
+    expect(compareVersions("1.0.0-alpha", "1.0.0-alpha.1")).toBe(-1);
+    expect(compareVersions("1.0.0-alpha.0002", "1.0.0-alpha.2")).toBe(0);
+  });
 });
 
 describe("versionAtLeast / minFixVersion (engine predicate at_least)", () => {
@@ -32,13 +48,31 @@ describe("versionAtLeast / minFixVersion (engine predicate at_least)", () => {
     expect(versionAtLeast("6.4.6", "6.4.2")).toBe(true);
     expect(versionAtLeast("6.4.2", "6.4.2")).toBe(true);
     expect(versionAtLeast("6.4.2", "6.4.6")).toBe(false);
+    expect(versionAtLeast("1.0.0-alpha.10", "1.0.0-alpha.2")).toBe(true);
+    expect(versionAtLeast("1.0.0-alpha.2", "1.0.0-alpha.10")).toBe(false);
   });
 
   it("finds the smallest real fix regardless of list order", () => {
     expect(minFixVersion(["8.0.5", "7.3.2", "6.4.2"])).toBe("6.4.2");
     expect(minFixVersion(["6.4.2", "8.0.5", "7.3.2"])).toBe("6.4.2");
+    expect(minFixVersion(["1.0.0-alpha.10", "1.0.0-alpha.2"])).toBe("1.0.0-alpha.2");
     expect(minFixVersion(["*", " ", ""])).toBeNull();
     expect(minFixVersion([])).toBeNull();
+  });
+
+  it("ignores placeholders but rejects a malformed candidate set as unknown", () => {
+    expect(minFixVersion(["*", " ", "", "2.0.0"])).toBe("2.0.0");
+    expect(minFixVersion([" * ", "1.2.3"])).toBe("1.2.3");
+    expect(minFixVersion(["1.2.3", "latest"])).toBeNull();
+    expect(minFixVersion(["not-a-version", "1.4.2"])).toBeNull();
+    expect(minFixVersion(["1.2.3; rm -rf /", "2.0.0", "*"])).toBeNull();
+  });
+
+  it("treats equivalent spellings as ambiguous instead of order-dependent", () => {
+    expect(minFixVersion(["1.0.0", "v1.0.0"])).toBeNull();
+    expect(minFixVersion(["v1.0.0", "1.0.0"])).toBeNull();
+    expect(minFixVersion(["1.0.0+build.1", "1.0.0+build.2"])).toBeNull();
+    expect(minFixVersion(["1.0.0", "1.0.0", "2.0.0"])).toBe("1.0.0");
   });
 });
 
@@ -76,6 +110,11 @@ describe("afterScanMeasured (F6 — no echo of before values as after-scan)", ()
 
   it("is false with no scan reference at all", () => {
     expect(afterScanMeasured({ scans: [] }, "open")).toBe(false);
+  });
+
+  it("is false for resolved and verified without any scan reference", () => {
+    expect(afterScanMeasured({ scans: [] }, "resolved")).toBe(false);
+    expect(afterScanMeasured({ scans: [] }, "verified")).toBe(false);
   });
 
   it("is true once a second scan reference exists", () => {

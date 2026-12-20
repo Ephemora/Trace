@@ -1,17 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, ArrowUpRight, Box, CalendarClock, Check, Container, Download, FileCode2, FolderKanban, FolderOpen, GitBranch, Layers, Loader2, Monitor, Pencil as Edit, Play, Plus, RefreshCw, ShieldAlert, Trash2, Upload } from "lucide-react";
 import { api, downloadUrl, pickPath } from "../lib/api";
 import { findingsCountBases, totalOpenFindings, unknownOpenCount } from "../lib/findings";
 import { cls, dayStamp, duration, ecosystemLabel, relativeTime, sev, trunc } from "../lib/format";
 import { useI18n, type MessageKey } from "../lib/i18n";
-import { navigate, useQueryState } from "../lib/router";
+import { Link, navigate, returnTo, useQueryState, withReturn } from "../lib/router";
 // P3.24: scan-run status vocabulary + the status-chip tooltip live in ./scanStatus
 // (moved out of this file so vitest can test them without the page's component tree).
 import { engineStatusLabel, intervalEveryLabel, runChipTooltip, runStatusLabel, runStatusTone, scheduleDisplay, scanProgressLabel, triggerLabel } from "../lib/scanStatus";
 import { useAsync, useStore } from "../lib/store";
 import type { Component, Finding, Project, ScanRun } from "../lib/types";
 import { Button, Chip, CodeLine, ConfirmDialog, EcoChip, Empty, ErrorState, Modal, PageHead, PageLoading, Score, SectionHead, Segmented, SeverityBadge, Skeleton, StatusPill, Switch, Tabs } from "../components/ui";
-import { GraphView } from "./GraphView";
+const GraphView = lazy(() => import("./GraphView").then((module) => ({ default: module.GraphView })));
 
 const SOURCE_ICON: Record<string, React.ReactNode> = { local: <FolderOpen size={15} />, machine: <Monitor size={15} />, git: <GitBranch size={15} />, image: <Container size={15} />, sbom: <FileCode2 size={15} /> };
 const SRC_KEYS: Record<string, MessageKey> = { local: "assets.srcLocal", machine: "assets.srcMachine", git: "assets.srcGit", image: "assets.srcImage", sbom: "assets.srcSbom" };
@@ -48,7 +48,7 @@ export function AssetsPage() {
     <div className="page">
       <PageHead title={t("nav.assets")} sub={t("assets.sub")} actions={<Button variant="primary" icon={<Plus />} onClick={() => setAddOpen(true)}>{t("assets.addProject")}</Button>} />
 
-      {error && !projects ? <ErrorState message={error} onRetry={reload} /> : loading && !projects ? (
+      {error ? <ErrorState message={error} onRetry={reload} /> : loading && !projects ? (
         <div className="proj-grid">{[0, 1, 2].map((i) => <Skeleton key={i} h={130} />)}</div>
       ) : (projects ?? []).length === 0 ? (
         <div className="paper">
@@ -70,6 +70,7 @@ export function AssetsPage() {
 
 function ProjectCard({ p, run, autoScansOn }: { p: Project; run?: ScanRun | null; autoScansOn?: boolean | null }) {
   const { t } = useI18n();
+  const [q] = useQueryState();
   // B3-UI: open_findings includes "unknown"-severity findings (e.g. RUSTSEC without
   // scores) that the four named buckets miss — derive them so the card total matches
   // the open-findings count and a project with ONLY unknown findings does not show
@@ -80,7 +81,7 @@ function ProjectCard({ p, run, autoScansOn }: { p: Project; run?: ScanRun | null
   // (resolved, not yet verified). Same vocabulary as the Findings page and the tab line.
   const bases = findingsCountBases(p.open_findings, p.resolved_findings);
   return (
-    <button className="proj-card" onClick={() => navigate(`/assets/${p.id}`)}>
+    <button className="proj-card" onClick={() => navigate(withReturn(`/assets/${p.id}`, q))}>
       <div className="row top">
         <span className="row gap-8 grow" style={{ minWidth: 0 }}>
           <span className="faint" style={{ display: "inline-flex", marginTop: 2 }}>{SOURCE_ICON[p.source_type] ?? <Box size={15} />}</span>
@@ -287,7 +288,7 @@ export function ProjectPage({ id }: { id: string }) {
   const [editOpen, setEditOpen] = useState(false);
   const [importing, setImporting] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
-  const { data: graph } = useAsync(async () => { if (tab !== "graph") return null; return api.projectGraph(id); }, [id, tab], { tick: false });
+  const { data: graph, loading: graphLoading, error: graphError, reload: reloadGraph } = useAsync(async () => { if (tab !== "graph") return null; return api.projectGraph(id); }, [id, tab]);
   const { data: verif } = useAsync(async () => { if (tab !== "findings") return null; return api.projectVerification(id); }, [id, tab], { tick: false });
 
   // Engine active task "scan:{projectId}" (same key Shell.tsx reads from status.active) — covers scans
@@ -303,7 +304,7 @@ export function ProjectPage({ id }: { id: string }) {
   useEffect(() => { if (scanning && lastRun && lastRun.status !== "running" && lastRun.status !== "queued") { const tm = window.setTimeout(() => setScanning(false), 300); return () => clearTimeout(tm); } }, [scanning, lastRun?.id, lastRun?.status]);
 
   if (loading && !data) return <PageLoading />;
-  if (error && !data) return <ErrorState message={error} onRetry={reload} />;
+  if (error) return <ErrorState message={error} onRetry={reload} />;
   if (!data) return null;
   const { project: p, findings, runs, components, scan_progress: sp } = data;
   // S4/Sandra#1: gate-aware schedule claim ("next run" only while auto_scans is on).
@@ -339,7 +340,7 @@ export function ProjectPage({ id }: { id: string }) {
 
   return (
     <div className="page">
-      <div className="crumbs"><button onClick={() => navigate("/assets")}>{t("nav.assets")}</button><span>/</span><span>{p.name}</span></div>
+      <div className="crumbs"><button onClick={() => navigate(returnTo("/assets", routeQuery))}>{t("nav.assets")}</button><span>/</span><span>{p.name}</span></div>
       <PageHead
         title={<span className="row gap-10 wrap">{p.name} <Chip outline>{t(srcKey(p.source_type))}</Chip></span>}
         sub={<span>{(p.local_path ?? p.source_uri) ? <span className="mono" style={{ fontSize: 12 }}>{p.local_path ?? p.source_uri}</span> : null}{p.description ? <> — {p.description}</> : null}</span>}
@@ -361,12 +362,9 @@ export function ProjectPage({ id }: { id: string }) {
         </div>
       ) : null}
 
-      {/* K11 (S4): exactly nine KPI cards — force one row at any window width. The
-          stylesheet's auto-fit/minmax(132px, 1fr) fits only 8 tracks at common desktop
-          widths, leaving a lone card ("0 古い") in a second row. Nine equal tracks
-          shrink instead of wrapping; labels wrap inside the cards (.s has min-width: 0),
-          so long JA/DE labels never push the grid wider. */}
-      <div className="stat-strip" style={{ marginBottom: 18, gridTemplateColumns: "repeat(9, minmax(0, 1fr))" }}>
+      {/* KPI cards use the shared responsive auto-fit grid: dense on wide screens,
+          wrapping instead of clipping or shrinking nine cards on narrow screens. */}
+      <div className="stat-strip" style={{ marginBottom: 18 }}>
         <div className="s"><div className="v">{components.length}</div><div className="k">{t("assets.kComponents")}</div></div>
         <div className="s"><div className="v" style={{ color: severityCounts.critical ? "var(--red-ink)" : undefined }}>{severityCounts.critical}</div><div className="k">{t("assets.kCriticalOpen")}</div></div>
         <div className="s"><div className="v">{severityCounts.high}</div><div className="k">{t("assets.kHighOpen")}</div></div>
@@ -412,8 +410,12 @@ export function ProjectPage({ id }: { id: string }) {
       {tab === "findings" ? <ProjectFindings project={p} findings={findings} verif={verif} loading={loading} onScan={startScan} scanning={scanning || scanActive} /> : null}
       {tab === "components" ? <ProjectComponents projectId={id} components={components} /> : null}
       {tab === "graph" ? (
+        <Suspense fallback={<PageLoading />}>
         <GraphView
           graph={graph ?? null}
+          loading={graphLoading}
+          error={graphError}
+          onRetry={reloadGraph}
           projectId={id}
           // Same source of truth as the tab label + stat cards above (ProjectDetail).
           stats={{
@@ -424,6 +426,7 @@ export function ProjectPage({ id }: { id: string }) {
             openFindings: open.length,
           }}
         />
+        </Suspense>
       ) : null}
       {tab === "scans" ? <ScanHistory runs={runs} /> : null}
       {tab === "sbom" ? (
@@ -489,6 +492,7 @@ function ScheduleControl({ p, onDone }: { p: Project; onDone: () => void }) {
 }
 
 function ProjectFindings({ project, findings, verif, loading, onScan, scanning }: { project: Project; findings: Finding[]; verif: { items: { finding: Finding; evidence: any }[] } | null; loading: boolean; onScan: () => void; scanning: boolean }) {
+  const [q] = useQueryState();
   const { t } = useI18n();
   // Ana#8: the internal filter value is "open" (open/in_progress) — NOT the CLI's
   // "active", which means open/in_progress/resolved (core FINDING_STATUS_FILTER).
@@ -535,10 +539,10 @@ function ProjectFindings({ project, findings, verif, loading, onScan, scanning }
               {shown.sort((a, b) => sevRank(b.severity) - sevRank(a.severity) || (b.score ?? 0) - (a.score ?? 0)).map((f) => {
                 const ev = evMap.get(f.id);
                 return (
-                  <tr key={f.id} className="click" onClick={() => navigate(`/findings/${f.id}`)}>
+                  <tr key={f.id}>
                     <td><SeverityBadge severity={f.severity} short /></td>
                     <td>
-                      <div className="t-title">{f.cve_id ?? f.vuln_id}{f.kev ? <span className="red" style={{ fontSize: 11, fontWeight: 700, marginLeft: 6 }}>KEV</span> : null}</div>
+                      <div className="t-title"><Link to={withReturn(`/findings/${f.id}`, q)} className="row-link" onClick={(e) => e.stopPropagation()}>{f.cve_id ?? f.vuln_id}</Link>{f.kev ? <span className="red" style={{ fontSize: 11, fontWeight: 700, marginLeft: 6 }}>KEV</span> : null}</div>
                       <div className="t-sub clamp-2" style={{ maxWidth: 420 }}>{trunc(f.cve_title ?? "", 120)}</div>
                     </td>
                     <td><span className="mono" style={{ fontSize: 12.5 }}>{f.component_name} {f.component_version ?? ""}</span><div className="t-sub">{ecosystemLabel(f.ecosystem)}</div></td>
@@ -559,6 +563,7 @@ function ProjectFindings({ project, findings, verif, loading, onScan, scanning }
 function sevRank(s: string) { return s === "critical" ? 4 : s === "high" ? 3 : s === "medium" ? 2 : s === "low" ? 1 : 0; }
 
 function ProjectComponents({ projectId, components }: { projectId: string; components: Component[] }) {
+  const [routeQuery] = useQueryState();
   const { t } = useI18n();
   const [q, setQ] = useState("");
   const [eco, setEco] = useState("");
@@ -580,8 +585,8 @@ function ProjectComponents({ projectId, components }: { projectId: string; compo
             <thead><tr><th>{t("find.thComponent")}</th><th style={{ width: 110 }}>{t("assets.thEco")}</th><th style={{ width: 110 }}>{t("assets.thVersion")}</th><th style={{ width: 150 }}>{t("assets.thLatest")}</th><th style={{ width: 90 }}>{t("assets.thFindings")}</th><th style={{ width: 60 }} /></tr></thead>
             <tbody>
               {filtered.slice(0, 400).map((c) => (
-                <tr key={c.id} className="click" onClick={() => navigate(`/assets/${projectId}/components/${c.id}`)}>
-                  <td><div className="t-title mono" style={{ fontWeight: 500 }}>{c.name}</div><div className="t-sub">{c.direct ? t("assets.depDirect") : c.is_container ? t("assets.depOs") : t("assets.depTransitive")}{c.license ? ` · ${c.license}` : ""}</div></td>
+                <tr key={c.id}>
+                  <td><div className="t-title mono" style={{ fontWeight: 500 }}><Link to={withReturn(`/assets/${projectId}/components/${c.id}`, routeQuery)} className="row-link" onClick={(e) => e.stopPropagation()}>{c.name}</Link></div><div className="t-sub">{c.direct ? t("assets.depDirect") : c.is_container ? t("assets.depOs") : t("assets.depTransitive")}{c.license ? ` · ${c.license}` : ""}</div></td>
                   <td><EcoChip eco={c.ecosystem} /></td>
                   <td className="mono" style={{ fontSize: 12 }}>{c.version ?? "—"}</td>
                   <td>{isOutdated(c) ? <span className="amber mono" style={{ fontSize: 12 }}><ArrowUpRight size={12} style={{ verticalAlign: -2 }} /> {c.latest_version}</span> : c.latest_version ? <span className="muted mono" style={{ fontSize: 12 }}>{c.version === c.latest_version ? t("assets.upToDate") : c.latest_version}</span> : <span className="faint">—</span>}</td>
@@ -655,6 +660,7 @@ function ScanHistory({ runs }: { runs: ScanRun[] }) {
 
 export function ComponentPage({ projectId, id }: { projectId: string; id: string }) {
   const { t } = useI18n();
+  const [routeQuery] = useQueryState();
   const { data, loading, error, reload } = useAsync(() => api.component(id), [id]);
   const { data: projects } = useAsync(() => api.projects(), []);
   const { toast } = useStore();
@@ -663,7 +669,7 @@ export function ComponentPage({ projectId, id }: { projectId: string; id: string
   const [busy, setBusy] = useState(false);
 
   if (loading && !data) return <PageLoading />;
-  if (error && !data) return <ErrorState message={error} onRetry={reload} />;
+  if (error) return <ErrorState message={error} onRetry={reload} />;
   if (!data) return null;
   const { component: c, findings, depends_on, required_by } = data;
   const outdated = isOutdated(c);
@@ -684,8 +690,8 @@ export function ComponentPage({ projectId, id }: { projectId: string; id: string
   return (
     <div className="page narrow">
       <div className="crumbs">
-        <button onClick={() => navigate("/assets")}>{t("nav.assets")}</button><span>/</span>
-        <button onClick={() => navigate(`/assets/${projectId}`)}>{projects?.find((x) => x.id === projectId)?.name ?? `${projectId.slice(0, 8)}…`}</button><span>/</span><span className="mono">{c.name}</span>
+        <button onClick={() => navigate(returnTo("/assets", routeQuery))}>{t("nav.assets")}</button><span>/</span>
+        <button onClick={() => navigate(returnTo(`/assets/${projectId}`, routeQuery))}>{projects?.find((x) => x.id === projectId)?.name ?? `${projectId.slice(0, 8)}…`}</button><span>/</span><span className="mono">{c.name}</span>
       </div>
       <PageHead
         title={<span className="row gap-10 wrap">{c.name} <span className="mono" style={{ fontSize: 17, fontWeight: 500, color: "var(--ink-3)" }}>{c.version ?? ""}</span></span>}
@@ -700,15 +706,15 @@ export function ComponentPage({ projectId, id }: { projectId: string; id: string
               <SectionHead title={t("assets.cpFindingsTitle")} meta={`${findings.length}`} />
               <div className="paper" style={{ overflow: "hidden" }}>
                 {findings.map((f) => (
-                  <button key={f.id} className="row top" style={{ width: "100%", padding: "12px 14px", border: 0, borderBottom: "1px solid var(--rule)", background: "none", textAlign: "left", cursor: "pointer", gap: 12 }} onClick={() => navigate(`/findings/${f.id}`)}>
+                  <Link key={f.id} to={withReturn(`/findings/${f.id}`, routeQuery)} className="row top" style={{ width: "100%", padding: "12px 14px", border: 0, borderBottom: "1px solid var(--rule)", background: "none", textAlign: "left", cursor: "pointer", gap: 12 }}>
                     <SeverityBadge severity={f.severity} short />
                     <div className="grow">
-                      <div className="t-title">{f.cve_id ?? f.vuln_id}{f.kev ? <span className="red" style={{ fontSize: 11, fontWeight: 700, marginLeft: 6 }}>KEV</span> : null}</div>
+                      <div className="t-title"><span className="row-link">{f.cve_id ?? f.vuln_id}</span>{f.kev ? <span className="red" style={{ fontSize: 11, fontWeight: 700, marginLeft: 6 }}>KEV</span> : null}</div>
                       <div className="t-sub">{trunc(f.cve_title ?? f.cve_summary ?? "", 130)}</div>
-                      <div className="row gap-6" style={{ marginTop: 4 }}><StatusPill status={f.status} />{f.fix_versions.filter((v) => v !== "*").length ? <Chip mono tone="green">fix {f.fix_versions.filter((v) => v !== "*").slice(0, 3).join(", ")}</Chip> : null}</div>
+                      <div className="row gap-6" style={{ marginTop: 4 }}><StatusPill status={f.status} />{f.fix_versions.filter((v) => v !== "*").length ? <Chip mono tone="green">{t("cd.fixChip", { v: f.fix_versions.filter((v) => v !== "*").slice(0, 3).join(", ") })}</Chip> : null}</div>
                     </div>
                     <Score score={f.score} />
-                  </button>
+                  </Link>
                 ))}
               </div>
             </>
@@ -740,7 +746,7 @@ export function ComponentPage({ projectId, id }: { projectId: string; id: string
                       ) : (
                         <div className="muted" style={{ fontSize: 12.5, marginTop: 6 }}>{t("assets.previewNoEdit")}</div>
                       )}
-                      <div style={{ marginTop: 8 }}><CodeLine command={result.command} /></div>
+                      <div style={{ marginTop: 8 }}>{result.command ? <CodeLine command={result.command} /> : <div className="muted" style={{ fontSize: 12 }}>{t("fd.diyFallback", { name: c.name, v: result.version })}</div>}</div>
                       {result.skipped?.length ? <div className="muted" style={{ fontSize: 12, marginTop: 8 }}>{t("assets.manualSteps")}<ul className="prose" style={{ margin: "4px 0 0", paddingLeft: 16 }}>{result.skipped.map((s: string, i: number) => <li key={i}>{s}</li>)}</ul></div> : null}
                       <div style={{ marginTop: 10 }}>
                         <Button variant="primary" icon={<Play />} busy={busy} onClick={() => runFix(true)}>{t("assets.applyNow")}</Button>
@@ -757,7 +763,7 @@ export function ComponentPage({ projectId, id }: { projectId: string; id: string
                     ) : (
                       <div className="box quiet">
                         <div className="box-k">{t("assets.runThis")}</div>
-                        <CodeLine command={result.command} />
+                        {result.command ? <CodeLine command={result.command} /> : <div className="muted" style={{ fontSize: 12 }}>{t("fd.diyFallback", { name: c.name, v: result.version })}</div>}
                         {result.skipped?.length ? <div className="muted" style={{ fontSize: 12, marginTop: 8 }}>{t("assets.manualSteps")}<ul className="prose" style={{ margin: "4px 0 0", paddingLeft: 16 }}>{result.skipped.map((s: string, i: number) => <li key={i}>{s}</li>)}</ul></div> : null}
                         <div className="muted" style={{ fontSize: 12, marginTop: 8 }}>{t("assets.afterUpdate")}</div>
                       </div>
@@ -779,9 +785,9 @@ export function ComponentPage({ projectId, id }: { projectId: string; id: string
           <div className="paper panel-pad">
             <div style={{ fontWeight: 650, fontSize: 13, marginBottom: 6 }}>{t("assets.relationships")}</div>
             <div className="muted" style={{ fontSize: 12, fontWeight: 550, marginBottom: 4 }}>{t("assets.dependsOn", { n: depends_on.length })}</div>
-            {depends_on.length === 0 ? <div className="faint" style={{ fontSize: 12.5 }}>{t("assets.noneInSbom")}</div> : <div className="chips">{depends_on.slice(0, 30).map((d) => <button key={d.id} className="chip mono" style={{ cursor: "pointer", border: 0 }} onClick={() => navigate(`/assets/${projectId}/components/${d.id}`)}>{d.name} {d.version ?? ""}</button>)}</div>}
+            {depends_on.length === 0 ? <div className="faint" style={{ fontSize: 12.5 }}>{t("assets.noneInSbom")}</div> : <div className="chips">{depends_on.slice(0, 30).map((d) => <button key={d.id} className="chip mono" style={{ cursor: "pointer", border: 0 }} onClick={() => navigate(withReturn(`/assets/${projectId}/components/${d.id}`, routeQuery))}>{d.name} {d.version ?? ""}</button>)}</div>}
             <div className="muted" style={{ fontSize: 12, fontWeight: 550, margin: "12px 0 4px" }}>{t("assets.requiredBy", { n: required_by.length })}</div>
-            {required_by.length === 0 ? <div className="faint" style={{ fontSize: 12.5 }}>{t("assets.topLevel")}</div> : <div className="chips">{required_by.slice(0, 30).map((d) => <button key={d.id} className="chip mono" style={{ cursor: "pointer", border: 0 }} onClick={() => navigate(`/assets/${projectId}/components/${d.id}`)}>{d.name} {d.version ?? ""}</button>)}</div>}
+            {required_by.length === 0 ? <div className="faint" style={{ fontSize: 12.5 }}>{t("assets.topLevel")}</div> : <div className="chips">{required_by.slice(0, 30).map((d) => <button key={d.id} className="chip mono" style={{ cursor: "pointer", border: 0 }} onClick={() => navigate(withReturn(`/assets/${projectId}/components/${d.id}`, routeQuery))}>{d.name} {d.version ?? ""}</button>)}</div>}
           </div>
         </div>
       </div>

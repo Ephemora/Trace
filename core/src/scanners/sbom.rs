@@ -29,7 +29,7 @@ pub async fn generate_with_syft(target: &str, is_image: bool, timeout_secs: u64,
     let out = dir.join("sbom.cdx.json");
     let spec = if is_image { format!("registry:{target}") } else { format!("dir:{target}") };
     let mut args = vec![
-        "scan".to_string(), spec,
+        "scan".to_string(),
         "-o".to_string(), format!("cyclonedx-json={}", out.display()),
         "-q".to_string(),
     ];
@@ -37,9 +37,11 @@ pub async fn generate_with_syft(target: &str, is_image: bool, timeout_secs: u64,
         args.push("--exclude".to_string());
         args.push(e.clone());
     }
+    // The target is data, never an option, even when it starts with a dash.
+    args.push("--".to_string());
+    args.push(spec);
     let res = run_cmd(ENGINE_SYFT, &args, timeout_secs, &[]).await?;
     let text = std::fs::read_to_string(&out).map_err(|_| anyhow!("syft did not produce an SBOM. {} {}", res.stderr.trim(), res.stdout.trim()));
-    let _ = std::fs::remove_dir_all(&dir);
     let text = text?;
     // sanity-check JSON
     let _: Value = serde_json::from_str(&text).map_err(|e| anyhow!("syft produced invalid JSON: {e}"))?;
@@ -65,10 +67,136 @@ pub struct SbomResult {
     pub components: Vec<Component>,
     pub edges: Vec<(String, String)>,
     pub notes: Vec<String>,
+    /// Canonical optional metadata keyed by the generated component id. The
+    /// sidecar lets standalone-SBOM merges survive a CycloneDX re-export
+    /// without adding a field to the shared `Component` model.
+    pub component_metadata: Vec<(String, serde_json::Map<String, Value>)>,
+    /// Raw labelled entries for standalone-SBOM merges. Unlike
+    /// `component_metadata`, this retains unknown and malformed values so they
+    /// can invalidate an older merged value instead of disappearing silently.
+    pub component_metadata_entries: Vec<(String, super::metadata::Entries)>,
 }
 
 fn cdx_props(v: &Value) -> Vec<(String, String)> {
     v.get("properties").and_then(|p| p.as_array()).map(|a| a.iter().filter_map(|x| Some((x.get("name")?.as_str()?.to_string(), x.get("value")?.as_str()?.to_string()))).collect()).unwrap_or_default()
+}
+
+/// A raw SBOM component plus the optional metadata labels attached to it.
+/// Entries without recognised metadata are retained as well: the inventory
+/// matcher uses them to detect ambiguous identity matches instead of choosing
+/// the first component with a similar name.
+#[derive(Debug, Clone)]
+pub struct SbomMetadataEntry {
+    pub source_id: Option<String>,
+    pub purl: Option<String>,
+    pub name: String,
+    pub version: Option<String>,
+    pub ecosystem: String,
+    pub metadata: serde_json::Map<String, Value>,
+    /// Unfiltered labelled entries, including unknown and malformed values.
+    pub raw_metadata: super::metadata::Entries,
+}
+
+/// Identity matching used by both inventory persistence and scan-time
+/// metadata reconciliation. Keep this conservative: a different explicit
+/// identity is not a reason to fall back to a name/version match.
+pub fn metadata_identity_matches(comp: &Component, entry: &SbomMetadataEntry) -> bool {
+    if let (Some(comp_purl), Some(entry_purl)) = (&comp.purl, &entry.purl) {
+        if !comp_purl.eq_ignore_ascii_case(entry_purl) { return false; }
+    }
+    if !comp.name.eq_ignore_ascii_case(&entry.name) { return false; }
+    match (&comp.version, &entry.version) {
+        (Some(comp_version), Some(entry_version)) if comp_version != entry_version => return false,
+        (None, Some(_)) | (Some(_), None) if comp.purl.is_none() || entry.purl.is_none() => return false,
+        _ => {}
+    }
+    if !comp.ecosystem.eq_ignore_ascii_case("generic")
+        && !entry.ecosystem.eq_ignore_ascii_case("generic")
+        && !comp.ecosystem.eq_ignore_ascii_case(&entry.ecosystem)
+    {
+        return false;
+    }
+    true
+}
+
+/// Assign metadata only for one unambiguous identity on both sides. Duplicate
+/// name/version components and duplicate SBOM entries therefore stay unknown
+/// instead of sharing the first component's location, owner, or reachability.
+pub fn metadata_assignments(comps: &[Component], entries: &[SbomMetadataEntry]) -> Vec<Option<usize>> {
+    let mut candidates_by_comp: Vec<Vec<usize>> = Vec::new();
+    let mut claims = vec![0usize; entries.len()];
+    for comp in comps {
+        let mut candidates: Vec<usize> = entries.iter().enumerate()
+            .filter(|(_, entry)| metadata_identity_matches(comp, entry))
+            .map(|(index, _)| index)
+            .collect();
+        // A matching bom-ref/SPDXID is a strong discriminator when old or
+        // hand-built inventories use it as the component id.
+        let exact: Vec<usize> = candidates.iter().copied()
+            .filter(|index| entries[*index].source_id.as_deref() == Some(comp.id.as_str()))
+            .collect();
+        if exact.len() == 1 { candidates = exact; }
+        for index in &candidates { claims[*index] += 1; }
+        candidates_by_comp.push(candidates);
+    }
+    candidates_by_comp.into_iter().map(|candidates| {
+        if candidates.len() == 1 && claims[candidates[0]] == 1 { Some(candidates[0]) } else { None }
+    }).collect()
+}
+
+fn metadata_purl(item: &Value) -> Option<String> {
+    if let Some(purl) = item.get("purl").and_then(Value::as_str) {
+        return Some(purl.to_string());
+    }
+    item.get("externalRefs").and_then(Value::as_array).and_then(|refs| {
+        refs.iter().find(|reference| {
+            reference.get("referenceType").and_then(Value::as_str)
+                .map(|kind| kind.eq_ignore_ascii_case("purl")).unwrap_or(false)
+        }).and_then(|reference| reference.get("referenceLocator").and_then(Value::as_str))
+            .map(|purl| purl.to_string())
+    })
+}
+
+fn metadata_entry(item: &Value, spdx: bool) -> Option<SbomMetadataEntry> {
+    let name = item.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+    if name.is_empty() { return None; }
+    let source_id = if spdx {
+        item.get("SPDXID").and_then(Value::as_str)
+    } else {
+        item.get("bom-ref").and_then(Value::as_str)
+    }.map(|id| id.to_string()).or_else(|| {
+        item.get("SPDXID").or_else(|| item.get("bom-ref")).and_then(Value::as_str).map(|id| id.to_string())
+    });
+    let purl = metadata_purl(item);
+    let version = item.get("version").or_else(|| item.get("versionInfo")).and_then(Value::as_str)
+        .map(|version| version.to_string())
+        .or_else(|| purl.as_deref().and_then(purl_version));
+    let ecosystem = purl.as_deref().map(purl_type_to_ecosystem).unwrap_or_else(|| "generic".into());
+    let entries = if spdx {
+        super::metadata::external_ref_entries(item)
+    } else {
+        super::metadata::property_entries(item)
+    };
+    let metadata = super::metadata::extract_metadata(entries.clone());
+    Some(SbomMetadataEntry { source_id, purl, name, version, ecosystem, metadata, raw_metadata: entries })
+}
+
+/// Best-effort metadata view of an already parsed SBOM value. Invalid or
+/// unsupported documents simply produce no producer updates; normal SBOM
+/// parsing remains the authority for whether an import is accepted.
+pub fn metadata_entries_from_value(v: &Value) -> Vec<SbomMetadataEntry> {
+    let spdx = v.get("spdxVersion").is_some() || v.get("SPDXID").is_some() && v.get("bomFormat").is_none();
+    let items = if spdx {
+        v.get("packages").and_then(Value::as_array)
+    } else {
+        v.get("components").and_then(Value::as_array)
+    };
+    items.into_iter().flatten().filter_map(|item| metadata_entry(item, spdx)).collect()
+}
+
+/// Read metadata without making an optional producer failure fail an import.
+pub fn metadata_entries(content: &str) -> Vec<SbomMetadataEntry> {
+    serde_json::from_str::<Value>(content).map(|value| metadata_entries_from_value(&value)).unwrap_or_default()
 }
 
 pub fn parse_cyclonedx(v: &Value, project_id: &str) -> SbomResult {
@@ -102,6 +230,11 @@ pub fn parse_cyclonedx(v: &Value, project_id: &str) -> SbomResult {
         let id = crate::db::new_id();
         let bref = c.get("bom-ref").and_then(|b| b.as_str()).unwrap_or(&id).to_string();
         by_ref.push((bref, id.clone()));
+        let metadata_entry = metadata_entry(c, false);
+        let component_metadata = metadata_entry.as_ref().map(|entry| entry.metadata.clone()).unwrap_or_default();
+        let raw_metadata = metadata_entry.map(|entry| entry.raw_metadata).unwrap_or_default();
+        res.component_metadata.push((id.clone(), component_metadata));
+        res.component_metadata_entries.push((id.clone(), raw_metadata));
         res.components.push(Component {
             id,
             project_id: project_id.to_string(),
@@ -184,8 +317,14 @@ fn parse_spdx(v: &Value, project_id: &str) -> SbomResult {
                 }
             }
         }
+        let id = crate::db::new_id();
+        let metadata_entry = metadata_entry(c, true);
+        let component_metadata = metadata_entry.as_ref().map(|entry| entry.metadata.clone()).unwrap_or_default();
+        let raw_metadata = metadata_entry.map(|entry| entry.raw_metadata).unwrap_or_default();
+        res.component_metadata.push((id.clone(), component_metadata));
+        res.component_metadata_entries.push((id.clone(), raw_metadata));
         res.components.push(Component {
-            id: crate::db::new_id(), project_id: project_id.to_string(), name, version, ecosystem, purl,
+            id, project_id: project_id.to_string(), name, version, ecosystem, purl,
             license: c.get("licenseDeclared").and_then(|l| l.as_str()).map(|s| s.to_string()).filter(|s| s != "NOASSERTION"),
             found_by: Some("SPDX import".into()), direct: true, created_at: ts.clone(), updated_at: ts.clone(), ..Default::default()
         });
@@ -247,6 +386,19 @@ pub fn mark_direct(components: &mut [Component], edges: &[(String, String)]) {
 
 /// Export components as CycloneDX JSON for a project.
 pub fn export_cyclonedx(project: &Project, components: &[Component], edges: &[(String, String)], findings: &[Finding]) -> Value {
+    export_cyclonedx_with_metadata(project, components, edges, findings, &[])
+}
+
+/// Export with the optional metadata sidecar used by standalone-SBOM merges.
+/// Existing callers keep the original function and therefore keep their
+/// previous output shape when no sidecar is supplied.
+pub fn export_cyclonedx_with_metadata(
+    project: &Project,
+    components: &[Component],
+    edges: &[(String, String)],
+    findings: &[Finding],
+    component_metadata: &[(String, serde_json::Map<String, Value>)],
+) -> Value {
     let comps: Vec<Value> = components.iter().map(|c| {
         let mut o = serde_json::json!({
             "type": if c.is_container { "container" } else { "library" },
@@ -257,11 +409,23 @@ pub fn export_cyclonedx(project: &Project, components: &[Component], edges: &[(S
         if let Some(p) = &c.purl { o["purl"] = Value::String(p.clone()); }
         if let Some(cpe) = &c.cpe { o["cpe"] = Value::String(cpe.clone()); }
         if let Some(l) = &c.license { o["licenses"] = serde_json::json!([{"license": {"name": l}}]); }
-        o["properties"] = serde_json::json!([
-            {"name": "ephemora:ecosystem", "value": c.ecosystem},
-            {"name": "ephemora:direct", "value": c.direct.to_string()},
-            {"name": "syft:package:foundBy", "value": c.found_by.clone().unwrap_or_default()},
-        ]);
+        let mut properties = vec![
+            serde_json::json!({"name": "ephemora:ecosystem", "value": c.ecosystem}),
+            serde_json::json!({"name": "ephemora:direct", "value": c.direct.to_string()}),
+            serde_json::json!({"name": "syft:package:foundBy", "value": c.found_by.clone().unwrap_or_default()}),
+        ];
+        if let Some((_, metadata)) = component_metadata.iter().find(|(id, _)| id == &c.id) {
+            for (key, value) in metadata {
+                let value = match value {
+                    Value::String(value) => value.clone(),
+                    Value::Bool(value) => value.to_string(),
+                    Value::Number(value) => value.to_string(),
+                    _ => continue,
+                };
+                properties.push(serde_json::json!({"name": format!("ephemora:{key}"), "value": value}));
+            }
+        }
+        o["properties"] = Value::Array(properties);
         o
     }).collect();
     let deps: Vec<Value> = components.iter().map(|c| {
@@ -532,6 +696,63 @@ mod tests {
         let nop = res.components.iter().find(|c| c.name == "nopurl").unwrap();
         assert_eq!(nop.ecosystem, "generic", "SPDX package without purl is generic");
         assert_eq!(nop.license, None, "NOASSERTION is not a license");
+    }
+
+    #[test]
+    fn metadata_entries_read_cyclonedx_properties() {
+        let doc = json!({
+            "bomFormat": "CycloneDX", "specVersion": "1.5",
+            "components": [{
+                "bom-ref": "pkg-1", "name": "demo", "version": "1.0.0", "purl": "pkg:npm/demo@1.0.0",
+                "properties": [
+                    {"name": "ephemora:install_path", "value": "/opt/demo"},
+                    {"name": "owner_user", "value": "root"},
+                    {"name": "owner_group", "value": "wheel"},
+                    {"name": "managed_by", "value": "system"},
+                    {"name": "affected_range", "value": "< 2.0"},
+                    {"name": "usage_signal", "value": "internal-only"},
+                    {"name": "upgrade_blocked", "value": "true"},
+                    {"name": "remediation_constraint", "value": "pinned"},
+                    {"name": "system_managed", "value": "true"}
+                ]
+            }]
+        });
+        let entries = metadata_entries_from_value(&doc);
+        assert_eq!(entries.len(), 1);
+        let metadata = &entries[0].metadata;
+        assert_eq!(metadata.get("location"), Some(&json!("/opt/demo")));
+        assert_eq!(metadata.get("owner_user"), Some(&json!("root")));
+        assert_eq!(metadata.get("owner_group"), Some(&json!("wheel")));
+        assert_eq!(metadata.get("managed_by"), Some(&json!("system")));
+        assert_eq!(metadata.get("affected_range"), Some(&json!("< 2.0")));
+        assert_eq!(metadata.get("usage_signal"), Some(&json!("internal-only")));
+        assert_eq!(metadata.get("upgrade_blocked"), Some(&json!(true)));
+        assert_eq!(metadata.get("remediation_constraint"), Some(&json!("pinned")));
+        assert_eq!(metadata.get("system_managed"), Some(&json!(true)));
+    }
+
+    #[test]
+    fn metadata_entries_read_spdx_refs_and_reject_unknown_or_conflicts() {
+        let doc = json!({
+            "spdxVersion": "SPDX-2.3", "SPDXID": "SPDXRef-DOCUMENT",
+            "packages": [{
+                "SPDXID": "SPDXRef-pkg", "name": "demo", "versionInfo": "1.0.0",
+                "externalRefs": [
+                    {"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl", "referenceLocator": "pkg:npm/demo@1.0.0"},
+                    {"referenceCategory": "EPHEMORA", "referenceType": "ephemora:install_path", "referenceLocator": "/opt/spdx"},
+                    {"referenceCategory": "EPHEMORA", "referenceType": "owner", "referenceLocator": "one"},
+                    {"referenceCategory": "EPHEMORA", "referenceType": "owner", "referenceLocator": "two"},
+                    {"referenceCategory": "EPHEMORA", "referenceType": "upgrade_blocked", "referenceLocator": "NOASSERTION"}
+                ]
+            }]
+        });
+        let entries = metadata_entries_from_value(&doc);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].purl.as_deref(), Some("pkg:npm/demo@1.0.0"));
+        assert_eq!(entries[0].metadata.get("location"), Some(&json!("/opt/spdx")));
+        assert!(!entries[0].metadata.contains_key("owner"), "conflicting owners stay unknown");
+        assert!(!entries[0].metadata.contains_key("upgrade_blocked"), "NOASSERTION is not a boolean");
+        assert!(!entries[0].metadata.contains_key("purl"), "identity references are not metadata");
     }
 
     #[test]

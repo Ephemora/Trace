@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
 
 concurrency:
@@ -25,12 +26,16 @@ jobs:
         run: ./scripts/smoke.sh
 
   version-sync:
-    name: Version metadata sync
+    name: Metadata, product/UI and documentation guards
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Check version across Cargo, npm, Tauri and website metadata
-        run: python3 scripts/check_version_sync.py
+      - name: Check versions across Cargo, npm, Tauri and lockfiles
+        run: python3 -B scripts/check_version_sync.py
+      - name: Check product facts, strict UI, channel and active documentation
+        run: python3 -B scripts/check_product_sync.py --strict-ui
+      - name: Check local documentation links
+        run: python3 -B scripts/check_docs_links.py
 
   frontend:
     name: Frontend typecheck + build
@@ -42,6 +47,12 @@ jobs:
           node-version: 20
           cache: npm
       - run: npm ci
+      - name: WCAG contrast and i18n parity guards
+        run: |
+          node scripts/check_contrast.mjs
+          node scripts/check-i18n-parity.mjs
+      - name: Unit tests
+        run: npm test
       - name: Typecheck and production build
         run: npm run build
 
@@ -60,6 +71,38 @@ jobs:
       - run: npm run build
       - name: Check Tauri crate
         run: cargo check -p ephemora-trace
+      - name: Test Tauri crate
+        run: cargo test -p ephemora-trace --locked
+
+  msrv:
+    name: MSRV Rust 1.94 (workspace + crates)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.94.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-1.94
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - name: Install Linux packages (Tauri 2 prerequisites)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev \
+            libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - run: npm ci
+      - run: npm run build
+      - name: Check workspace with Rust 1.94
+        run: cargo +1.94.0 check --workspace --locked
+      - name: Check core crate with Rust 1.94
+        run: cargo +1.94.0 check -p ephemora-core --locked
+      - name: Check desktop crate with Rust 1.94
+        run: cargo +1.94.0 check -p ephemora-trace --locked
 
   e2e:
     name: E2E (API + headless UI on a fresh database)

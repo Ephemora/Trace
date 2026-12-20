@@ -2,7 +2,7 @@
 const base = 'http://127.0.0.1:5178/' + (process.env.EPHEMORA_API_TOKEN ? `?token=${process.env.EPHEMORA_API_TOKEN}` : '') + '#';
 const api = 'http://127.0.0.1:47820/api';
 const TOKEN = process.env.EPHEMORA_API_TOKEN || '';
-const ah = TOKEN ? { 'X-Ephemora-Token': TOKEN } : {};
+const ah = { 'User-Agent': 'trace/e2e', ...(TOKEN ? { 'X-Ephemora-Token': TOKEN } : {}) };
 const get = async path => (await fetch(api + path, { headers: ah })).json();
 const chromium = (await import('/Users/mimiai/.local/lib/node_modules/playwright/index.mjs')).chromium;
 const b = await chromium.launch();
@@ -16,7 +16,11 @@ await ctx.addInitScript(() => { try { localStorage.setItem('ephemora.onboarding'
 const p = await ctx.newPage();
 const errs = [];
 p.on('pageerror', (e) => errs.push('PAGEERR ' + e.message));
-const rep = (n, ok, d = '') => console.log(`${ok ? ' ok ' : 'FAIL'} ${n}${d ? ' — ' + d : ''}`);
+let fails = 0;
+const rep = (n, ok, d = '') => {
+  if (!ok) fails++;
+  console.log(`${ok ? ' ok ' : 'FAIL'} ${n}${d ? ' — ' + d : ''}`);
+};
 const modalCount = () => p.locator('.modal, [role="dialog"]').count();
 
 // 1. Escape closes every known modal
@@ -36,14 +40,14 @@ for (const [name, route, open] of flows) {
   rep(`escape closes ${name} modal`, opened > 0 && closed === 0, `open=${opened} after-esc=${closed}`);
 }
 // 2. CreateTaskModal from a finding
-await p.goto(base + '/findings', { waitUntil: 'networkidle' }); await p.waitForTimeout(600);
-const row = p.locator('table tbody tr').first();
-if (await row.count()) {
-  // the <tr> itself carries the navigate-onClick; clicking an inner link would
-  // jump to the CVE page instead of the finding detail
-  await row.click().catch(() => {});
-  await p.waitForTimeout(700);
+await p.goto(base + '/findings', { waitUntil: 'domcontentloaded' });
+const rowLink = p.locator('table tbody tr').first().locator('a.row-link').first();
+await rowLink.waitFor({ state: 'visible', timeout: 15000 }).catch(() => {});
+if (await rowLink.count()) {
+  // Navigate through the actual CVE link; current table rows have no row onClick.
+  await rowLink.click();
   const taskBtn = p.getByRole('button', { name: /Add to a task|Add to another task|Create task|New task/i }).first();
+  await taskBtn.waitFor({ state: 'visible', timeout: 15000 }).catch(() => {});
   if (await taskBtn.count()) {
     await taskBtn.click(); await p.waitForTimeout(400);
     const o = await modalCount();
@@ -63,8 +67,8 @@ rep('empty project form does not create project', projList.every(x => x.name !==
 await p.keyboard.press('Escape');
 
 await p.goto(base + '/settings', { waitUntil: 'networkidle' }); await p.waitForTimeout(500);
-// EPSS threshold with invalid values — lives on the Notifications tab (role=tab, not button)
-await p.getByRole('tab', { name: /Notifications/i }).first().click().catch(() => {}); await p.waitForTimeout(400);
+// EPSS threshold with invalid values — Notifications is a group button with aria-pressed
+await p.getByRole('group').locator('button[aria-pressed]', { hasText: /Notifications/i }).first().click().catch(() => {}); await p.waitForTimeout(400);
 const numInput = p.locator('input[type="number"][aria-label="Minimum EPSS for feed alerts"]').first();
 if (await numInput.count()) {
   const epsBefore = (await get('/settings'))['notify_min_epss'];
@@ -100,3 +104,4 @@ rep('401 request storm bounded', http401 < 25, `${http401} x HTTP 401 after toke
 
 console.log('page errors:', errs.length ? errs.slice(0, 4) : 'none');
 await b.close();
+process.exit(fails > 0 || errs.length > 0 ? 1 : 0);

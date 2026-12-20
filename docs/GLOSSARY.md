@@ -1,4 +1,4 @@
-# EPHEMORA TRACE — Controlled Glossary (i18n Wave 1)
+# TRACE by Ephemora — Controlled Glossary (i18n Wave 1)
 
 This glossary defines which terms are **translated** in the UI and which stay
 **English controlled terms** across every language. Rationale: the vulnerability-
@@ -26,8 +26,8 @@ English terms do. English is the source of truth; German is the first translatio
 | Watchlist | Product feature name (also common in German UX). |
 | Feed | Product noun for the vulnerability stream. |
 | SBOM import | Feature name. |
-| AI Adviser | Feature name. |
-| EPHEMORA TRACE | Product name, never translated. |
+| AI assistant | Feature name. |
+| TRACE by Ephemora | Product name, never translated. |
 
 ## Translated in Wave 1 (DE/EN)
 

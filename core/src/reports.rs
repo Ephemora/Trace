@@ -26,6 +26,28 @@ pub struct ReportData {
     pub lang: ReportLang,
 }
 
+/// Report-specific JSON projection. Projects use an explicit allowlist DTO;
+/// nested finding/feed/CVE values are recursively scrubbed by
+/// `sanitize_export_value` before they reach the serialized output.
+#[derive(Serialize)]
+struct ReportExportDto<'a> {
+    title: &'a str,
+    generated_at: &'a str,
+    version: &'a str,
+    scope: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exposure: Option<&'a crate::exposure::Exposure>,
+    findings: &'a [Finding],
+    feed_highlights: &'a [FeedItem],
+    cves: &'a [Cve],
+    projects: Vec<ProjectExportDto>,
+    lang: ReportLang,
+}
+
+fn is_feed_report(data: &ReportData) -> bool {
+    data.title == "Live feed export"
+}
+
 /// Report prose language (Petra#3/#4 rest + JA HTML roadmap). EN, DE and JA
 /// are fully supported for the HTML export (UTF-8 — Japanese glyphs render
 /// fine). The PDF writer is WinAnsi-only and Japanese glyphs would degrade
@@ -212,9 +234,43 @@ pub fn scopes() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
+fn load_feed_for_report(db: &Db, project_id: Option<&str>, paginate: bool) -> Result<Vec<FeedItem>> {
+    let project_id = project_id.map(str::to_string);
+    if !paginate {
+        let (feed, _) = crate::feed::list_feed(db, &crate::feed::FeedQuery {
+            project_id,
+            per_page: Some(40),
+            ..Default::default()
+        })?;
+        return Ok(feed);
+    }
+
+    // list_feed deliberately caps one page at 200 rows. Iterate pages so a
+    // feed export does not silently lose everything after the first page.
+    let mut feed = Vec::new();
+    let mut page = 1i64;
+    loop {
+        let (items, total) = crate::feed::list_feed(db, &crate::feed::FeedQuery {
+            project_id: project_id.clone(),
+            page: Some(page),
+            per_page: Some(200),
+            ..Default::default()
+        })?;
+        let count = items.len() as i64;
+        feed.extend(items);
+        if count == 0 || feed.len() as i64 >= total {
+            break;
+        }
+        page = page.checked_add(1).ok_or_else(|| anyhow!("feed pagination overflow"))?;
+    }
+    Ok(feed)
+}
+
 pub fn build(db: &Db, scope: &str, project_id: Option<&str>) -> Result<ReportData> {
     let mut projects = if let Some(pid) = project_id {
-        crate::projects::get_project(db, pid)?.into_iter().collect()
+        let project = crate::projects::get_project(db, pid)?
+            .ok_or_else(|| anyhow!("project not found: {pid}"))?;
+        vec![project]
     } else {
         crate::projects::list_projects(db)?
     };
@@ -235,7 +291,20 @@ pub fn build(db: &Db, scope: &str, project_id: Option<&str>) -> Result<ReportDat
     let mut findings = crate::findings::list_findings(db, &crate::findings::FindingQuery { project_id: project_id.map(|s| s.to_string()), ..Default::default() })?;
     if scope == "findings" { findings.retain(|f| matches!(f.status.as_str(), "open" | "in_progress")); }
     if scope == "exposure" { findings.retain(|f| matches!(f.status.as_str(), "open" | "in_progress")); }
-    let (feed, _) = crate::feed::list_feed(db, &crate::feed::FeedQuery { per_page: Some(if scope == "feed" { 1000 } else { 40 }), ..Default::default() })?;
+    let mut feed = load_feed_for_report(db, project_id, scope == "feed")?;
+    if let Some(pid) = project_id {
+        for item in &mut feed {
+            item.affected_assets.retain(|asset| asset.project_id.as_deref() == Some(pid));
+            // Feed payloads are arbitrary persisted JSON. Keep only the
+            // project-filtered asset projection in a single-project report;
+            // unrelated cached fields may mention other projects.
+            if item.payload.is_some() {
+                let assets = serde_json::to_value(&item.affected_assets)
+                    .unwrap_or_else(|_| serde_json::Value::Array(Vec::new()));
+                item.payload = Some(serde_json::json!({ "affected_assets": assets }));
+            }
+        }
+    }
     let feed_highlights: Vec<FeedItem> = if scope == "feed" || scope == "intelligence" || scope == "full" {
         feed
     } else {
@@ -251,13 +320,32 @@ pub fn build(db: &Db, scope: &str, project_id: Option<&str>) -> Result<ReportDat
     cve_ids.sort();
     cve_ids.dedup();
     let mut cves = Vec::new();
-    for id in cve_ids.iter().take(200) { if let Ok(Some(c)) = crate::cve::cve_detail(db, id) { cves.push(c); } }
+    for id in cve_ids.iter().take(200) {
+        if let Ok(Some(mut c)) = crate::cve::cve_detail(db, id) {
+            if let Some(pid) = project_id {
+                // cve_detail is globally scoped and lives outside this task's
+                // editable scope. Remove its cross-project detail collections
+                // before placing the CVE in a single-project report.
+                c.asset_hits.retain(|hit| hit.project_id.as_str() == pid);
+                c.timeline.clear();
+                c.local_match = !c.asset_hits.is_empty();
+            }
+            cves.push(c);
+        }
+    }
+    let exposure = if scope == "feed" {
+        crate::exposure::Exposure::default()
+    } else if let Some(pid) = project_id {
+        crate::exposure::exposure_for_project(db, pid)?
+    } else {
+        crate::exposure::exposure(db)?
+    };
     Ok(ReportData {
         title: title.to_string(),
         generated_at: now(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         scope: scope_desc,
-        exposure: crate::exposure::exposure(db)?,
+        exposure,
         findings,
         feed_highlights,
         cves,
@@ -267,7 +355,21 @@ pub fn build(db: &Db, scope: &str, project_id: Option<&str>) -> Result<ReportDat
 }
 
 pub fn to_json_text(data: &ReportData) -> String {
-    serde_json::to_string_pretty(data).unwrap_or_else(|_| "{}".into())
+    let dto = ReportExportDto {
+        title: &data.title,
+        generated_at: &data.generated_at,
+        version: &data.version,
+        scope: &data.scope,
+        exposure: (!is_feed_report(data)).then_some(&data.exposure),
+        findings: &data.findings,
+        feed_highlights: &data.feed_highlights,
+        cves: &data.cves,
+        projects: data.projects.iter().map(ProjectExportDto::from).collect(),
+        lang: data.lang,
+    };
+    let value = serde_json::to_value(dto).unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+    let value = crate::models::sanitize_export_value(value);
+    serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into())
 }
 
 fn csv_escape(s: &str) -> String {
@@ -276,7 +378,8 @@ fn csv_escape(s: &str) -> String {
     // characters. Feed titles/summaries are external data — a hostile advisory
     // must not be able to plant a formula into an exported CSV. A leading
     // apostrophe forces text interpretation.
-    let guarded = if matches!(s.chars().next(), Some('=' | '+' | '-' | '@' | '\t' | '\r')) {
+    let cleaned_start = s.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
+    let guarded = if matches!(cleaned_start.chars().next(), Some('=' | '+' | '-' | '@' | '\t' | '\r' | '\n')) {
         format!("'{s}")
     } else {
         s.to_string()
@@ -298,9 +401,9 @@ pub fn findings_csv(data: &ReportData) -> String {
             f.component_version.clone().unwrap_or_default(), f.fix_versions.join(" | "), f.fix_state.clone().unwrap_or_default(),
             f.priority.clone(), f.task_id.clone().unwrap_or_default(), f.first_seen.clone(), f.last_seen.clone(), f.resolved_at.clone().unwrap_or_default(),
             f.verified_at.clone().unwrap_or_default(), f.verified_in_scan.clone().map(|s| s.chars().take(8).collect()).unwrap_or_default(),
-            f.notes.clone().unwrap_or_default().replace('\n', " "),
+            if f.notes.is_some() { "[redacted]".into() } else { String::new() },
         ];
-        out.push_str(&row.iter().map(|c| csv_escape(c)).collect::<Vec<_>>().join(","));
+        out.push_str(&row.iter().map(|c| csv_escape(&crate::models::redact_export_text(c))).collect::<Vec<_>>().join(","));
         out.push('\n');
     }
     out
@@ -311,7 +414,7 @@ pub fn feed_csv(data: &ReportData) -> String {
     for f in &data.feed_highlights {
         let assets = f.affected_assets.iter().map(|a| format!("{} ({})", a.project_name, a.component.clone().unwrap_or_default())).collect::<Vec<_>>().join(" | ");
         let row = [f.detected_at.clone(), f.published_at.clone().unwrap_or_default(), f.event_type.clone(), f.source.clone(), f.cve_id.clone().or(f.other_id.clone()).unwrap_or_default(), f.severity.clone().unwrap_or_default(), f.cvss_score.map(|v| format!("{v:.1}")).unwrap_or_default(), f.epss_score.map(|v| format!("{v:.4}")).unwrap_or_default(), f.kev.to_string(), f.title.clone(), f.affected_products.join(" | "), assets, f.original_link.clone().unwrap_or_default()];
-        out.push_str(&row.iter().map(|c| csv_escape(c)).collect::<Vec<_>>().join(","));
+        out.push_str(&row.iter().map(|c| csv_escape(&crate::models::redact_export_text(c))).collect::<Vec<_>>().join(","));
         out.push('\n');
     }
     out
@@ -343,14 +446,15 @@ pub fn exposure_csv(data: &ReportData) -> String {
     out.push_str("project,source_type,components,critical,high,medium,low,open\n");
     for p in &e.projects {
         let row = [p.name.clone(), p.source_type.clone(), p.components.to_string(), p.critical.to_string(), p.high.to_string(), p.medium.to_string(), p.low.to_string(), p.open_total.to_string()];
-        out.push_str(&row.iter().map(|c| csv_escape(c)).collect::<Vec<_>>().join(","));
+        out.push_str(&row.iter().map(|c| csv_escape(&crate::models::redact_export_text(c))).collect::<Vec<_>>().join(","));
         out.push('\n');
     }
     out
 }
 
 fn esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
+    let redacted = crate::models::redact_export_text(s);
+    redacted.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
 }
 
 pub fn to_html(data: &ReportData) -> String {
@@ -377,8 +481,9 @@ table{width:100%;border-collapse:collapse;font-size:12px} th{text-align:left;fon
 
     h.push_str(&format!(
         "<h1>{}</h1><div class=\"meta\">EPHEMORA TRACE {} · {} {} · {}</div>",
-        esc(&data.title), data.version, lang.chrome("generated", "生成"), esc(&data.generated_at), esc(&data.scope)
+        esc(&data.title), esc(&data.version), lang.chrome("generated", "生成"), esc(&data.generated_at), esc(&data.scope)
     ));
+    if !is_feed_report(data) {
     h.push_str(&format!(
         "<div class=\"kpis\"><div class=\"kpi\"><b>{}</b><span>{}</span></div><div class=\"kpi\"><b>{}</b><span>{}</span></div><div class=\"kpi\"><b>{}</b><span>{}</span></div><div class=\"kpi\"><b>{}</b><span>{}</span></div><div class=\"kpi\"><b>{}</b><span>{}</span></div><div class=\"kpi\"><b>{}</b><span>{}</span></div></div>",
         e.projects_total, lang.chrome("Projects", "プロジェクト"),
@@ -396,6 +501,7 @@ table{width:100%;border-collapse:collapse;font-size:12px} th{text-align:left;fon
             "このレポートは、ローカルの EPHEMORA TRACE インストールに記録されているプロジェクト、コンポーネント、検出結果のみを反映します。インストールされているソフトウェアの完全なインベントリを主張するものではありません。ローカルのソフトウェアインベントリは自動的に完全になるわけではありません。"
         )
     ));
+    }
 
     // Petra#3: the same "was tun wir dagegen?" block as in the PDF exposure
     // summary, so both exports of a scope carry the recommendations.
@@ -478,7 +584,7 @@ table{width:100%;border-collapse:collapse;font-size:12px} th{text-align:left;fon
             let affects: Vec<String> = fi.affected_assets.iter().map(|a| format!("{} · {}", a.project_name, a.component.clone().unwrap_or_default())).collect();
             h.push_str(&format!(
                 "<tr><td class=\"small\">{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"small\">{}</td></tr>",
-                esc(&fi.detected_at[..fi.detected_at.len().min(16)]), esc(&fi.event_type), esc(fi.severity.as_deref().unwrap_or("")), esc(&fi.title), esc(&affects.join("; "))
+                esc(&fi.detected_at.chars().take(16).collect::<String>()), esc(&fi.event_type), esc(fi.severity.as_deref().unwrap_or("")), esc(&fi.title), esc(&affects.join("; "))
             ));
         }
         h.push_str("</table>");
@@ -506,17 +612,24 @@ table{width:100%;border-collapse:collapse;font-size:12px} th{text-align:left;fon
         // PDF edition of the same report is English (WinAnsi-only writer) —
         // the PDF header carries the matching note.
         h.push_str("<p class=\"small\">Report language: 日本語 (HTML). The PDF edition is English — Japanese PDF not supported (WinAnsi font); use the HTML report for Japanese.</p>");
-        h.push_str(&format!("<p class=\"small\" style=\"margin-top:40px\">EPHEMORA TRACE {} によってローカルで生成されました。情報源： NVD、CISA KEV、EPSS、OSV、GitHub Advisories、ベンダーの参考資料、ローカルスキャナー（Syft、Grype、Trivy、OSV-Scanner）。検出エンジン： {}。データがこのマシンの外に出ることはありません。</p>", data.version, engines_summary(data)));
+        h.push_str(&format!("<p class=\"small\" style=\"margin-top:40px\">EPHEMORA TRACE {} によってローカルで生成されました。情報源： NVD、CISA KEV、EPSS、OSV、GitHub Advisories、ベンダーの参考資料、ローカルスキャナー（Syft、Grype、Trivy、OSV-Scanner）。検出エンジン： {}。レポートはローカルで生成されました。設定されたフィード、スキャナー、AI、更新連携は、それぞれの外部エンドポイントと通信する場合があります。</p>", esc(&data.version), esc(&engines_summary(data))));
     } else {
-        h.push_str(&format!("<p class=\"small\" style=\"margin-top:40px\">Generated locally by EPHEMORA TRACE {}. Sources: NVD, CISA KEV, EPSS, OSV, GitHub Advisories, vendor references and local scanners (Syft, Grype, Trivy, OSV-Scanner). Reported by engines: {}. No data leaves this machine.</p>", data.version, engines_summary(data)));
+        h.push_str(&format!("<p class=\"small\" style=\"margin-top:40px\">Generated locally by EPHEMORA TRACE {}. Sources: NVD, CISA KEV, EPSS, OSV, GitHub Advisories, vendor references and local scanners (Syft, Grype, Trivy, OSV-Scanner). Reported by engines: {}. The report was generated locally; configured feed, scanner, AI and update integrations may contact their documented external endpoints.</p>", esc(&data.version), esc(&engines_summary(data))));
     }
     h.push_str("</div></body></html>");
     h
 }
 
 fn engines_summary(data: &ReportData) -> String {
+    let engine_identifier = |engine: &str| {
+        let trimmed = engine.trim();
+        let valid = !trimmed.is_empty()
+            && trimmed.chars().count() <= 64
+            && trimmed.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'));
+        if valid { trimmed.to_string() } else { "unknown".into() }
+    };
     let mut m: std::collections::BTreeMap<String, usize> = Default::default();
-    for f in &data.findings { *m.entry(f.engine.clone()).or_default() += 1; }
+    for f in &data.findings { *m.entry(engine_identifier(&f.engine)).or_default() += 1; }
     m.into_iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join(", ")
 }
 
@@ -529,10 +642,10 @@ pub fn to_pdf(data: &ReportData) -> Vec<u8> {
     let lang = data.lang.pdf_lang();
     let mut lines: Vec<(u8, String)> = Vec::new(); // (font size, text)
     let push = |lines: &mut Vec<(u8, String)>, s: &str| {
-        for raw in wrap(s, 96) { lines.push((9, raw)); }
+        for raw in wrap(&crate::models::redact_export_text(s), 96) { lines.push((9, raw)); }
     };
-    lines.push((18, data.title.clone()));
-    push(&mut lines, &format!("EPHEMORA TRACE {}  ·  generated {}", data.version, &data.generated_at[..data.generated_at.len().min(19)]));
+    lines.push((18, crate::models::redact_export_text(&data.title)));
+    push(&mut lines, &format!("EPHEMORA TRACE {}  ·  generated {}", data.version, data.generated_at.chars().take(19).collect::<String>()));
     push(&mut lines, &format!("Scope: {}", data.scope));
     if data.lang == ReportLang::Ja {
         // Honest language note (roadmap "PDF bleibt EN-Fallback bei JA"):
@@ -543,12 +656,14 @@ pub fn to_pdf(data: &ReportData) -> Vec<u8> {
     }
     lines.push((8, String::new()));
     let e = &data.exposure;
+    if !is_feed_report(data) {
     push(&mut lines, &format!("Projects: {}   Components recorded: {}   Affected assets: {}   Critical: {}   High: {}   Open: {}", e.projects_total, e.components_total, e.affected_assets, e.critical_findings, e.high_findings, e.open_findings));
     push(&mut lines, &format!("Verified remediations: {}   Resolved (unverified): {}   CISA KEV findings open: {}", e.verified_findings, e.resolved_unverified, e.kev_findings));
     // Petra#4: KEV is jargon — explain it where it first appears. The KPI line
     // above always mentions KEV, so the header legend is unconditional.
     push(&mut lines, lang.kev_legend());
     push(&mut lines, "Scope note: reflects only projects, components and findings recorded in this local installation. Local software inventory is not automatically complete.");
+    }
     // Petra#3: the "was tun wir dagegen?" block of the exposure summary.
     let plan = action_plan(data, lang);
     if !plan.actions.is_empty() && (data.title.contains("Exposure") || data.title.contains("Full")) {
@@ -608,12 +723,15 @@ pub fn to_pdf(data: &ReportData) -> Vec<u8> {
     }
     if !data.feed_highlights.is_empty() {
         merge_title(&mut lines, &format!("Latest feed ({})", data.feed_highlights.len()));
-        for f in data.feed_highlights.iter().take(60) {
-            push(&mut lines, &format!("[{}] {}  {}  {}", f.severity.clone().unwrap_or_default().to_uppercase(), f.cve_id.clone().unwrap_or_else(|| "-".into()), f.source, trunc_text(&f.title.replace('\n', " "), 90)));
+        for f in &data.feed_highlights {
+            let affects = f.affected_assets.iter()
+                .map(|a| format!("{} · {}", a.project_name, a.component.clone().unwrap_or_default()))
+                .collect::<Vec<_>>().join("; ");
+            push(&mut lines, &format!("[{}] {}  {}  {}  {}", f.severity.clone().unwrap_or_default().to_uppercase(), f.cve_id.clone().unwrap_or_else(|| "-".into()), f.source, trunc_text(&f.title.replace('\n', " "), 90), affects));
         }
     }
     push(&mut lines, "");
-    push(&mut lines, "Generated locally by EPHEMORA TRACE. No data leaves this machine.");
+    push(&mut lines, "Generated locally by EPHEMORA TRACE. Configured feed, scanner, AI and update integrations may contact their documented external endpoints.");
     build_pdf(&lines)
 }
 
@@ -735,7 +853,7 @@ fn action_plan(data: &ReportData, lang: ReportLang) -> ActionPlan {
     ActionPlan { actions, open_total: ranked.len(), fixable }
 }
 
-fn merge_title(lines: &mut Vec<(u8, String)>, t: &str) { lines.push((12, String::new())); lines.push((12, t.to_string())); }
+fn merge_title(lines: &mut Vec<(u8, String)>, t: &str) { lines.push((12, String::new())); lines.push((12, crate::models::redact_export_text(t))); }
 
 fn wrap_simple(s: &str, width: usize) -> Vec<String> {
     let mut out = Vec::new();
@@ -1070,9 +1188,124 @@ mod tests {
         assert_eq!(scoped.projects.len(), 1);
         assert!(scoped.scope.starts_with("Single project"));
         assert_eq!(scoped.findings.len(), 1);
-        // unknown project id → no findings
-        let none = build(&db, "full", Some("does-not-exist")).unwrap();
-        assert!(none.findings.is_empty());
+        // Unknown project IDs fail closed instead of silently producing a
+        // report with global feed/exposure data.
+        let err = build(&db, "full", Some("does-not-exist")).unwrap_err().to_string();
+        assert!(err.contains("project not found"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn report_scoping_isolates_two_projects_across_formats() {
+        let (_dir, db) = seed();
+        let first = crate::projects::list_projects(&db).unwrap()
+            .into_iter().find(|p| p.name == "Report Demo Project").unwrap();
+        let second = crate::projects::create_project(&db, &crate::projects::NewProject {
+            name: "Second Secret Project".into(),
+            source_type: "sbom".into(),
+            source_uri: Some("mem://second".into()),
+            ..Default::default()
+        }).unwrap();
+        let second_component = new_id();
+        let components = vec![Component {
+            id: second_component.clone(), project_id: second.id.clone(),
+            name: "second-component".into(), version: Some("1.0.0".into()),
+            ecosystem: "generic".into(), ..Default::default()
+        }];
+        crate::projects::store_inventory(&db, &second.id, None, &components, &[], Some("test")).unwrap();
+        let second_cve = "CVE-2099-8888";
+        let ts = crate::db::now();
+        crate::cve::upsert_cve(&db, &Cve {
+            id: second_cve.into(), status: "Analyzed".into(),
+            title: Some("Second project advisory".into()), severity: "high".into(),
+            created_at: ts.clone(), updated_at: ts.clone(), ..Default::default()
+        }).unwrap();
+        {
+            let c = db.lock();
+            c.execute(
+                "INSERT INTO findings (id, project_id, component_id, vuln_id, cve_id, engine, severity, status, fix_versions, first_seen, last_seen, status_changed_at) VALUES ('finding-second', ?1, ?2, ?3, ?3, 'test2', 'high', 'open', '[]', ?4, ?4, ?4)",
+                params![second.id.clone(), second_component.clone(), second_cve, ts.clone()],
+            ).unwrap();
+            for (id, uri, path, description) in [
+                (first.id.clone(), "https://user:secret-one@example.com/one.git?token=secret-one", "/private/one", "description-secret-one"),
+                (second.id.clone(), "https://user:secret-two@example.com/two.git?token=secret-two", "/private/two", "description-secret-two"),
+            ] {
+                c.execute(
+                    "UPDATE projects SET source_uri = ?2, local_path = ?3, description = ?4, exclude_patterns = ?5 WHERE id = ?1",
+                    params![id, uri, path, description, "[\"/private/exclude\"]"],
+                ).unwrap();
+            }
+        }
+        let second_feed = crate::feed::NewFeedItem {
+            event_type: "new_cve".into(), source: "NVD".into(), source_id: "report-test-2".into(),
+            cve_id: Some(second_cve.into()), title: "Second Project Feed".into(),
+            severity: Some("high".into()), ..Default::default()
+        };
+        assert!(crate::feed::insert_feed_item(&db.lock(), &second_feed).unwrap());
+
+        let scoped = build(&db, "full", Some(&first.id)).unwrap();
+        assert_eq!(scoped.projects.len(), 1);
+        assert_eq!(scoped.projects[0].id, first.id);
+        assert!(scoped.findings.iter().all(|f| f.project_id.as_str() == first.id.as_str()));
+        assert!(scoped.feed_highlights.iter().all(|f| {
+            f.affected_assets.iter().all(|a| a.project_id.as_deref() == Some(first.id.as_str()))
+        }));
+        assert_eq!(scoped.exposure.projects_total, 1);
+        assert!(scoped.exposure.projects.iter().all(|p| p.project_id.as_str() == first.id.as_str()));
+        assert!(scoped.cves.iter().all(|c| c.id == CVE_ID));
+        assert!(scoped.cves.iter().all(|c| c.timeline.is_empty()));
+
+        let forbidden = [
+            "Second Secret Project", second_cve, "Second Project Feed",
+            "secret-one", "secret-two", "/private/one", "/private/two",
+            "description-secret-one", "description-secret-two", "/private/exclude",
+        ];
+        let json = to_json_text(&scoped);
+        for value in forbidden {
+            assert!(!json.contains(value), "scoped JSON leaked {value:?}: {json}");
+        }
+        for format in ["html", "pdf", "csv", "json"] {
+            let (_, bytes, _) = export(&db, "full", format, Some(&first.id)).unwrap();
+            let text = if format == "pdf" {
+                pdf_visible_text(&bytes)
+            } else {
+                String::from_utf8(bytes).unwrap()
+            };
+            for value in forbidden {
+                assert!(!text.contains(value), "scoped {format} leaked {value:?}: {text}");
+            }
+        }
+
+        let feed = build(&db, "feed", Some(&first.id)).unwrap();
+        assert_eq!(feed.feed_highlights.len(), 1);
+        assert_eq!(feed.feed_highlights[0].title, "ReportTest Feed Headline");
+        assert!(feed.findings.is_empty() && feed.projects.is_empty() && feed.cves.is_empty());
+        let feed_json: serde_json::Value = serde_json::from_str(&to_json_text(&feed)).unwrap();
+        assert!(feed_json.get("exposure").is_none());
+    }
+
+    #[test]
+    fn feed_report_paginates_all_backend_pages_and_omits_exposure_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("trace.db")).unwrap();
+        for i in 0..205 {
+            let item = crate::feed::NewFeedItem {
+                event_type: "test".into(),
+                source: "test".into(),
+                source_id: format!("page-{i}"),
+                title: format!("Feed {i}"),
+                ..Default::default()
+            };
+            assert!(crate::feed::insert_feed_item(&db.lock(), &item).unwrap());
+        }
+        let data = build(&db, "feed", None).unwrap();
+        assert_eq!(data.feed_highlights.len(), 205, "feed export lost rows after the first backend page");
+        let csv = feed_csv(&data);
+        assert_eq!(csv.lines().count(), 206, "feed CSV must contain the header and every paginated row");
+        assert_eq!(data.exposure.projects_total, 0);
+        assert!(!to_html(&data).contains("class=\"kpis\""), "feed HTML retained an exposure KPI block");
+        assert!(!pdf_visible_text(&to_pdf(&data)).contains("Projects: 0"), "feed PDF retained exposure KPIs");
+        let value: serde_json::Value = serde_json::from_str(&to_json_text(&data)).unwrap();
+        assert!(value.get("exposure").is_none(), "feed JSON must not contain an exposure section");
     }
 
     #[test]
@@ -1116,6 +1349,69 @@ mod tests {
         assert_eq!(v["feed_highlights"][0]["title"], "ReportTest Feed Headline");
         assert_eq!(v["projects"][0]["name"], "Report Demo Project");
         assert!(text.contains(CVE_ID));
+    }
+
+    #[test]
+    fn json_export_allowlists_two_projects_and_redacts_nested_secrets() {
+        let uri_one = "https://user:secret-one@example.com/repo.git?token=query-secret-one";
+        let uri_two = "https://user:secret-two@example.com/repo.git?token=query-secret-two";
+        let path_one = "/Users/alice/private-one";
+        let path_two = "/Users/bob/private-two";
+        let data = ReportData {
+            title: "Full report".into(),
+            projects: vec![
+                Project {
+                    id: "p1".into(), name: "Project One".into(),
+                    source_uri: Some(uri_one.into()), local_path: Some(path_one.into()),
+                    description: Some("description-secret-one".into()),
+                    exclude_patterns: vec!["/private/exclude-one".into()],
+                    ..Default::default()
+                },
+                Project {
+                    id: "p2".into(), name: "Project Two".into(),
+                    source_uri: Some(uri_two.into()), local_path: Some(path_two.into()),
+                    description: Some("description-secret-two".into()),
+                    ..Default::default()
+                },
+            ],
+            findings: vec![Finding {
+                notes: Some("notes-secret".into()),
+                location: Some("location-secret".into()),
+                owner: Some("owner-secret".into()),
+                ..Default::default()
+            }],
+            feed_highlights: vec![FeedItem {
+                payload: Some(serde_json::json!({
+                    "source_uri": uri_one,
+                    "notes": "payload-notes-secret",
+                    "nested": { "local_path": path_one },
+                    "safe": "visible"
+                })),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let text = to_json_text(&data);
+        for secret in [
+            uri_one, uri_two, path_one, path_two, "description-secret-one",
+            "description-secret-two", "notes-secret", "location-secret",
+            "owner-secret", "payload-notes-secret", "/private/exclude-one",
+        ] {
+            assert!(!text.contains(secret), "secret {secret:?} leaked into JSON: {text}");
+        }
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for project in value["projects"].as_array().unwrap() {
+            for key in ["source_uri", "local_path", "description", "exclude_patterns"] {
+                assert!(project.get(key).is_none(), "sensitive project key {key} survived");
+            }
+        }
+        for key in ["notes", "location", "owner"] {
+            assert!(value["findings"][0].get(key).is_none(), "sensitive finding key {key} survived");
+        }
+        assert!(value["feed_highlights"][0]["payload"].get("source_uri").is_none());
+        assert!(value["feed_highlights"][0]["payload"].get("notes").is_none());
+        assert_eq!(value["feed_highlights"][0]["payload"]["safe"], "visible");
+        assert!(text.contains("Project One") && text.contains("Project Two"));
     }
 
     #[test]
@@ -1253,6 +1549,23 @@ mod tests {
     }
 
     #[test]
+    fn html_escapes_version_and_validates_engine_identifiers() {
+        let data = ReportData {
+            version: "1\"><script>alert(1)</script>".into(),
+            findings: vec![Finding {
+                engine: "bad<engine>".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let html = to_html(&data);
+        assert!(!html.contains("<script>"), "raw version markup survived: {html}");
+        assert!(!html.contains("bad<engine>"), "raw engine markup survived: {html}");
+        assert!(html.contains("&lt;script&gt;"), "escaped version markup missing");
+        assert!(html.contains("unknown"), "invalid engine identifier was not normalized");
+    }
+
+    #[test]
     fn html_escapes_user_controlled_text() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("trace.db")).unwrap();
@@ -1282,6 +1595,10 @@ mod tests {
             "-2+3|cmd",
             "@SUM(1)",
             "=1 + 1",
+            " \t=HYPERLINK(\"https://evil.example\",\"pwn\")",
+            "\n=1+1",
+            "\r@SUM(1)",
+            "\u{0000}+SUM(A1:A9)",
         ] {
             let out = csv_escape(input);
             // The parsed cell value (CSV quotes stripped) must start with the
@@ -1289,6 +1606,9 @@ mod tests {
             let cell = out.strip_prefix('"').unwrap_or(&out);
             assert!(cell.starts_with('\''), "input {input:?} → {out:?}");
         }
+        let quoted = csv_escape(" \t=1,\"x\"");
+        assert!(quoted.starts_with("\"'"), "formula guard missing before quoted CSV: {quoted:?}");
+        assert!(quoted.contains("\"\""), "CSV quotes were not preserved: {quoted:?}");
         // Plain values pass through unchanged.
         assert_eq!(csv_escape("plain value"), "plain value");
         // Values with a comma get quoted as before.
@@ -1385,6 +1705,21 @@ mod tests {
     }
 
     // ----- Petra#1: encoding / mojibake (byte contract + extraction) -----
+
+    #[test]
+    fn report_truncation_uses_characters_not_bytes() {
+        let data = ReportData {
+            generated_at: "123456789012345678é".into(),
+            feed_highlights: vec![FeedItem {
+                detected_at: "123456789012345é".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let html = to_html(&data);
+        assert!(html.contains('é'), "character truncation lost the non-ASCII text");
+        assert!(pdf_visible_text(&to_pdf(&data)).contains('é'), "PDF truncation lost the non-ASCII text");
+    }
 
     #[test]
     fn pdf_escape_emits_winansi_single_bytes() {

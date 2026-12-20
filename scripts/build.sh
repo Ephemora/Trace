@@ -18,6 +18,6 @@ fi
 
 echo
 echo "Artifacts:"
-echo "  CLI      target/release/ephemora"
+echo "  CLI      target/release/trace"
 echo "  Web UI   dist/"
 if [[ "${1:-}" == "--desktop" ]]; then echo "  Bundle   target/release/bundle/"; fi

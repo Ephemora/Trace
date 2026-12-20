@@ -100,11 +100,17 @@ describe("visibleComponents + ego", () => {
 });
 
 describe("URL roundtrip", () => {
-  it("serializes and parses filters minimally", () => {
+  it("serializes every graph key and parses it back", () => {
     const f: GraphFilterState = { view: "all", severities: ["critical", "high"], kev: true, fix: false, outdated: false, dep: "direct", ecos: ["npm"] };
     const q = filtersToQuery(f);
-    expect(q).toEqual({ gv: "all", gsev: "critical,high", gkev: "1", gdep: "direct", geco: "npm" });
+    expect(q).toStrictEqual({ gv: "all", gsev: "critical,high", gkev: "1", gfix: undefined, gout: undefined, gdep: "direct", geco: "npm" });
     expect(parseFilters(q as Record<string, string>)).toEqual(f);
+  });
+
+  it("explicitly removes stale non-default values when filters return to defaults", () => {
+    const q = filtersToQuery(DEFAULT_FILTERS);
+    expect(q).toStrictEqual({ gv: undefined, gsev: undefined, gkev: undefined, gfix: undefined, gout: undefined, gdep: undefined, geco: undefined });
+    expect(parseFilters(q as Record<string, string>)).toEqual(DEFAULT_FILTERS);
   });
 
   it("defaults when keys are absent or invalid", () => {

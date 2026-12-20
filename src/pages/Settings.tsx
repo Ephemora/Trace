@@ -1,14 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, ArrowUpCircle, Bell, Bot, Check, Clock, Compass, Cpu, Database, Download, Eye, FolderOpen, HardDrive, KeyRound, Languages, Monitor, Moon, Palette, PlugZap, Power, RefreshCw, Server, Sparkles, Sun, SunMoon, Terminal } from "lucide-react";
-import { api, isShell, shell, shellOrNull, type AiTestResult } from "../lib/api";
+import { api, isShell, shell, type AiTestResult } from "../lib/api";
 import { aiEndpointNeedsWarning } from "../lib/ai";
 import { useI18n, type Lang, type MessageKey } from "../lib/i18n";
 import { cls } from "../lib/format";
+import { dataDirDisplay, outdatedCheckEnabled } from "../lib/settingsState";
 import { useQueryState } from "../lib/router";
 import { useAsync, useStore } from "../lib/store";
-import { Button, CodeLine, PageHead, Switch, Tabs } from "../components/ui";
+import { Button, CodeLine, ErrorState, PageHead, PageLoading, Switch, Tabs } from "../components/ui";
 import { replayOnboarding } from "../components/Onboarding";
-import { DEFAULT_UPDATE_URL, UPDATE_AUTO_KEY, UPDATE_CHECK_EVENT, UPDATE_URL_KEY, autoChecksEnabled, checkForUpdates, getAppVersion, updateUrl, type UpdateManifest } from "../components/UpdateNotice";
+import { DEFAULT_UPDATE_URL, UPDATE_AUTO_EVENT, UPDATE_AUTO_KEY, UPDATE_CHECK_EVENT, autoChecksEnabled, checkForUpdates, getAppVersion, type UpdateCheckResult } from "../components/UpdateNotice";
+import { isValidUpdateManifestUrl } from "../lib/updateUrl";
+import { CLI_HELP_COMMAND, LICENSE_ID, PRODUCT_NAME, RELEASE_CHANNEL } from "../lib/product";
 
 const TABS = [{ value: "general", label: "set.tab.general" }, { value: "notifications", label: "set.tab.notifications" }, { value: "background", label: "set.tab.background" }, { value: "data", label: "set.tab.data" }, { value: "ai", label: "set.tab.ai" }, { value: "about", label: "set.tab.about" }] as const;
 
@@ -17,19 +20,40 @@ const THEME_LABEL: Record<"system" | "light" | "dark", MessageKey> = { system: "
 export function SettingsPage() {
   const [q, setQ] = useQueryState();
   const tab = (TABS.find((t) => t.value === q.tab)?.value ?? "general") as typeof TABS[number]["value"];
-  const { theme, setTheme } = useStore();
+  const { theme, setTheme, toast, boot } = useStore();
   const { lang, setLang, t } = useI18n();
-  const { data: settings, reload } = useAsync(() => api.settingsGet(), []);
+  const { data: settings, loading, error, reload } = useAsync(() => api.settingsGet(), []);
   const [saving, setSaving] = useState(false);
-  // Real app version (Tauri shell → Vite define from package.json) instead of a hardcoded string.
-  const [appVersion, setAppVersion] = useState<string>("0.1.0");
-  useEffect(() => { getAppVersion().then(setAppVersion).catch(() => { /* keep fallback */ }); }, []);
+  // Real app version (Tauri shell → Vite define from package.json), never a fabricated fallback.
+  const [appVersion, setAppVersion] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    getAppVersion().then((version) => { if (alive) setAppVersion(version); }).catch(() => { /* keep placeholder */ });
+    return () => { alive = false; };
+  }, []);
+  const versionLabel = appVersion ? `v${appVersion}` : "—";
 
-  const set = async (patch: Record<string, unknown>) => {
+  const set = async (patch: Record<string, unknown>): Promise<boolean> => {
     setSaving(true);
-    try { await api.settingsPatch(patch); reload(); } catch { /* surface below is rare; keep quiet */ } finally { setSaving(false); }
+    try {
+      await api.settingsPatch(patch);
+      reload();
+      return true;
+    } catch (e: any) {
+      toast(e?.message ?? t("sys.actionFailed"), "error");
+      return false;
+    } finally {
+      setSaving(false);
+    }
   };
   const s = settings ?? {};
+
+  if (error) {
+    return <div className="page narrow"><PageHead title={t("set.title")} sub={t("set.sub")} /><ErrorState message={error} onRetry={reload} /></div>;
+  }
+  if (loading && !settings) {
+    return <div className="page narrow"><PageHead title={t("set.title")} sub={t("set.sub")} /><PageLoading /></div>;
+  }
 
   return (
     <div className="page narrow">
@@ -40,7 +64,7 @@ export function SettingsPage() {
         <>
           <div className="paper panel-pad">
             <SettingRow icon={<Palette size={15} />} title={t("set.appearance")} desc={t("set.appearanceDesc")}>
-              <div className="seg">{(numberOr(["system", "light", "dark"] as const)).map((v) => (<button key={v} className={cls(theme === v && "on")} onClick={() => setTheme(v as any)}>{v === "system" ? <SunMoon size={13} /> : v === "light" ? <Sun size={13} /> : <Moon size={13} />}{t(THEME_LABEL[v])}</button>))}</div>
+              <div className="seg" role="group" aria-label={t("set.appearance")}>{(numberOr(["system", "light", "dark"] as const)).map((v) => (<button key={v} type="button" className={cls(theme === v && "on")} aria-pressed={theme === v} onClick={() => setTheme(v as any)}>{v === "system" ? <SunMoon size={13} /> : v === "light" ? <Sun size={13} /> : <Moon size={13} />}{t(THEME_LABEL[v])}</button>))}</div>
             </SettingRow>
             <SettingRow icon={<Languages size={15} />} title={t("set.language")} desc={t("set.languageDesc")}>
               <select
@@ -59,9 +83,9 @@ export function SettingsPage() {
             <SettingRow icon={<Compass size={15} />} title={t("set.replayTour")} desc={t("set.replayTourDesc")}>
               <Button size="sm" onClick={replayOnboarding}>{t("set.replayTourBtn")}</Button>
             </SettingRow>
-            <SettingRow icon={<Terminal size={15} />} title={t("set.version")} desc={t("set.versionDesc")}><span className="mono" style={{ fontSize: 12.5 }}>v{appVersion}</span></SettingRow>
+            <SettingRow icon={<Terminal size={15} />} title={t("set.version")} desc={t("set.versionDesc")}><span className="mono" style={{ fontSize: 12.5 }}>{versionLabel}</span></SettingRow>
           </div>
-          <UpdatesSection />
+          <UpdatesSection settings={s} onSaved={reload} />
         </>
       ) : null}
 
@@ -100,7 +124,7 @@ export function SettingsPage() {
             <GhKeyField value={str(s.github_token)} onSave={(v) => set({ github_token: v || null })} />
           </SettingRow>
           <SettingRow icon={<Clock size={15} />} title={t("set.d.outdated")} desc={t("set.d.outdatedDesc")}>
-            <Switch checked={boolOr(s.outdated_check_enabled, true)} onChange={(v) => set({ outdated_check_enabled: v })} label={t("set.d.switchOutdated")} />
+            <Switch checked={outdatedCheckEnabled(s.outdated_check_enabled)} onChange={(v) => set({ outdated_check_enabled: v })} label={t("set.d.switchOutdated")} />
           </SettingRow>
           <SettingRow icon={<HardDrive size={15} />} title={t("set.d.grype")} desc={t("set.d.grypeDesc")}>
             <Switch checked={boolOr(s.grype_auto_update, true)} onChange={(v) => set({ grype_auto_update: v })} label={t("set.d.switchGrype")} />
@@ -109,10 +133,10 @@ export function SettingsPage() {
             <Switch checked={boolOr(s.osv_offline, false)} onChange={(v) => set({ osv_offline: v })} label={t("set.d.switchOsv")} />
           </SettingRow>
           <SettingRow icon={<FolderOpen size={15} />} title={t("set.d.dataFolder")} desc={t("set.d.dataFolderDesc")}>
-            <span className="mono" style={{ fontSize: 12, wordBreak: "break-all" }}>{str(s.data_dir) || "~/.ephemora-trace"}</span>
+            <span className="mono" style={{ fontSize: 12, wordBreak: "break-all" }}>{dataDirDisplay(boot?.data_dir, s.data_dir) || "—"}</span>
           </SettingRow>
           <SettingRow icon={<Terminal size={15} />} title={t("set.d.cli")} desc={t("set.d.cliDesc")}>
-            <CodeLine command="ephemora --help" />
+            <CodeLine command={CLI_HELP_COMMAND} />
           </SettingRow>
         </div>
       ) : null}
@@ -123,14 +147,14 @@ export function SettingsPage() {
         <div className="paper panel-pad">
           <div className="row gap-12" style={{ marginBottom: 10 }}>
             <span className="brand-mark" style={{ width: 34, height: 34, fontSize: 19 }}><span>O</span><i /></span>
-            <div><div style={{ fontSize: 17, fontWeight: 700, letterSpacing: "-0.01em" }}>EPHEMORA TRACE <span className="muted" style={{ fontWeight: 400 }}>v{appVersion} beta</span></div><div className="muted" style={{ fontSize: 12.5 }}>{t("set.about.tagline")}</div></div>
+            <div><div style={{ fontSize: 17, fontWeight: 700, letterSpacing: "-0.01em" }}>{PRODUCT_NAME} <span className="muted" style={{ fontWeight: 400 }}>{versionLabel} {RELEASE_CHANNEL}</span></div><div className="muted" style={{ fontSize: 12.5 }}>{t("set.about.tagline")}</div></div>
           </div>
           <p className="prose" style={{ maxWidth: "68ch" }}>
             {t("set.about.p1")}
           </p>
           <p className="prose" style={{ maxWidth: "68ch" }}>{t("set.about.p2")}</p>
           <div className="row gap-8" style={{ marginTop: 12 }}>
-            <span className="chip outline mono">Apache-2.0</span><span className="chip outline mono">SQLite</span><span className="chip outline mono">Tauri 2 + Rust</span><span className="chip outline mono">React</span>
+            <span className="chip outline mono">{LICENSE_ID}</span><span className="chip outline mono">SQLite</span><span className="chip outline mono">Tauri 2 + Rust</span><span className="chip outline mono">React</span>
           </div>
         </div>
       ) : null}
@@ -183,7 +207,7 @@ const MODEL_CUSTOM = "__custom__";
  * MCP note → what-is-sent note. The fields are local until blur/Enter (same pattern
  * as the other settings inputs); presets only prefill, the test never writes settings.
  */
-function AiTab({ s, set }: { s: Record<string, unknown>; set: (patch: Record<string, unknown>) => Promise<void> }) {
+function AiTab({ s, set }: { s: Record<string, unknown>; set: (patch: Record<string, unknown>) => Promise<boolean> }) {
   const { t } = useI18n();
   const [baseUrl, setBaseUrl] = useSyncedField(str(s.ai_base_url));
   const [model, setModel] = useSyncedField(str(s.ai_model));
@@ -373,60 +397,87 @@ function SettingRow({ icon, title, desc, children, className }: { icon?: React.R
 }
 
 /** Updates section (general tab): automatic checks, a manual check and the manifest URL override. */
-function UpdatesSection() {
+function UpdatesSection({ settings, onSaved }: { settings: Record<string, unknown>; onSaved: () => void }) {
   const { toast } = useStore();
   const { t } = useI18n();
   const [auto, setAuto] = useState(autoChecksEnabled());
   const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    const onAuto = () => setAuto(autoChecksEnabled());
+    window.addEventListener(UPDATE_AUTO_EVENT, onAuto);
+    return () => window.removeEventListener(UPDATE_AUTO_EVENT, onAuto);
+  }, []);
 
   const checkNow = async () => {
     setBusy(true);
-    const cur = await getAppVersion();
-    const r = await checkForUpdates(cur);
-    setBusy(false);
-    // Tell the UpdateNotice (mounted outside the store) so the card appears immediately.
-    window.dispatchEvent(new CustomEvent<UpdateManifest | null>(UPDATE_CHECK_EVENT, { detail: r.manifest ?? null }));
-    if (r.state === "update") toast(t("set.up.toastAvailable", { v: r.manifest!.version }), "info");
-    else if (r.state === "current") toast(t("set.up.toastCurrent"), "ok");
-    else toast(t("set.up.toastFail"), "error");
+    try {
+      const cur = await getAppVersion();
+      const r = await checkForUpdates(cur);
+      // Tell the UpdateNotice (mounted outside the store) so the card appears immediately.
+      window.dispatchEvent(new CustomEvent<UpdateCheckResult>(UPDATE_CHECK_EVENT, { detail: r }));
+      if (r.state === "update") toast(t("set.up.toastAvailable", { v: r.manifest!.version }), "info");
+      else if (r.state === "current") toast(t("set.up.toastCurrent"), "ok");
+      else toast(t("set.up.toastFail"), "error");
+    } catch (e: any) {
+      toast(e?.message ?? t("set.up.toastFail"), "error");
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
     <div className="paper panel-pad" style={{ marginTop: 14 }}>
       <div className="faint" style={{ fontSize: 11, fontWeight: 650, letterSpacing: "0.06em", textTransform: "uppercase", marginBottom: 8 }}>{t("set.up.label")}</div>
       <SettingRow icon={<RefreshCw size={15} />} title={t("set.up.auto")} desc={t("set.up.autoDesc")}>
-        <Switch checked={auto} onChange={(v) => { setAuto(v); try { localStorage.setItem(UPDATE_AUTO_KEY, v ? "1" : "0"); } catch { /* private mode */ } }} label={t("set.up.switchAuto")} />
+        <Switch checked={auto} onChange={(v) => {
+          try { localStorage.setItem(UPDATE_AUTO_KEY, v ? "1" : "0"); setAuto(v); }
+          catch { toast(t("set.up.storageError"), "error"); }
+        }} label={t("set.up.switchAuto")} />
       </SettingRow>
       <SettingRow icon={<ArrowUpCircle size={15} />} title={t("set.up.checkNow")} desc={t("set.up.checkNowDesc")}>
         <Button size="sm" busy={busy} onClick={checkNow}>{t("set.up.checkNow")}</Button>
       </SettingRow>
       <SettingRow icon={<Download size={15} />} title={t("set.up.source")} desc={t("set.up.sourceDesc", { url: DEFAULT_UPDATE_URL })}>
-        <UpdateUrlField />
+        <UpdateUrlField settings={settings} onSaved={onSaved} />
       </SettingRow>
     </div>
   );
 }
 
-/** Manifest URL field: saves to localStorage ("ephemora_update_url"); empty resets to the default. */
-function UpdateUrlField() {
+/** Manifest URL field: writes the backend DB setting used by /update-check. */
+function UpdateUrlField({ settings, onSaved }: { settings: Record<string, unknown>; onSaved: () => void }) {
   const { t } = useI18n();
-  const [v, setV] = useState(updateUrl());
+  const { toast } = useStore();
+  const stored = typeof settings.update_manifest_url === "string" ? settings.update_manifest_url.trim() : "";
+  const displayed = stored || DEFAULT_UPDATE_URL;
+  const [v, setV] = useState(displayed);
   const [done, setDone] = useState(false);
-  useEffect(() => { setV(updateUrl()); }, []);
-  const commit = () => {
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { setV(displayed); }, [displayed]);
+  const commit = async () => {
     const val = v.trim();
-    if (val === updateUrl()) return;
-    // Ravi#3: same confirm mechanism as the AI endpoint (P3.23) — a plain-http
-    // manifest URL on a non-loopback host travels unencrypted and a network
-    // attacker could feed a fake update manifest. Relative URLs (the default
-    // "/update-check") stay on the engine's own origin and never warn.
-    if (val && !val.startsWith("/") && aiEndpointNeedsWarning(val) && !window.confirm(t("set.up.insecureConfirm"))) return;
+    if (val === displayed || busy) return;
+    const reset = val === "" || val === DEFAULT_UPDATE_URL;
+    if (!reset && !isValidUpdateManifestUrl(val)) {
+      toast(t("set.up.invalidUrl"), "error");
+      return;
+    }
+    const expected = reset ? null : val;
+    setBusy(true);
     try {
-      if (val) localStorage.setItem(UPDATE_URL_KEY, val);
-      else localStorage.removeItem(UPDATE_URL_KEY);
-    } catch { /* private mode */ }
-    setDone(true);
-    setTimeout(() => setDone(false), 1500);
+      const saved = await api.settingsPatch({ update_manifest_url: expected });
+      if (!("update_manifest_url" in saved) || saved.update_manifest_url !== expected) {
+        throw new Error("Update URL was not saved");
+      }
+      onSaved();
+      setDone(true);
+      window.setTimeout(() => setDone(false), 1500);
+    } catch (e: any) {
+      setDone(false);
+      toast(e?.message ?? t("set.up.saveError"), "error");
+    } finally {
+      setBusy(false);
+    }
   };
   return (
     <div className="row gap-6">
@@ -442,7 +493,7 @@ function UpdateUrlField() {
         onBlur={commit}
         onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
       />
-      <Button size="sm" icon={done ? <Check /> : undefined} disabled={v.trim() === updateUrl()} onClick={commit}>{t("set.save")}</Button>
+      <Button size="sm" icon={done ? <Check /> : undefined} busy={busy} disabled={v.trim() === displayed || busy} onClick={commit}>{t("set.save")}</Button>
     </div>
   );
 }
@@ -451,28 +502,55 @@ function TestNotificationButton() {
   const { toast } = useStore();
   const { t } = useI18n();
   const [busy, setBusy] = useState(false);
-  return <Button size="sm" busy={busy} onClick={async () => { setBusy(true); const ok = await shellOrNull("shell_notify_test"); setBusy(false); if (ok !== null) toast(t("set.n.testSent"), "ok"); else if ("Notification" in window) { try { new Notification("EPHEMORA TRACE", { body: t("set.n.testNativeBody") }); toast(t("set.n.testSent"), "ok"); } catch { toast(t("set.n.errBrowser"), "error"); } } else toast(t("set.n.errHere"), "error"); }} icon={<Bell />}>{t("set.n.sendTest")}</Button>;
+  const send = async () => {
+    setBusy(true);
+    try {
+      if (isShell()) {
+        await shell("shell_notify_test");
+        toast(t("set.n.testSent"), "ok");
+      } else if ("Notification" in window) {
+        new Notification(PRODUCT_NAME, { body: t("set.n.testNativeBody") });
+        toast(t("set.n.testSent"), "ok");
+      } else {
+        toast(t("set.n.errHere"), "error");
+      }
+    } catch (e: any) {
+      toast(e?.message ?? t("set.n.errBrowser"), "error");
+    } finally { setBusy(false); }
+  };
+  return <Button size="sm" busy={busy} onClick={send} icon={<Bell />}>{t("set.n.sendTest")}</Button>;
 }
 
-function NvdKeyField({ value, onSave }: { value: string; onSave: (v: string) => void }) {
+function NvdKeyField({ value, onSave }: { value: string; onSave: (v: string) => Promise<boolean> | void }) {
   const { t } = useI18n();
   return <KeyField value={value} onSave={onSave} placeholder={t("set.n.nvdPh")} aria={t("set.n.nvdAria")} />;
 }
 
-function GhKeyField({ value, onSave }: { value: string; onSave: (v: string) => void }) {
+function GhKeyField({ value, onSave }: { value: string; onSave: (v: string) => Promise<boolean> | void }) {
   const { t } = useI18n();
   return <KeyField value={value} onSave={onSave} placeholder={t("set.n.ghPh")} aria={t("set.n.ghAria")} />;
 }
 
-function KeyField({ value, onSave, placeholder, aria }: { value: string; onSave: (v: string) => void; placeholder: string; aria: string }) {
+function KeyField({ value, onSave, placeholder, aria }: { value: string; onSave: (v: string) => Promise<boolean> | void; placeholder: string; aria: string }) {
   const { t } = useI18n();
   const [v, setV] = useState(value);
   const [done, setDone] = useState(false);
+  const [busy, setBusy] = useState(false);
   useEffect(() => { setV(value); }, [value]);
+  const save = async () => {
+    setBusy(true);
+    try {
+      const ok = await onSave(v.trim());
+      if (ok !== false) {
+        setDone(true);
+        window.setTimeout(() => setDone(false), 1500);
+      }
+    } finally { setBusy(false); }
+  };
   return (
     <div className="row gap-6">
       <input className="input mono" style={{ width: 240, fontSize: 12 }} value={v} onChange={(e) => setV(e.target.value)} placeholder={placeholder} aria-label={aria} type="password" autoComplete="off" />
-      <Button size="sm" icon={done ? <Check /> : undefined} disabled={v === value} onClick={() => { onSave(v.trim()); setDone(true); setTimeout(() => setDone(false), 1500); }}>{t("set.save")}</Button>
+      <Button size="sm" busy={busy} icon={done ? <Check /> : undefined} disabled={v === value} onClick={save}>{t("set.save")}</Button>
     </div>
   );
 }
@@ -567,27 +645,32 @@ function EpssThresholdField({ value, onSave }: { value: number; onSave: (v: numb
 }
 
 function BackgroundTab() {
-  const { toast, refreshStatus, status } = useStore();
+  const { boot, toast, refreshStatus, status } = useStore();
   const { t } = useI18n();
   const [info, setInfo] = useState<any>(null);
   const inShell = isShell();
-  const { data: meta } = useAsync(async () => (await shellOrNull("shell_meta")) ?? null, [], { tick: false });
+  const { data: meta, error: metaError, reload: reloadMeta } = useAsync(async () => inShell ? await shell("shell_meta") : null, [inShell], { tick: false });
   useEffect(() => {
     if (!inShell) return;
-    shellOrNull("shell_background_get").then((b) => setInfo(b)).catch(() => {});
+    shell("shell_background_get").then((b) => setInfo(b)).catch((e: any) => toast(e?.message ?? t("sys.actionFailed"), "error"));
   }, [inShell]);
 
   const toggleKeepRunning = async (v: boolean) => {
     setInfo((prev: any) => ({ ...(prev ?? {}), keep_running_on_close: v }));
-    const r = await shellOrNull("shell_keep_running_set", { enabled: v });
-    if (r === null) { setInfo((prev: any) => ({ ...(prev ?? {}), keep_running_on_close: !v })); toast(t("set.bg.toastKeepFail"), "error"); return; }
-    toast(v ? t("set.bg.toastKeepOn") : t("set.bg.toastKeepOff"), "ok");
+    try {
+      await shell("shell_keep_running_set", { enabled: v });
+      toast(v ? t("set.bg.toastKeepOn") : t("set.bg.toastKeepOff"), "ok");
+    } catch (e: any) {
+      setInfo((prev: any) => ({ ...(prev ?? {}), keep_running_on_close: !v }));
+      toast(e?.message ?? t("set.bg.toastKeepFail"), "error");
+    }
   };
-  const togglePause = async () => { try { await api.settingsPatch({ service_paused: !status?.paused }); refreshStatus(); toast(status?.paused ? t("set.bg.toastResumed") : t("set.bg.toastPaused"), "ok"); } catch (e: any) { toast(e.message, "error"); } };
+  const togglePause = async () => { try { await api.settingsPatch({ service_paused: !status?.paused }); await refreshStatus(); toast(status?.paused ? t("set.bg.toastResumed") : t("set.bg.toastPaused"), "ok"); } catch (e: any) { toast(e.message, "error"); } };
 
   return (
     <div className="paper panel-pad">
       {!inShell ? <div className="banner info" style={{ marginTop: 0 }}><Terminal size={15} /><span>{t("set.bg.browserBanner", { cmd: "trace serve" })}</span></div> : null}
+      {metaError ? <div className="banner err" role="alert">{metaError}<Button size="sm" variant="ghost" onClick={reloadMeta}>{t("ui.tryAgain")}</Button></div> : null}
       <SettingRow icon={<Power size={15} />} title={t("set.bg.keepRunning")} desc={t("set.bg.keepRunningDesc")}>
         <Switch checked={info?.keep_running_on_close !== false} disabled={!inShell} onChange={toggleKeepRunning} label={t("set.bg.switchKeep")} />
       </SettingRow>
@@ -599,7 +682,7 @@ function BackgroundTab() {
       </SettingRow>
       {meta ? (
         <SettingRow icon={<FolderOpen size={15} />} title={t("set.bg.installation")} desc={t("set.bg.installationDesc")}>
-          <span className="mono" style={{ fontSize: 11.5, wordBreak: "break-all", maxWidth: 320, textAlign: "right" }}>{typeof meta.data_dir === "string" ? meta.data_dir : "~/.ephemora-trace"}</span>
+          <span className="mono" style={{ fontSize: 11.5, wordBreak: "break-all", maxWidth: 320, textAlign: "right" }}>{dataDirDisplay(boot?.data_dir, meta?.data_dir) || "—"}</span>
         </SettingRow>
       ) : null}
     </div>

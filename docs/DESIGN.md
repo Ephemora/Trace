@@ -1,6 +1,6 @@
 # Design system — the paper archive
 
-EPHEMORA TRACE looks like a working archive on paper: warm newsprint, ink, redline marks and a single ledger of numbers. Every screen is a document you could print; colour is reserved for meaning (severity, state), never decoration.
+TRACE by Ephemora looks like a working archive on paper: warm newsprint, ink, redline marks and a single ledger of numbers. Every screen is a document you could print; colour is reserved for meaning (severity, state), never decoration.
 
 ## Tokens
 
@@ -39,25 +39,17 @@ The mark is a bold `O` with a red diagonal slash (`O`), drawn from a ring and a 
 ┌──────────────┬────────────────────────────────────────────────────────────────┐
 │ sidebar 236px│ topbar: breadcrumb · global search (⌘K) · engine light · theme · bell  │
 │ brand        ├────────────────────────────────────────────────────────────────┤
-│ Monitor      │ page (max 1280 px, narrow 1020 px)                                  │
+│ Work areas   │ page (max 1280 px, narrow 1020 px)                                  │
 │  Overview    │  page title + one-line description + actions                        │
-│  My Exposure │  optional ledger strip (numbers separated by hairlines)             │
-│  Live CVE Feed│  paper sheets: tables, lists, forms                                │
-│  Watchlists  │                                                                     │
-│  Vulnerabilities                                                                    │
-│ Remediate    │                                                                     │
-│  Assets      │                                                                     │
-│  Findings    │                                                                     │
-│  Remediation │                                                                     │
-│  Reports     │                                                                     │
-│ System       │                                                                     │
-│  System      │                                                                     │
-│  Settings    │                                                                     │
-│ footer: monitoring light · PID · version · "local only" · RAM                       │
+│  My software │  optional ledger strip (numbers separated by hairlines)             │
+│  Findings & fixes│  paper sheets: tables, lists, forms                                │
+│  Reports & settings│                                                               │
+│ Intelligence │  collapsible: Feed, Watchlists, Exposure, Vulnerabilities, Audit, System│
+│ footer: monitoring light · PID · version · "local engine" · RAM                    │
 └──────────────┴────────────────────────────────────────────────────────────────┘
 ```
 
-The sidebar groups navigation under small uppercase labels (Monitor / Remediate / System), highlights the active route with an ink bar and keeps the engine light plus version/“local only” line pinned at the bottom. The top bar shows the current section, a global search box that searches CVEs, findings and projects from 2 characters (with `⌘K` / `Ctrl+K`), the engine activity line (`Working · NVD` / `next NVD in 12 min`), the theme button, and the notification bell with an unread count and a popover.
+The sidebar presents four work areas (Overview, My software, Findings & fixes, Reports & settings) and keeps advanced intelligence routes in a collapsible section. It highlights the active route with an ink bar and keeps the engine light plus version/“local engine” line pinned at the bottom. The top bar shows the current section, a global search box that searches CVEs, findings and projects from 2 characters (with `⌘K` / `Ctrl+K`), the engine activity line (`Working · NVD` / `next NVD in 12 min`), the theme button, and the notification bell with an unread count and a popover.
 
 ## Components
 
@@ -69,7 +61,8 @@ The sidebar groups navigation under small uppercase labels (Monitor / Remediate 
 - **Feed rows** (`.feed-row`) — timeline gutter (relative time, event type) + main column (kicker tags, title, clamp-2 summary); unread rows get a red left bar and a soft red wash; rows open the detail drawer.
 - **Drawer** (right side sheet) — feed item detail: title, summary, score/KEV/CWE line, "What this means for you" box, dates, technical details, references, actions (Open full analysis, Post-ready text, Original, Dismiss).
 - **Finding page** — two-column: left: "Fix it" (suggested version, Apply fix / Rescan now, manual command when a fixer cannot write), verification evidence card (before → after versions and matched identifiers), "Why this matters" explanation, notes, timeline; right: disposition buttons (Mark in progress, Add to a task, Ignore, I fixed it elsewhere), priority select, record key/value list, affected products.
-- **Graph** (`GraphView.tsx`) — SVG on a surface panel with zoom controls (−, %, +, Fit) and an Everything / Affected only filter. The project sits at the centre; affected components form the first ring (red dots sized by open findings), their CVEs the next ring (red diamonds, filled dot = KEV); all other components and resolved CVEs share the outer rings. Labels stay a constant on-screen size (counter-scaled), affected components label inward, CVEs label outward, neighbouring labels stagger. Click selects/focuses (dims everything not connected), double-click opens the component or CVE, hover shows a tooltip; drag pans, ⌘/Ctrl+scroll or the buttons zoom; the legend sits bottom-left.
+- **Finding handoff and metadata** — the detail view is a readable, read-only handoff as well as a remediation workspace. Optional API fields render only when a value was actually recorded; `null`, empty or malformed metadata stays unknown and must not become a plausible-looking path, owner, manager, constraint or reachability claim. `component_context` is the structured location for sibling findings, usage/reachability signals and the consolidated fix target calculated over the current finding, its CVE branch and all open/in_progress siblings. Nested `component_context.reachability` is the source of truth; top-level `finding.reachability` is only a deprecated legacy fallback for older backends and never overrides a nested value. Aliases remain advisory identifiers, separate from engine corroboration. The AI handoff uses the same conservative facts and read-only guardrails. No Apple-specific installation path, owner or system-Ruby fact is inferred by the interface.
+- **Graph** (`GraphView.tsx` + `Graph3D.tsx`) — Three.js/WebGL renders a deterministic 3D scene with graphology data and a ForceAtlas2-derived x/y layout plus stable depth layers. OrbitControls provide rotate/zoom/pan; a 2D canvas label layer keeps labels collision-free, and a separate keyboard/focus layer exposes nodes without requiring WebGL interaction. The default view is **Affected only**, with faceted filters and ego expansion in the URL. Click selects/focuses, double-click opens the component or CVE, hover shows a tooltip, and the controls include Fit/zoom/reset. Shared CVE nodes do not inherit the first finding's score, KEV or fix values; per-finding edge data is aggregated conservatively, with conflicts/unknown values left unknown. Edge geometry uses complete vec3 tuples with a zero draw range for empty graphs; edgeless and single-node layouts stay finite and never invent an edge.
 - **Buttons** — `.btn` default (paper), `.btn.primary` (ink background, paper text), `.btn.ghost`, `.btn.danger`, sizes `xs`/`sm`; `.icon-btn` for icon-only actions; `.seg` segmented control for filters and theme.
 - **Forms** — `.input`, `.select`, `.textarea` on `--paper-3` with hairline borders; `.field` with label above and `.hint` below; `.switch` (role=switch) toggles; `.dropzone` for SBOM files.
 - **Modal** — centred sheet with header (icon, title, close), body and footer buttons; used for adding projects and watchlists.

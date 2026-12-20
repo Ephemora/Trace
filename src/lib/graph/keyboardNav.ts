@@ -1,7 +1,7 @@
 /**
  * Keyboard navigation index for the dependency graph (P3.25).
  *
- * The stage is a sigma.js WebGL canvas — there is no per-node DOM. Keyboard
+ * The stage is a Three.js WebGL canvas — there is no per-node DOM. Keyboard
  * access is provided by an sr-only layer of native buttons (one per visible
  * node, roving tabindex); this module holds the *pure* logic behind it:
  *

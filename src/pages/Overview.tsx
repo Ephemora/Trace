@@ -34,12 +34,12 @@ function SinceInstall() {
 }
 
 export function OverviewPage() {
-  const { exposure, status, boot, tools, toast, bump, connected } = useStore();
+  const { exposure, status, boot, tools, toast, bump, connected, exposureError, bootError, statusError, refreshExposure, refreshBoot, refreshStatus } = useStore();
   const { t } = useI18n();
-  const { data: feed, loading: feedLoading } = useAsync(() => api.feed({ per_page: 8, sort: "recent" }), []);
-  const { data: findings } = useAsync(() => api.findings({ status: "open,in_progress", severity: "critical,high" }), []);
-  const { data: notifications } = useAsync(() => api.notifications(true, 4), []);
-  const { data: drafts } = useAsync(() => api.findings({ status: "resolved" }), []);
+  const { data: feed, loading: feedLoading, error: feedError, reload: reloadFeed } = useAsync(() => api.feed({ per_page: 8, sort: "recent" }), []);
+  const { data: findings, error: findingsError, reload: reloadFindings } = useAsync(() => api.findings({ status: "open,in_progress", severity: "critical,high" }), []);
+  const { data: notifications, error: notificationsError, reload: reloadNotifications } = useAsync(() => api.notifications(true, 4), []);
+  const { data: drafts, error: draftsError, reload: reloadDrafts } = useAsync(() => api.findings({ status: "resolved" }), []);
 
   const installedAt = boot ? (boot.status.started_at || null) : null;
   const active = status?.active ?? [];
@@ -111,6 +111,13 @@ export function OverviewPage() {
 
   return (
     <div className="page">
+      {bootError || statusError || exposureError ? (
+        <div className="col gap-8" style={{ marginBottom: 14 }}>
+          {bootError ? <Banner tone="warn" action={<Button size="sm" variant="ghost" onClick={refreshBoot}>{t("ui.tryAgain")}</Button>}>{bootError} {t("ui.staleData")}</Banner> : null}
+          {statusError ? <Banner tone="warn" action={<Button size="sm" variant="ghost" onClick={refreshStatus}>{t("ui.tryAgain")}</Button>}>{statusError} {t("ui.staleData")}</Banner> : null}
+          {exposureError ? <Banner tone="err" action={<Button size="sm" variant="ghost" onClick={refreshExposure}>{t("ui.tryAgain")}</Button>}>{t("ui.errorTitle")}</Banner> : null}
+        </div>
+      ) : null}
       {/* The one bold moment: the engine's own status statement */}
       <div style={{ display: "flex", alignItems: "flex-end", gap: 18, flexWrap: "wrap", marginBottom: 20 }}>
         <div style={{ flex: 1, minWidth: 320 }}>
@@ -175,7 +182,7 @@ export function OverviewPage() {
           {/* Feed preview */}
           <SectionHead title={t("ov.latestIntel")} meta={feed ? t("ov.storeCount", { n: feed.total }) : undefined} action={<Link to="/feed" className="btn xs ghost">{t("ov.allOfIt")} <ArrowRight size={12} /></Link>} />
           <div className="paper">
-            {feedLoading && !feed ? <div className="col">{[0, 1, 2, 3].map((i) => <div key={i} style={{ padding: 14 }}><Skeleton h={14} w="70%" /><div style={{ height: 6 }} /><Skeleton h={12} w="45%" /></div>)}</div>
+            {feedError ? <Banner tone="err" action={<Button size="sm" variant="ghost" onClick={reloadFeed}>{t("ui.tryAgain")}</Button>}>{feedError}</Banner> : feedLoading && !feed ? <div className="col">{[0, 1, 2, 3].map((i) => <div key={i} style={{ padding: 14 }}><Skeleton h={14} w="70%" /><div style={{ height: 6 }} /><Skeleton h={12} w="45%" /></div>)}</div>
               : feed?.items.length ? feed.items.map((it) => <PreviewRow key={it.id} item={it} />)
                 : <Empty title={t("ov.noFeedYet")} actions={<Button size="sm" icon={<RefreshCw />} onClick={() => scanOne("nvd")}>{t("ov.syncSources")}</Button>}>{t("ov.noFeedYetBody")}</Empty>}
           </div>
@@ -183,7 +190,7 @@ export function OverviewPage() {
           {/* Highest-signal findings */}
           <SectionHead title={t("ov.mostImportant")} meta={criticalFindings.length ? t("ov.criticalMeta", { n: criticalFindings.length }) : undefined} action={<Link to="/findings" className="btn xs ghost">{t("ov.allFindings")} <ArrowRight size={12} /></Link>} />
           <div className="paper">
-            {criticalFindings.length === 0 ? (
+            {findingsError ? <Banner tone="err" action={<Button size="sm" variant="ghost" onClick={reloadFindings}>{t("ui.tryAgain")}</Button>}>{findingsError}</Banner> : criticalFindings.length === 0 ? (
               <Empty title={t("ov.noCriticalYet")} actions={<Link to="/assets" className="btn sm">{t("ov.goToAssets")}</Link>}>{t("ov.noCriticalYetBody")}</Empty>
             ) : (
               <table className="tbl">
@@ -197,10 +204,10 @@ export function OverviewPage() {
                 </thead>
                 <tbody>
                   {criticalFindings.slice(0, 7).map((f) => (
-                    <tr key={f.id} className="click" onClick={() => navigate(`/findings/${f.id}`)}>
+                    <tr key={f.id}>
                       <td style={{ width: 70 }}><SeverityBadge severity={f.severity} short /></td>
                       <td>
-                        <div className="t-title">{f.cve_id ?? f.vuln_id} <span className="muted" style={{ fontWeight: 400 }}>— {trunc(f.cve_title ?? "", 90)}</span></div>
+                        <div className="t-title"><Link to={`/findings/${f.id}`} className="row-link" onClick={(e) => e.stopPropagation()}>{f.cve_id ?? f.vuln_id}</Link> <span className="muted" style={{ fontWeight: 400 }}>— {trunc(f.cve_title ?? "", 90)}</span></div>
                         <div className="t-sub">{f.project_name} · <span className="mono">{f.component_name} {f.component_version ?? ""}</span></div>
                       </td>
                       <td style={{ width: 100 }}>{f.kev ? <KevTag /> : null}</td>
@@ -211,7 +218,7 @@ export function OverviewPage() {
               </table>
             )}
           </div>
-          {drafts && drafts.length > 0 ? (
+          {draftsError ? <Banner tone="err" action={<Button size="sm" variant="ghost" onClick={reloadDrafts}>{t("ui.tryAgain")}</Button>}>{draftsError}</Banner> : drafts && drafts.length > 0 ? (
             <div className="row gap-8" style={{ marginTop: 10 }}>
               <span className="muted" style={{ fontSize: 12.5 }}>{t(drafts.length === 1 ? "ov.draftOne" : "ov.draftMany", { n: drafts.length })}</span>
               <Link to="/findings?status=resolved" className="btn xs">{t("ov.verifyFixes")}</Link>
@@ -250,7 +257,7 @@ export function OverviewPage() {
             </div>
           </div>
 
-          {notifications && notifications.length ? (
+          {notificationsError ? <Banner tone="err" action={<Button size="sm" variant="ghost" onClick={reloadNotifications}>{t("ui.tryAgain")}</Button>}>{notificationsError}</Banner> : notifications && notifications.length ? (
             <div>
               <SectionHead title={t("ov.unreadNotifications")} />
               <div className="paper">
@@ -282,8 +289,9 @@ export function OverviewPage() {
 function PreviewRow({ item }: { item: FeedItem }) {
   const { t } = useI18n();
   const sevKey = sev(item.severity);
+  const target = `/feed?item=${encodeURIComponent(item.id)}`;
   return (
-    <div role="button" tabIndex={0} className={cls("feed-row", !item.read_at && "unread", item.read_at && "read")} style={{ width: "100%", textAlign: "left" }} onClick={() => navigate(`/feed?item=${item.id}`)} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); navigate(`/feed?item=${item.id}`); } }}>
+    <a href={`#${target}`} className={cls("feed-row", !item.read_at && "unread", item.read_at && "read")} style={{ width: "100%", textAlign: "left" }} onClick={(e) => { if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return; e.preventDefault(); navigate(target); }} onKeyDown={(e) => { if (e.key === " ") { e.preventDefault(); navigate(target); } }}>
       <div className="fr-gutter">
         <div className="fr-time" title={item.detected_at}>{relativeTime(item.detected_at)}</div>
         <div className="fr-enga">{feedKindLabel(t, item.event_type)}</div>
@@ -298,18 +306,18 @@ function PreviewRow({ item }: { item: FeedItem }) {
         <div className="fr-title">{trunc(item.title, 110)}</div>
         <div className="fr-sum clamp-2">{trunc(item.summary.replace(/\s+/g, " "), 160)}</div>
       </div>
-    </div>
+    </a>
   );
 }
 
 function NotifRow({ n }: { n: Notification }) {
-  const { refreshStatus } = useStore();
+  const { refreshStatus, toast } = useStore();
   const { t } = useI18n();
   // K2: same i18n fallback as the bell popover (Shell.tsx) — known engine
   // patterns render through notif.* templates, anything else passes through.
   const rendered = renderNotification(n, t);
   return (
-    <button className="row top" style={{ width: "100%", background: "none", border: 0, borderBottom: "1px solid var(--rule)", padding: "10px 12px", textAlign: "left", cursor: "pointer" }} onClick={async () => { await api.notificationRead(n.id); refreshStatus(); if (n.link) navigate(n.link); }}>
+    <button className="row top" style={{ width: "100%", background: "none", border: 0, borderBottom: "1px solid var(--rule)", padding: "10px 12px", textAlign: "left", cursor: "pointer" }} onClick={async () => { try { await api.notificationRead(n.id); await refreshStatus(); if (n.link) navigate(n.link); } catch (e: any) { toast(e?.message ?? t("sys.actionFailed"), "error"); } }}>
       <span className="unread-dot" style={{ marginTop: 6 }} />
       <span className="grow">
         <span style={{ display: "block", fontSize: 13, fontWeight: 550 }}>{rendered.title}</span>

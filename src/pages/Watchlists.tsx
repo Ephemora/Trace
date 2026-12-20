@@ -30,7 +30,7 @@ export function WatchlistsPage() {
   return (
     <div className="page">
       <PageHead title={t("nav.watchlists")} sub={t("wl.sub")} actions={<Button variant="primary" icon={<Plus />} onClick={() => setCreating(true)}>{t("wl.new")}</Button>} />
-      {error && !lists ? <ErrorState message={error} onRetry={reload} /> : loading && !lists ? <div className="col gap-10">{[0, 1].map((i) => <Skeleton key={i} h={70} />)}</div> : !lists?.length ? (
+      {error ? <ErrorState message={error} onRetry={reload} /> : loading && !lists ? <div className="col gap-10">{[0, 1].map((i) => <Skeleton key={i} h={70} />)}</div> : !lists?.length ? (
         <div className="paper"><Empty icon={<Star />} title={t("wl.noneTitle")} actions={<Button size="sm" variant="primary" icon={<Plus />} onClick={() => setCreating(true)}>{t("wl.createFirst")}</Button>}>{t("wl.noneBody")}</Empty></div>
       ) : (
         <div className="split wl-split">
@@ -60,23 +60,25 @@ export function WatchlistsPage() {
   );
 }
 
-function WatchlistRow({ l, active, onClick, onDelete }: { l: Watchlist; active: boolean; onClick: () => void; onDelete: () => void }) {
+export function WatchlistRow({ l, active, onClick, onDelete }: { l: Watchlist; active: boolean; onClick: () => void; onDelete: () => void }) {
   const { t } = useI18n();
   return (
-    <div className={cls("wl-row", active && "on")} onClick={onClick} role="button" tabIndex={0} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onClick(); } }}>
-      <Star size={15} className={active ? "red" : "faint"} />
-      <div className="grow">
-        {/* Yuki#9: the seeded default list is stored with an English name/description
-            in the DB (core/src/db.rs) and can never be renamed — show the localized
-            name for id "default" instead of the stored English string. */}
-        <div style={{ fontWeight: 600, fontSize: 14 }}>{l.id === "default" ? t("wl.defaultName") : l.name}</div>
-        <div className="muted" style={{ fontSize: 12.5 }}>{l.id === "default" ? t("wl.defaultDesc") : l.description || `${l.items.length} ${t(l.items.length === 1 ? "w.item" : "w.items")}`} · {l.items.length === 1 ? t("wl.watchItemsOne") : t("wl.watchItemsMany", { n: l.items.length })}</div>
-      </div>
-      {l.unread > 0 ? <Chip tone="red"><Bell size={11} />{t("wl.nNew", { n: l.unread })}</Chip> : null}
+    <div className={cls("wl-row", active && "on")}>
+      <button type="button" className="wl-select" aria-pressed={active} onClick={onClick}>
+        <Star size={15} className={active ? "red" : "faint"} />
+        <div className="grow">
+          {/* Yuki#9: the seeded default list is stored with an English name/description
+              in the DB (core/src/db.rs) and can never be renamed — show the localized
+              name for id "default" instead of the stored English string. */}
+          <div style={{ fontWeight: 600, fontSize: 14 }}>{l.id === "default" ? t("wl.defaultName") : l.name}</div>
+          <div className="muted" style={{ fontSize: 12.5 }}>{l.id === "default" ? t("wl.defaultDesc") : l.description || `${l.items.length} ${t(l.items.length === 1 ? "w.item" : "w.items")}`} · {l.items.length === 1 ? t("wl.watchItemsOne") : t("wl.watchItemsMany", { n: l.items.length })}</div>
+        </div>
+        {l.unread > 0 ? <Chip tone="red"><Bell size={11} />{t("wl.nNew", { n: l.unread })}</Chip> : null}
+      </button>
       {l.id === "default" ? (
         <button className="icon-btn" disabled aria-label={t("wl.deleteAria")} title={t("wl.defaultLock")}><Trash2 /></button>
       ) : (
-        <button className="icon-btn danger" onClick={(e) => { e.stopPropagation(); onDelete(); }} aria-label={t("wl.deleteAria")} title={t("wl.deleteAria")}><Trash2 /></button>
+        <button className="icon-btn danger" onClick={onDelete} aria-label={t("wl.deleteAria")} title={t("wl.deleteAria")}><Trash2 /></button>
       )}
     </div>
   );
@@ -85,7 +87,7 @@ function WatchlistRow({ l, active, onClick, onDelete }: { l: Watchlist; active: 
 function WatchlistDetail({ list, onChanged, onOpenItem }: { list: Watchlist; onChanged: () => void; onOpenItem: (id: string) => void }) {
   const { t } = useI18n();
   const { toast } = useStore();
-  const { data: feed, loading, reload } = useAsync(() => api.watchlistFeed(list.id), [list.id, list.items.length], { tick: true });
+  const { data: feed, loading, error: feedError, reload } = useAsync(() => api.watchlistFeed(list.id), [list.id, list.items.length], { tick: true });
   const [kind, setKind] = useState("product");
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
@@ -121,12 +123,12 @@ function WatchlistDetail({ list, onChanged, onOpenItem }: { list: Watchlist; onC
       </div>
 
       <div className="section-head" style={{ margin: "22px 0 8px" }}><h2>{t("wl.matches")}</h2><span className="sh-meta">{feed ? `${items.length} ${t(items.length === 1 ? "w.item" : "w.items")}` : ""}</span></div>
-      {loading && !feed ? <Skeleton h={120} /> : items.length === 0 ? (
+      {feedError ? <ErrorState message={feedError} onRetry={reload} /> : loading && !feed ? <Skeleton h={120} /> : items.length === 0 ? (
         <div className="paper"><Empty icon={<Radio />} title={t("wl.noMatchesYet")}>{t("wl.noMatchesBody")}</Empty></div>
       ) : (
         <div className="paper" style={{ overflow: "hidden" }}>
           {items.map((it) => (
-            <div key={it.id} tabIndex={0} role="button" className={cls("feed-row", !it.read_at && "unread")} onClick={() => onOpenItem(it.id)} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpenItem(it.id); } }} style={{ padding: "11px 14px" }}>
+            <button type="button" key={it.id} className={cls("feed-row", !it.read_at && "unread")} onClick={() => onOpenItem(it.id)} style={{ padding: "11px 14px", width: "100%", textAlign: "left", border: 0, borderBottom: "1px solid var(--rule)", font: "inherit" }}>
               <div className="fr-main">
                 <div className="fr-kicker">
                   {it.kev ? <KevTag /> : null}
@@ -137,7 +139,7 @@ function WatchlistDetail({ list, onChanged, onOpenItem }: { list: Watchlist; onC
                 <div className="fr-title">{trunc(it.title, 120)}</div>
                 <div className="fr-foot"><span className="fr-src">{it.source} · {relativeTime(it.detected_at)}</span></div>
               </div>
-            </div>
+            </button>
           ))}
         </div>
       )}

@@ -3,6 +3,7 @@ name: Security
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   schedule:
     # Weekly on Monday 06:00 UTC — catches advisories published after the last push.
@@ -18,7 +19,7 @@ concurrency:
 
 jobs:
   npm-audit:
-    name: npm audit (runtime dependencies)
+    name: npm audit (locked dependency tree)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,8 +29,8 @@ jobs:
           cache: npm
       - name: Install dependencies from lockfile
         run: npm ci --ignore-scripts
-      - name: Audit runtime dependencies (high and above)
-        run: npm audit --omit=dev --audit-level=high
+      - name: Audit locked dependencies (high and above)
+        run: npm audit --audit-level=high
 
   cargo-audit:
     name: cargo audit (RustSec advisories)
@@ -40,12 +41,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
-      # Known open finding (2026-12-17): RUSTSEC-2026-0459 in libsqlite3-sys
-      # 0.30.1 (bundled SQLite CVE-2026-119375; fixed in libsqlite3-sys >= 0.39 /
-      # rusqlite >= 0.41). It is tracked in
-      # docs/audits/RELEASE-READINESS-2026-12-17.md. Until rusqlite is upgraded
-      # this step is intentionally non-blocking, but failures stay visible in
-      # the workflow log. Remove `continue-on-error` after the upgrade.
+      # Keep this gate blocking, including warnings. A finding requires an
+      # upgrade or an explicitly reviewed, dated exception; there is no silent
+      # continue-on-error bypass.
       - name: cargo audit
-        continue-on-error: true
-        run: cargo audit
+        run: cargo audit --deny warnings

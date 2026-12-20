@@ -1,9 +1,9 @@
-import { useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { ArrowLeft, Check, CheckCircle2, ChevronRight, CircleDot, Clock, ListChecks, Plus, Trash2, User, Wrench } from "lucide-react";
 import { api } from "../lib/api";
 import { cls, dayStamp, eventLabel, priorityLabel, relativeTime, shortDate, taskStatusLabel, trunc } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import { navigate, useQueryState } from "../lib/router";
+import { navigate, returnTo, useQueryState, useRoute, withReturn } from "../lib/router";
 import { useAsync, useStore } from "../lib/store";
 import type { Finding, RemediationTask } from "../lib/types";
 import { Button, Chip, ConfirmDialog, Empty, ErrorState, PageHead, PageLoading, Score, SectionHead, Segmented, SeverityBadge, Skeleton, StatusPill, Tabs } from "../components/ui";
@@ -32,7 +32,7 @@ export function RemediationPage() {
       <Tabs value={tab} onChange={(v) => setQ({ tab: v === "tasks" ? undefined : v })} tabs={[{ value: "tasks", label: t("rem.tabTasks"), count: tasks?.filter((x) => x.status !== "done").length }, { value: "progress", label: t("rem.tabProgress") }, { value: "activity", label: t("rem.tabActivity") }]} />
 
       {tab === "tasks" ? (
-        error && !tasks ? <ErrorState message={error} onRetry={reload} /> : loading && !tasks ? <div className="col gap-10">{[0, 1, 2].map((i) => <Skeleton key={i} h={88} />)}</div>
+        error ? <ErrorState message={error} onRetry={reload} /> : loading && !tasks ? <div className="col gap-10">{[0, 1, 2].map((i) => <Skeleton key={i} h={88} />)}</div>
           : !tasks?.length ? (
             <div className="paper"><Empty icon={<ListChecks />} title={t("rem.noneTitle")} actions={<Button size="sm" icon={<Plus />} onClick={() => setNewOpen(true)}>{t("rem.createTaskBtn")}</Button>}>{t("rem.noneBody")}</Empty></div>
           ) : (
@@ -42,19 +42,20 @@ export function RemediationPage() {
           )
       ) : tab === "progress" ? <FixProgress /> : <Activity />}
 
-      {newOpen ? <CreateTaskModal findingIds={[]} onClose={() => setNewOpen(false)} onCreated={(id) => { reload(); navigate(`/remediation/tasks/${id}`); }} /> : null}
+      {newOpen ? <CreateTaskModal findingIds={[]} onClose={() => setNewOpen(false)} onCreated={(id) => { reload(); navigate(withReturn(`/remediation/tasks/${id}`, q)); }} /> : null}
     </div>
   );
 }
 
 function TaskCard({ task: t, onChanged }: { task: RemediationTask; onChanged: () => void }) {
   const { t: tr } = useI18n();
+  const [q] = useQueryState();
   const open = t.findings.filter((f) => f.status === "open" || f.status === "in_progress").length;
   const awaiting = t.findings.filter((f) => f.status === "resolved").length;
   const verified = t.findings.filter((f) => f.status === "verified").length;
   const overdue = t.due_date && t.status !== "done" && new Date(t.due_date) < new Date();
   return (
-    <button className="paper" style={{ textAlign: "left", padding: "14px 16px", cursor: "pointer", display: "block", width: "100%" }} onClick={() => navigate(`/remediation/tasks/${t.id}`)}>
+    <button className="paper" style={{ textAlign: "left", padding: "14px 16px", cursor: "pointer", display: "block", width: "100%" }} onClick={() => navigate(withReturn(`/remediation/tasks/${t.id}`, q))}>
       <div className="row gap-8 wrap" style={{ marginBottom: 5 }}>
         <Chip tone={taskTone(t.status)}>{taskStatusLabel(t.status)}</Chip>
         {t.priority && t.priority !== "none" ? <Chip tone={t.priority === "urgent" ? "red" : t.priority === "high" ? "amber" : undefined}>{priorityLabel(t.priority)}</Chip> : null}
@@ -79,17 +80,27 @@ function TaskCard({ task: t, onChanged }: { task: RemediationTask; onChanged: ()
 
 export function TaskPage({ id }: { id: string }) {
   const { t } = useI18n();
+  const route = useRoute();
   const { toast, bump } = useStore();
   const { data: task, loading, error, reload } = useAsync(() => api.taskDetail(id), [id]);
   const { refreshExposure } = useStore();
   const [editing, setEditing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmUnassign, setConfirmUnassign] = useState<Finding | null>(null);
   const [title, setTitle] = useState(""); const [desc, setDesc] = useState(""); const [owner, setOwner] = useState(""); const [due, setDue] = useState(""); const [prio, setPrio] = useState("medium");
 
-  useMemo(() => { if (task && !editing) { setTitle(task.title); setDesc(task.description ?? ""); setOwner(task.owner ?? ""); setDue(task.due_date ? task.due_date.slice(0, 10) : ""); setPrio(task.priority || "medium"); } }, [task?.id]); // eslint-disable-line
+  useEffect(() => {
+    if (task && !editing) {
+      setTitle(task.title);
+      setDesc(task.description ?? "");
+      setOwner(task.owner ?? "");
+      setDue(task.due_date ? task.due_date.slice(0, 10) : "");
+      setPrio(task.priority || "medium");
+    }
+  }, [task, editing]);
 
   if (loading && !task) return <PageLoading />;
-  if (error && !task) return <ErrorState message={error} onRetry={reload} />;
+  if (error) return <ErrorState message={error} onRetry={reload} />;
   if (!task) return null;
   const findings = task.findings;
   const open = findings.filter((f) => f.status === "open" || f.status === "in_progress").length;
@@ -102,13 +113,13 @@ export function TaskPage({ id }: { id: string }) {
   };
   const setStatus = async (s: string) => { try { await api.taskUpdate(id, { status: s }); toast(t("rem.toastMarked", { s: taskStatusLabel(s) }), "ok"); reload(); bump(); refreshExposure(); } catch (e: any) { toast(e.message, "error"); } };
   const remove = async () => {
-    try { await api.taskDelete(id); toast(t("rem.toastDeleted"), "ok"); bump(); refreshExposure(); navigate("/remediation"); } catch (e: any) { toast(e.message, "error"); }
+    try { await api.taskDelete(id); toast(t("rem.toastDeleted"), "ok"); bump(); refreshExposure(); navigate(returnTo("/remediation", route.query)); } catch (e: any) { toast(e.message, "error"); }
   };
-  const unassign = async (f: Finding) => { try { await api.findingUpdate(f.id, { clear_task: true }); reload(); bump(); } catch (e: any) { toast(e.message, "error"); } };
+  const unassign = async (f: Finding) => { try { await api.findingUpdate(f.id, { clear_task: true }); reload(); bump(); toast(t("rem.toastUpdated"), "ok"); } catch (e: any) { toast(e.message, "error"); } };
 
   return (
     <div className="page narrow">
-      <div className="crumbs"><button onClick={() => navigate("/remediation")}>{t("nav.remediation")}</button><span>/</span><span>{t("rem.crumbsTask")}</span></div>
+      <div className="crumbs"><button onClick={() => navigate(returnTo("/remediation", route.query))}>{t("nav.remediation")}</button><span>/</span><span>{t("rem.crumbsTask")}</span></div>
       <div className="row gap-8 wrap" style={{ marginBottom: 8 }}>
         {/* Ana#1: a legacy task whose status is no longer offered (e.g. "blocked")
           keeps its chip and gets the current status as an extra, selected segment
@@ -154,8 +165,8 @@ export function TaskPage({ id }: { id: string }) {
                 {f.fix_versions[0] && f.fix_versions[0] !== "*" ? <div className="t-sub green mono">→ {f.fix_versions[0]}</div> : null}
               </button>
               <StatusPill status={f.status} />
-              {f.status === "resolved" ? <Button size="xs" variant="primary" icon={<CheckCircle2 />} onClick={async () => { try { await api.findingUpdate(f.id, {}); navigate(`/findings/${f.id}`); } catch { /* noop */ } }}>{t("rem.verify")}</Button> : null}
-              <button className="icon-btn" title={t("rem.removeTitle")} aria-label={t("rem.removeAria")} onClick={() => unassign(f)}><Trash2 size={14} /></button>
+              {f.status === "resolved" ? <Button size="xs" variant="primary" icon={<CheckCircle2 />} onClick={async () => { try { await api.findingVerify(f.id); navigate(`/findings/${f.id}`); } catch (e: any) { toast(e?.message ?? t("sys.actionFailed"), "error"); } }}>{t("rem.verify")}</Button> : null}
+              <button className="icon-btn" title={t("rem.removeTitle")} aria-label={t("rem.removeAria")} onClick={() => setConfirmUnassign(f)}><Trash2 size={14} /></button>
             </div>
           ))}
         </div>
@@ -169,23 +180,50 @@ export function TaskPage({ id }: { id: string }) {
           onClose={() => setConfirmDelete(false)}
         />
       ) : null}
+      {confirmUnassign ? (
+        <ConfirmDialog
+          title={t("rem.removeTitle")}
+          body={t("rem.confirmUnassign", { id: confirmUnassign.cve_id ?? confirmUnassign.vuln_id })}
+          confirmLabel={t("rem.removeTitle")}
+          onConfirm={() => { const f = confirmUnassign; setConfirmUnassign(null); void unassign(f); }}
+          onClose={() => setConfirmUnassign(null)}
+        />
+      ) : null}
     </div>
   );
 }
 
 function FixProgress() {
   const { t } = useI18n();
-  const { data: findings } = useAsync(() => api.findings({ status: "resolved,verified" }), []);
-  const { data: exposure } = useAsync(() => api.exposure(), []);
+  const { toast } = useStore();
+  const [verifyingAll, setVerifyingAll] = useState(false);
+  const { data: findings, error: findingsError, reload: reloadFindings } = useAsync(() => api.findings({ status: "resolved,verified" }), []);
+  const { data: exposure, error: exposureRequestError, reload: reloadExposure } = useAsync(() => api.exposure(), []);
+  if (findingsError || exposureRequestError) {
+    return <ErrorState message={findingsError ?? exposureRequestError ?? t("ui.errorTitle")} onRetry={() => { reloadFindings(); reloadExposure(); }} />;
+  }
   const resolved = (findings ?? []).filter((f) => f.status === "resolved");
   const verified = (findings ?? []).filter((f) => f.status === "verified");
   const totalFixed = resolved.length + verified.length;
   const pctDone = totalFixed ? Math.round((verified.length / totalFixed) * 100) : 0;
+  const verifyAll = async () => {
+    if (verifyingAll) return;
+    setVerifyingAll(true);
+    let failed = 0;
+    for (const f of resolved.slice(0, 20)) {
+      try { await api.findingVerify(f.id); } catch { failed += 1; }
+    }
+    reloadFindings();
+    reloadExposure();
+    setVerifyingAll(false);
+    if (failed) toast(t("sys.actionFailed"), "error");
+    else toast(t("rem.toastUpdated"), "ok");
+  };
   return (
     <div>
       <div className="split">
         <div>
-          <SectionHead title={t("rem.waitingTitle")} meta={resolved.length ? t("rem.waitingMeta", { n: resolved.length }) : undefined} action={resolved.length ? <Button size="sm" icon={<CheckCircle2 />} title={t("rem.verifyAllTitle")} onClick={async () => { for (const f of resolved.slice(0, 20)) { try { await api.findingVerify(f.id); } catch { /* best effort */ } } location.reload(); }}>{t("rem.verifyAll")}</Button> : null} />
+          <SectionHead title={t("rem.waitingTitle")} meta={resolved.length ? t("rem.waitingMeta", { n: resolved.length }) : undefined} action={resolved.length ? <Button size="sm" icon={<CheckCircle2 />} title={t("rem.verifyAllTitle")} onClick={verifyAll} busy={verifyingAll}>{t("rem.verifyAll")}</Button> : null} />
           <div className="paper" style={{ overflow: "hidden" }}>
             {resolved.length === 0 ? <Empty icon={<CheckCircle2 />} title={t("rem.waitingEmptyTitle")}>{t("rem.waitingEmptyBody")}</Empty> : resolved.map((f) => (
               <div key={f.id} className="row gap-12" style={{ padding: "11px 14px", borderBottom: "1px solid var(--rule)" }}>
@@ -245,20 +283,20 @@ function FixProgress() {
 function Activity() {
   const { t } = useI18n();
   const { data, error, reload } = useAsync(() => api.remediationEvents(120), []);
-  if (error && !data) return <ErrorState message={error} onRetry={reload} />;
+  if (error) return <ErrorState message={error} onRetry={reload} />;
   if (!data) return <div className="col gap-8">{[0, 1, 2, 3].map((i) => <Skeleton key={i} h={44} />)}</div>;
   if (!data.length) return <div className="paper"><Empty title={t("rem.noActivityTitle")}>{t("rem.noActivityBody")}</Empty></div>;
   return (
     <div className="paper" style={{ overflow: "hidden" }}>
       {data.map(([e, cve, proj]) => (
-        <button key={e.id} className="row top gap-12" style={{ width: "100%", background: "none", border: 0, borderBottom: "1px solid var(--rule)", padding: "10px 14px", textAlign: "left", cursor: "pointer" }} onClick={() => navigate(`/findings/${e.finding_id}`)}>
+        <button key={e.id} className="row top gap-12 wrap" style={{ width: "100%", background: "none", border: 0, borderBottom: "1px solid var(--rule)", padding: "10px 14px", textAlign: "left", cursor: "pointer" }} onClick={() => navigate(`/findings/${e.finding_id}`)}>
           <div style={{ width: 150, flex: "none" }} className="faint mono" title={new Date(e.created_at).toLocaleString()}>{dayStamp(e.created_at)}</div>
           <div style={{ width: 96, flex: "none" }}><Chip tone={e.action === "verified" ? "green" : e.action === "resolved" ? "amber" : e.action === "reopened" ? "red" : undefined}>{eventLabel(e.action)}</Chip></div>
-          <div className="grow">
+          <div className="grow" style={{ minWidth: 0, overflowWrap: "anywhere" }}>
             <div style={{ fontSize: 13.5 }}><span className="mono" style={{ fontWeight: 500 }}>{cve}</span> <span className="muted">{t("rem.inWord")}</span> {proj}</div>
             {e.detail ? <div className="muted" style={{ fontSize: 12.5, marginTop: 1 }}>{trunc(e.detail, 140)}</div> : null}
           </div>
-          <div style={{ width: 110, flex: "none", textAlign: "right" }} className="faint" >{e.actor}</div>
+          <div style={{ width: 110, flex: "none", textAlign: "right", overflowWrap: "anywhere" }} className="faint" >{e.actor}</div>
         </button>
       ))}
     </div>

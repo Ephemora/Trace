@@ -1,50 +1,52 @@
-# EPHEMORA TRACE — release pipeline
+# TRACE by Ephemora — release pipeline
 #
 # How to cut a release:
-#   git tag v0.1.0 && git push origin v0.1.0
+#   git tag v<version> && git push origin v<version>
+#   The tag must exactly match [workspace.package].version; no tag is created
+#   by this workflow file or by the local metadata guards.
 #
 # What it does:
 #   1. Builds the Tauri 2 bundles on four runners (macOS arm64 + x86_64,
-#      Windows msi/nsis, Linux AppImage/deb). Before bundling, the same gates
-#      as CI must pass: `python3 scripts/check_version_sync.py`,
-#      `cargo test -p ephemora-core` and `npm run build`.
+#      Windows msi/nsis, Linux AppImage/deb). Before bundling, metadata/product
+#      checks, core tests and frontend checks must pass.
 #   2. Renames every asset to a canonical, space-free name
 #      (EPHEMORA-TRACE_<version>_<arch>.<ext>) — these exact names are what
-#      website/download.html links to.
-#   3. When ALL platform jobs are green, one release job downloads the
+#      the GitHub Release asset list uses.
+#   3. When ALL platform jobs and tag gates are green, one release job downloads the
 #      bundles, generates SHA256SUMS.txt over every asset and attaches
 #      everything to the GitHub Release for the tag.
 #
-# Apple code signing is OPTIONAL. If the repository secrets
-#   APPLE_CERTIFICATE (+ APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY)
-#   APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID   (for notarization)
-# are configured, the macOS bundles are signed and notarized during the
-# build. Without them the step is skipped and the build is unsigned — macOS
-# users then get the Gatekeeper hint (right-click → Open) shown on the
-# download page.
+# Apple code signing and notarization are REQUIRED for macOS release bundles.
+# Apple secrets are mapped only in macOS-only steps, never at job level for
+# Windows or Linux. Missing/partial credentials, codesign, spctl, notarization,
+# or stapling failures fail the release job. Notarization credentials are
+# used only by the explicit verification step, not exported for other platforms.
 #
-# GitHub Actions does not allow the `secrets` context in step-level `if:`
-# conditions, so the Apple secrets are mapped to job-level `env` variables
-# below and the gate checks `env.APPLE_CERTIFICATE != ''`. When the secret is
-# empty the configure step is skipped and the build stays unsigned.
+# Action and runner versions are configuration inputs, not locally verified
+# facts. The release owner must resolve them on the actual GitHub-hosted
+# runners and record that external check; no Apple secret or platform build is
+# claimed as verified by this file.
 #
-# Action versions double-checked against the official docs (2026-12):
-#   actions/checkout@v4, actions/setup-node@v4,
-#   dtolnay/rust-toolchain@stable, Swatinem/rust-cache@v2   — same as ci.yml
-#   actions/upload-artifact@v7 / actions/download-artifact@v8 — current majors
-#   softprops/action-gh-release@v3 — v2 is EOL (Node 20 runtime deprecated)
-#
-# Runner note: the macos-13 image (the usual x86_64 choice) was retired on
-# 2025-12-04; macos-15-intel is GitHub's official Intel replacement. GitHub
-# has announced x86_64 macOS runners will be retired after the macOS 15
-# image (fall 2027) — the fallback then is cross-compiling on macos-latest:
-#   run: npm run tauri build -- --target x86_64-apple-darwin
+# Runner note: Intel macOS availability and image retirement dates can change.
+# Verify the matrix labels before cutting a release; if Intel runners are no
+# longer available, use a documented cross-compile target instead of assuming
+# that macos-latest is Intel.
 
 name: Release
 
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      go:
+        description: "Explizite Go-Entscheidung; nur yes nach Protected-Environment-Review"
+        required: true
+        type: choice
+        options:
+          - 'no'
+          - 'yes'
+        default: 'no'
 
 concurrency:
   group: release-${{ github.ref }}
@@ -81,8 +83,9 @@ jobs:
             asset-arch: x64
             artifact: bundles-windows-x64
 
-          # deb + AppImage from `bundle.targets: "all"`. rpm is also built but
-          # not published — add a copy line in "Rename bundles (Linux)" to ship it.
+          # deb + AppImage from `bundle.targets: "all"`. RPM is built but is
+          # intentionally not in the expected set yet; including it remains an
+          # explicit, open contract decision.
           - os: ubuntu-22.04
             label: Linux (AppImage + deb)
             rust-target: ''
@@ -93,15 +96,6 @@ jobs:
     permissions:
       contents: read
       actions: write # required to upload workflow artifacts
-
-    env:
-      # Mapped at job level because `secrets` cannot be used in step `if:` conditions.
-      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-      APPLE_ID: ${{ secrets.APPLE_ID }}
-      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
 
     steps:
       - uses: actions/checkout@v4
@@ -129,56 +123,265 @@ jobs:
 
       - run: npm ci
 
-      # ---- release gate (same commands as CI) --------------------------------
+      # ---- release gates -----------------------------------------------------
       # The bundles below are only built — and the release only published —
       # when these pass on every platform.
-      - name: Check version metadata sync
-        run: python3 scripts/check_version_sync.py
+      - name: Check version metadata sync and exact tag
+        env:
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          RELEASE_REQUIRE_TAG: "1"
+        run: python3 -B scripts/check_version_sync.py
+      - name: Check product facts, channel and exact tag
+        env:
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          RELEASE_REQUIRE_TAG: "1"
+        run: python3 -B scripts/check_product_sync.py --strict-ui
+      - name: Check local documentation links
+        run: python3 -B scripts/check_docs_links.py
 
       - name: Test engine (cargo, library + CLI)
         run: cargo test -p ephemora-core
 
+      - name: Check WCAG contrast and i18n parity
+        run: |
+          node scripts/check_contrast.mjs
+          node scripts/check-i18n-parity.mjs
+      - name: Test frontend unit tests
+        run: npm test
       - name: Test frontend (tsc + vite build)
         run: npm run build
 
-      # ---- optional Apple code signing ----------------------------------------
-      # The Apple secrets are mapped to job-level env above; the gate checks
-      # env.APPLE_CERTIFICATE (allowed in `if:`, unlike `secrets`). If present,
-      # this step exports them to GITHUB_ENV for the bundler; notarization
-      # additionally uses APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID. Without
-      # secrets the step is skipped entirely → unsigned build.
-      - name: Configure Apple code signing (optional)
-        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != ''
+      # ---- Apple code signing (macOS only, required) ---------------------------
+      # Certificate secrets are scoped to the macOS-only configure/build steps.
+      # APPLE_CERTIFICATE is the base64 PKCS#12 input consumed by Tauri.
+      # Notarization credentials are mapped only to the explicit verification
+      # step below. Values are never printed and no job-level secrets exist.
+      - name: Configure Apple code signing (macOS only)
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
-          if [ -n "${APPLE_CERTIFICATE}" ]; then
-            {
-              echo "APPLE_CERTIFICATE=${APPLE_CERTIFICATE}"
-              echo "APPLE_CERTIFICATE_PASSWORD=${APPLE_CERTIFICATE_PASSWORD}"
-              echo "APPLE_SIGNING_IDENTITY=${APPLE_SIGNING_IDENTITY}"
-              echo "APPLE_ID=${APPLE_ID}"
-              echo "APPLE_PASSWORD=${APPLE_PASSWORD}"
-              echo "APPLE_TEAM_ID=${APPLE_TEAM_ID}"
-            } >> "$GITHUB_ENV"
-            echo "Apple signing: ENABLED"
-          else
-            echo "Apple signing: DISABLED (empty secret) — building unsigned"
-          fi
+          set -euo pipefail
+          for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY; do
+            if [ -z "${!v}" ]; then
+              echo "::error::Missing required Apple secret: $v"
+              exit 1
+            fi
+          done
+          echo "Apple signing credentials validated"
 
       # ---- bundle build --------------------------------------------------------
       - name: Build bundles (macOS)
         if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
-          # ${{ secrets.* }} resolve to EMPTY STRINGS when a secret is absent,
-          # but the variable is still exported. tauri-bundler treats a set
-          # APPLE_SIGNING_IDENTITY as "sign with this identity" — even empty —
-          # and codesign dies with "no identity found" (exit 1). Unset every
-          # empty Apple signing/notarization var so the bundle builds unsigned;
-          # once the secrets exist they are non-empty, stay set, and signing
-          # engages as intended.
-          for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
-            if [ -z "${!v}" ]; then unset "$v"; fi
-          done
+          # Certificate/signing vars are scoped only to this macOS build step.
+          # Notarization is performed explicitly in the verification step below.
           npm run tauri build -- --target ${{ matrix.rust-target }}
+
+      - name: Stage canonical macOS app and DMG (macOS only)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          BUNDLE_ROOT="target/${{ matrix.rust-target }}/release/bundle"
+          PRODUCT_NAME="$(python3 -B -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["productName"])')"
+          VERSION="$(jq -r .version src-tauri/tauri.conf.json)"
+          python3 -B - "$BUNDLE_ROOT" "$PRODUCT_NAME" "$VERSION" "${{ matrix.asset-arch }}" <<'PY'
+          import shutil
+          import sys
+          from pathlib import Path
+
+          bundle_root = Path(sys.argv[1])
+          product_name, version, arch = sys.argv[2:5]
+          apps = [p for p in bundle_root.rglob(f"{product_name}.app") if p.is_dir() and not p.is_symlink()]
+          dmgs = [p for p in (bundle_root / "dmg").glob("*.dmg") if p.is_file() and not p.is_symlink() and not p.name.startswith("rw.")]
+          if len(apps) != 1 or len(dmgs) != 1:
+              raise SystemExit(f"Expected one app and one DMG, found {len(apps)} and {len(dmgs)}")
+          staging = Path("signing-staging")
+          output = Path("bundle-out")
+          staging.mkdir(exist_ok=True)
+          output.mkdir(exist_ok=True)
+          staged_app = staging / f"{product_name}.app"
+          canonical_dmg = output / f"EPHEMORA-TRACE_{version}_{arch}.dmg"
+          if staged_app.exists() or canonical_dmg.exists():
+              raise SystemExit("Refusing to overwrite existing macOS staging")
+          shutil.copytree(apps[0], staged_app, symlinks=True)
+          shutil.copy2(dmgs[0], canonical_dmg)
+          if {p.name for p in staging.iterdir()} != {staged_app.name}:
+              raise SystemExit("Unexpected content in macOS staging directory")
+          if {p.name for p in output.iterdir()} != {canonical_dmg.name}:
+              raise SystemExit("bundle-out does not exactly match the canonical DMG")
+          print(f"Staged app: {staged_app}")
+          print(f"Staged canonical DMG: {canonical_dmg}")
+          PY
+
+      - name: Verify staged macOS app and canonical DMG signature, notarization and stapling
+        if: runner.os == 'macOS'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          for v in APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [ -z "${!v}" ]; then
+              echo "::error::Missing required notarization secret: $v"
+              exit 1
+            fi
+          done
+          PRODUCT_NAME="$(python3 -B -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["productName"])')"
+          VERSION="$(jq -r .version src-tauri/tauri.conf.json)"
+          APP_DIR="signing-staging/${PRODUCT_NAME}.app"
+          DMG="bundle-out/EPHEMORA-TRACE_${VERSION}_${{ matrix.asset-arch }}.dmg"
+          if [ ! -d "$APP_DIR" ] || [ -L "$APP_DIR" ] || [ ! -f "$DMG" ] || [ -L "$DMG" ]; then
+            echo "::error::Staged app or exact canonical DMG is missing or not a regular file"
+            exit 1
+          fi
+          mkdir -p signing-evidence
+
+          codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+          SIGNATURE_INFO="$(codesign -dv --verbose=4 "$APP_DIR" 2>&1)"
+          printf '%s\n' "$SIGNATURE_INFO" | tee signing-evidence/codesign-app.log
+          if ! grep -Fq "TeamIdentifier=${APPLE_TEAM_ID}" <<<"$SIGNATURE_INFO"; then
+            echo "::error::codesign identity does not match APPLE_TEAM_ID"
+            exit 1
+          fi
+          if ! grep -Eiq 'flags=[^[:space:]]*runtime' <<<"$SIGNATURE_INFO"; then
+            echo "::error::App is not signed with hardened runtime"
+            exit 1
+          fi
+
+          # Notarytool accepts a ZIP containing the app; submit both that app
+          # archive and the distributable DMG, and require Accepted for each.
+          APP_ZIP="$RUNNER_TEMP/trace-by-ephemora-app.zip"
+          ditto -c -k --keepParent "$APP_DIR" "$APP_ZIP"
+          notarize() {
+            local artifact="$1"
+            local log="$2"
+            xcrun notarytool submit "$artifact" \
+              --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" \
+              --wait --output-format json 2>&1 | tee "$log"
+            if ! grep -Eiq '"status"[[:space:]]*:[[:space:]]*"Accepted"|status:[[:space:]]*Accepted' "$log"; then
+              echo "::error::Notarytool did not report Accepted for $artifact"
+              return 1
+            fi
+          }
+          notarize "$APP_ZIP" signing-evidence/notarization-app.log
+          notarize "$DMG" signing-evidence/notarization-dmg.log
+
+          # Staple and assess the app itself, not only its container.
+          xcrun stapler staple "$APP_DIR" 2>&1 | tee signing-evidence/staple-app.log
+          xcrun stapler validate "$APP_DIR" 2>&1 | tee signing-evidence/stapler-validate-app.log
+          spctl -a -vv -t open "$APP_DIR" 2>&1 | tee signing-evidence/gatekeeper-app.log
+          xcrun stapler staple "$DMG" 2>&1 | tee signing-evidence/staple-dmg.log
+          xcrun stapler validate "$DMG" 2>&1 | tee signing-evidence/stapler-validate-dmg.log
+          spctl -a -vv -t open "$DMG" 2>&1 | tee signing-evidence/gatekeeper-dmg.log
+
+          # Inspect the exact staged canonical DMG and its contained app.
+          MOUNTPOINT="$RUNNER_TEMP/trace-dmg-mount"
+          mkdir -p "$MOUNTPOINT"
+          hdiutil attach -nobrowse -readonly -mountpoint "$MOUNTPOINT" "$DMG" > signing-evidence/hdiutil-attach.log
+          cleanup_mount() { hdiutil detach "$MOUNTPOINT" >/dev/null 2>&1 || true; }
+          trap cleanup_mount EXIT
+          MOUNTED_APP="$MOUNTPOINT/${PRODUCT_NAME}.app"
+          if [ ! -d "$MOUNTED_APP" ]; then
+            echo "::error::DMG does not contain exactly $PRODUCT_NAME.app at its allowed top-level path"
+            exit 1
+          fi
+          python3 -B - "$APP_DIR" "$MOUNTED_APP" "$MOUNTPOINT" "$PRODUCT_NAME" <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          staged_app = Path(sys.argv[1]).resolve()
+          mounted_app = Path(sys.argv[2]).resolve()
+          mount = Path(sys.argv[3]).resolve()
+          product = sys.argv[4]
+          allowed_dmg = {f"{product}.app", "Applications", ".DS_Store"}
+          allowed_contents = {
+              "Info.plist", "PkgInfo", "MacOS", "Resources", "_CodeSignature",
+              "Frameworks", "Plugins", "Helpers", "Library", "Services",
+              "XPCServices", "DeveloperResources",
+          }
+
+          def check_app(app):
+              if app.is_symlink() or not app.is_dir():
+                  raise SystemExit(f"Invalid app bundle: {app}")
+              if {p.name for p in app.iterdir()} != {"Contents"}:
+                  raise SystemExit(f"App top-level allowlist violated: {app}")
+              contents = app / "Contents"
+              if contents.is_symlink() or not contents.is_dir():
+                  raise SystemExit(f"Invalid Contents directory: {contents}")
+              extra = {p.name for p in contents.iterdir()} - allowed_contents
+              if extra:
+                  raise SystemExit(f"Contents allowlist violated: {sorted(extra)}")
+              for required in ("Info.plist", "MacOS"):
+                  if not (contents / required).exists():
+                      raise SystemExit(f"Missing {required}: {app}")
+              for root, dirs, files in os.walk(app, followlinks=False):
+                  for name in dirs + files:
+                      path = Path(root) / name
+                      if not path.is_symlink():
+                          continue
+                      target = os.readlink(path)
+                      if os.path.isabs(target):
+                          raise SystemExit(f"Absolute app symlink: {path} -> {target}")
+                      try:
+                          (path.parent / target).resolve().relative_to(app)
+                      except ValueError:
+                          raise SystemExit(f"Escaping app symlink: {path} -> {target}")
+
+          check_app(staged_app)
+          check_app(mounted_app)
+          names = {p.name for p in mount.iterdir()}
+          if f"{product}.app" not in names or not names <= allowed_dmg:
+              raise SystemExit(f"DMG content allowlist violated: {sorted(names)}")
+          app_entry = mount / f"{product}.app"
+          if app_entry.is_symlink() or not app_entry.is_dir():
+              raise SystemExit("DMG app entry must be a real directory")
+          applications = mount / "Applications"
+          if applications.exists() or applications.is_symlink():
+              if not applications.is_symlink() or os.readlink(applications) != "/Applications":
+                  raise SystemExit("Applications must be a /Applications symlink")
+          for root, dirs, files in os.walk(mount, followlinks=False):
+              for name in dirs + files:
+                  path = Path(root) / name
+                  if not path.is_symlink() or path == applications:
+                      continue
+                  if mounted_app not in path.parents:
+                      raise SystemExit(f"Unexpected DMG symlink: {path}")
+          print("macOS content allowlist and symlink checks passed")
+          PY
+          codesign --verify --deep --strict "$MOUNTED_APP"
+          MOUNTED_SIGNATURE_INFO="$(codesign -dv --verbose=4 "$MOUNTED_APP" 2>&1)"
+          printf '%s\n' "$MOUNTED_SIGNATURE_INFO" | tee signing-evidence/codesign-mounted-app.log
+          if ! grep -Fq "TeamIdentifier=${APPLE_TEAM_ID}" <<<"$MOUNTED_SIGNATURE_INFO"; then
+            echo "::error::Mounted app TeamIdentifier does not match APPLE_TEAM_ID"
+            exit 1
+          fi
+          if ! grep -Eiq 'flags=[^[:space:]]*runtime' <<<"$MOUNTED_SIGNATURE_INFO"; then
+            echo "::error::Mounted app is not signed with hardened runtime"
+            exit 1
+          fi
+          spctl -a -vv -t open "$MOUNTED_APP" 2>&1 | tee signing-evidence/gatekeeper-mounted-app.log
+          cleanup_mount
+          trap - EXIT
+
+      - name: Upload macOS signing evidence
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v7
+        with:
+          name: signing-evidence-${{ matrix.asset-arch }}
+          path: signing-evidence/
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Build bundles (Windows)
         if: runner.os == 'Windows'
@@ -189,35 +392,70 @@ jobs:
         run: npm run tauri build
 
       # ---- collect + rename ----------------------------------------------------
-      # The bundler writes "EPHEMORA TRACE_<v>_<arch>.<ext>" (with a space in
+      # The bundler writes "TRACE by Ephemora_<v>_<arch>.<ext>" (with a space in
       # the product name). Assets are staged under canonical, space-free
-      # names; those exact names are referenced in website/download.html.
+      # names; those exact names are attached to the GitHub Release.
       - name: Rename bundles (macOS)
         if: runner.os == 'macOS'
         run: |
+          set -euo pipefail
           VERSION="$(jq -r .version src-tauri/tauri.conf.json)"
-          mkdir -p bundle-out
-          cp "target/${{ matrix.rust-target }}/release/bundle/dmg/"*.dmg \
-             "bundle-out/EPHEMORA-TRACE_${VERSION}_${{ matrix.asset-arch }}.dmg"
+          EXPECTED_NAME="EPHEMORA-TRACE_${VERSION}_${{ matrix.asset-arch }}.dmg"
+          EXPECTED="bundle-out/$EXPECTED_NAME"
+          ACTUAL="$(ls -A bundle-out | sort)"
+          if [ ! -f "$EXPECTED" ] || [ -L "$EXPECTED" ] || [ "$ACTUAL" != "$EXPECTED_NAME" ]; then
+            echo "::error::Expected exactly $EXPECTED_NAME; found: $ACTUAL"
+            exit 1
+          fi
           ls -l bundle-out
 
       - name: Rename bundles (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $version = (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          $msi = @(Get-ChildItem "target/release/bundle/msi" -Filter '*.msi' -File)
+          $nsis = @(Get-ChildItem "target/release/bundle/nsis" -Filter '*-setup.exe' -File)
+          if ($msi.Count -ne 1 -or $nsis.Count -ne 1) {
+            throw "Expected one MSI and one NSIS installer; found $($msi.Count) and $($nsis.Count)"
+          }
           New-Item -ItemType Directory -Force -Path bundle-out | Out-Null
-          Copy-Item "target/release/bundle/msi/*.msi" "bundle-out/EPHEMORA-TRACE_${version}_x64.msi"
-          Copy-Item "target/release/bundle/nsis/*-setup.exe" "bundle-out/EPHEMORA-TRACE_${version}_x64-setup.exe"
+          Copy-Item $msi[0].FullName "bundle-out/EPHEMORA-TRACE_${version}_x64.msi"
+          Copy-Item $nsis[0].FullName "bundle-out/EPHEMORA-TRACE_${version}_x64-setup.exe"
+          $expectedNames = @(
+            "EPHEMORA-TRACE_${version}_x64.msi",
+            "EPHEMORA-TRACE_${version}_x64-setup.exe"
+          ) | Sort-Object
+          $actualNames = @(Get-ChildItem -LiteralPath bundle-out -Force | Select-Object -ExpandProperty Name | Sort-Object)
+          if ($actualNames.Count -ne $expectedNames.Count -or ($actualNames -join "`n") -cne ($expectedNames -join "`n")) {
+            throw "bundle-out does not exactly match the expected Windows asset list"
+          }
           Get-ChildItem bundle-out
 
       - name: Rename bundles (Linux)
         if: runner.os == 'Linux'
         run: |
+          set -euo pipefail
           VERSION="$(jq -r .version src-tauri/tauri.conf.json)"
+          APPIMAGE_COUNT="$(find target/release/bundle/appimage -maxdepth 1 -type f -name '*.AppImage' | wc -l | tr -d ' ')"
+          DEB_COUNT="$(find target/release/bundle/deb -maxdepth 1 -type f -name '*.deb' | wc -l | tr -d ' ')"
+          if [ "$APPIMAGE_COUNT" != "1" ] || [ "$DEB_COUNT" != "1" ]; then
+            echo "::error::Expected one AppImage and one deb; found $APPIMAGE_COUNT and $DEB_COUNT"
+            exit 1
+          fi
           mkdir -p bundle-out
-          cp target/release/bundle/appimage/*.AppImage "bundle-out/EPHEMORA-TRACE_${VERSION}_amd64.AppImage"
-          cp target/release/bundle/deb/*.deb "bundle-out/EPHEMORA-TRACE_${VERSION}_amd64.deb"
+          # RPM is intentionally not copied: its expected-set contract remains open.
+          cp "$(find target/release/bundle/appimage -maxdepth 1 -type f -name '*.AppImage' -print -quit)" \
+             "bundle-out/EPHEMORA-TRACE_${VERSION}_amd64.AppImage"
+          cp "$(find target/release/bundle/deb -maxdepth 1 -type f -name '*.deb' -print -quit)" \
+             "bundle-out/EPHEMORA-TRACE_${VERSION}_amd64.deb"
+          EXPECTED="$(printf '%s\n' "bundle-out/EPHEMORA-TRACE_${VERSION}_amd64.AppImage" "bundle-out/EPHEMORA-TRACE_${VERSION}_amd64.deb" | sort)"
+          ACTUAL="$(find bundle-out -mindepth 1 -maxdepth 1 -print | sort)"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::bundle-out does not exactly match the expected Linux asset list: $ACTUAL"
+            exit 1
+          fi
           ls -l bundle-out
 
       - name: Upload bundles (workflow artifact)
@@ -228,43 +466,409 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Only runs when every platform job above is green.
+  # Self-contained tag gates; the release must not rely on another workflow.
+  tag-gates:
+    name: Tag gates (smoke, workspace/native, E2E)
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install Linux packages (Tauri 2 prerequisites)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev \
+            libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - run: npm ci
+
+      - name: Check exact tag and metadata
+        env:
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          RELEASE_REQUIRE_TAG: "1"
+        run: |
+          python3 -B scripts/check_version_sync.py
+          python3 -B scripts/check_product_sync.py --strict-ui
+          python3 -B scripts/check_docs_links.py
+
+      - name: Workspace and native tests (locked)
+        run: cargo test --workspace --locked
+
+      - name: Build CLI (locked)
+        run: cargo build -p ephemora-core --bin trace --locked
+
+      - name: Smoke test (API + CLI on a fresh database)
+        run: ./scripts/smoke.sh
+
+      - name: Install Playwright + Chromium
+        run: |
+          npm install -D playwright@1.49.0 --no-save
+          npx playwright install --with-deps chromium
+
+      - name: End-to-end tests (API + UI, fresh database)
+        env:
+          PLAYWRIGHT_MODULE: playwright
+        run: bash tests/e2e/run.sh
+
+  desktop-gate:
+    name: Tag desktop check (Tauri)
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Check Tauri crate
+        run: cargo check -p ephemora-trace --locked
+      - name: Test Tauri crate
+        run: cargo test -p ephemora-trace --locked
+
+  security-gates:
+    name: Tag security audits
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - name: Install locked npm dependencies
+        run: npm ci --ignore-scripts
+      - name: npm audit
+        run: npm audit --audit-level=high
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: cargo audit
+        run: cargo audit --deny warnings
+
+  msrv-gate:
+    name: Tag MSRV Rust 1.94 (workspace + crates)
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.94.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-1.94
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - name: Install Linux packages (Tauri 2 prerequisites)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev \
+            libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - run: npm ci
+      - run: npm run build
+      - name: Check workspace with Rust 1.94
+        run: cargo +1.94.0 check --workspace --locked
+      - name: Check core crate with Rust 1.94
+        run: cargo +1.94.0 check -p ephemora-core --locked
+      - name: Check desktop crate with Rust 1.94
+        run: cargo +1.94.0 check -p ephemora-trace --locked
+
+  # Only runs when every platform job and all tag gates above are green.
   release:
-    name: Attach bundles to GitHub Release
-    needs: [bundle]
+    name: Stage draft GitHub Release
+    needs: [bundle, tag-gates, desktop-gate, security-gates, msrv-gate]
     runs-on: ubuntu-22.04
     permissions:
       contents: write # create the release and upload assets
       actions: read # download the workflow artifacts
     steps:
-      - name: Download all bundles
+      - uses: actions/checkout@v4
+      - name: Recheck exact tag, metadata and release channel before publishing
+        id: release-metadata
+        env:
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          RELEASE_REQUIRE_TAG: "1"
+        run: |
+          python3 -B scripts/check_version_sync.py
+          python3 -B scripts/check_product_sync.py --strict-ui --prerelease-output >> "$GITHUB_OUTPUT"
+          python3 -B scripts/check_docs_links.py
+
+      - name: Export expected asset names
+        id: release-assets
+        run: |
+          set -euo pipefail
+          version="$(jq -r .version src-tauri/tauri.conf.json)"
+          {
+            echo "version=$version"
+            echo "macos_aarch64=EPHEMORA-TRACE_${version}_aarch64.dmg"
+            echo "macos_x64=EPHEMORA-TRACE_${version}_x64.dmg"
+            echo "windows_msi=EPHEMORA-TRACE_${version}_x64.msi"
+            echo "windows_nsis=EPHEMORA-TRACE_${version}_x64-setup.exe"
+            echo "linux_appimage=EPHEMORA-TRACE_${version}_amd64.AppImage"
+            echo "linux_deb=EPHEMORA-TRACE_${version}_amd64.deb"
+          } >> "$GITHUB_OUTPUT"
+          # RPM is deliberately not exported: its expected-set contract is open.
+
+      - name: Download macOS arm64 bundle
         uses: actions/download-artifact@v8
         with:
-          pattern: bundles-*
-          merge-multiple: true
-          path: dist
+          name: bundles-macos-aarch64
+          path: downloaded/bundles-macos-aarch64
 
-      - name: Generate SHA256SUMS.txt (checksums for every asset)
+      - name: Download macOS Intel bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: bundles-macos-x64
+          path: downloaded/bundles-macos-x64
+
+      - name: Download Windows bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: bundles-windows-x64
+          path: downloaded/bundles-windows-x64
+
+      - name: Download Linux bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: bundles-linux-amd64
+          path: downloaded/bundles-linux-amd64
+
+      - name: Stage and verify exact expected assets
+        env:
+          MACOS_AARCH64: ${{ steps.release-assets.outputs.macos_aarch64 }}
+          MACOS_X64: ${{ steps.release-assets.outputs.macos_x64 }}
+          WINDOWS_MSI: ${{ steps.release-assets.outputs.windows_msi }}
+          WINDOWS_NSIS: ${{ steps.release-assets.outputs.windows_nsis }}
+          LINUX_APPIMAGE: ${{ steps.release-assets.outputs.linux_appimage }}
+          LINUX_DEB: ${{ steps.release-assets.outputs.linux_deb }}
         run: |
+          python3 -B - <<'PY'
+          import os
+          import shutil
+          from pathlib import Path
+
+          expected_by_artifact = {
+              "bundles-macos-aarch64": [os.environ["MACOS_AARCH64"]],
+              "bundles-macos-x64": [os.environ["MACOS_X64"]],
+              "bundles-windows-x64": [os.environ["WINDOWS_MSI"], os.environ["WINDOWS_NSIS"]],
+              "bundles-linux-amd64": [os.environ["LINUX_APPIMAGE"], os.environ["LINUX_DEB"]],
+          }
+          dist = Path("dist")
+          if dist.exists() and any(dist.iterdir()):
+              raise SystemExit("dist must be empty before expected-asset staging")
+          dist.mkdir(exist_ok=True)
+
+          def collect(source, expected_names):
+              found = {}
+              for path in source.rglob("*"):
+                  if path.is_dir() and not path.is_symlink():
+                      continue
+                  rel = path.relative_to(source)
+                  if rel.parts and rel.parts[0] == "bundle-out":
+                      rel = Path(*rel.parts[1:])
+                  key = str(rel)
+                  if key in found:
+                      raise SystemExit(f"Duplicate asset path in {source}: {key}")
+                  if path.is_symlink() or not path.is_file():
+                      raise SystemExit(f"Asset is not a regular file: {path}")
+                  found[key] = path
+              if set(found) != set(expected_names):
+                  raise SystemExit(f"Asset set mismatch in {source}: expected {sorted(expected_names)}, found {sorted(found)}")
+              return found
+
+          for artifact, names in expected_by_artifact.items():
+              source = Path("downloaded") / artifact
+              if not source.is_dir():
+                  raise SystemExit(f"Missing artifact directory: {source}")
+              files = collect(source, names)
+              for name in names:
+                  destination = dist / name
+                  if destination.exists():
+                      raise SystemExit(f"Duplicate destination asset: {destination}")
+                  shutil.copy2(files[name], destination)
+          expected_dist = {name for names in expected_by_artifact.values() for name in names}
+          actual_dist = {p.name for p in dist.iterdir()}
+          if actual_dist != expected_dist:
+              raise SystemExit(f"dist expected {sorted(expected_dist)}, found {sorted(actual_dist)}")
+          if any(p.suffix == ".rpm" for p in dist.iterdir()):
+              raise SystemExit("RPM is not approved for the expected set")
+          print(f"Staged exact expected assets: {sorted(expected_dist)}")
+          PY
+
+      - name: Generate SHA256SUMS.txt from explicit expected assets
+        env:
+          MACOS_AARCH64: ${{ steps.release-assets.outputs.macos_aarch64 }}
+          MACOS_X64: ${{ steps.release-assets.outputs.macos_x64 }}
+          WINDOWS_MSI: ${{ steps.release-assets.outputs.windows_msi }}
+          WINDOWS_NSIS: ${{ steps.release-assets.outputs.windows_nsis }}
+          LINUX_APPIMAGE: ${{ steps.release-assets.outputs.linux_appimage }}
+          LINUX_DEB: ${{ steps.release-assets.outputs.linux_deb }}
+        run: |
+          set -euo pipefail
           cd dist
-          sha256sum * > SHA256SUMS.txt
+          assets=("$MACOS_AARCH64" "$MACOS_X64" "$WINDOWS_MSI" "$WINDOWS_NSIS" "$LINUX_APPIMAGE" "$LINUX_DEB")
+          expected="$(printf '%s\n' "${assets[@]}" | sort)"
+          actual="$(find . -mindepth 1 -maxdepth 1 ! -name SHA256SUMS.txt -print | sed 's#^\./##' | sort)"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::dist does not exactly match expected assets: $actual"
+            exit 1
+          fi
+          for asset in "${assets[@]}"; do
+            if [ ! -f "$asset" ] || [ -L "$asset" ]; then
+              echo "::error::Expected regular asset missing: $asset"
+              exit 1
+            fi
+          done
+          sha256sum "${assets[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Create / update GitHub Release
+      - name: Verify checksums independently
+        run: |
+          python3 -B - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import stat
+          from pathlib import Path
+
+          version = json.loads(Path("src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
+          expected = {
+              f"EPHEMORA-TRACE_{version}_aarch64.dmg",
+              f"EPHEMORA-TRACE_{version}_x64.dmg",
+              f"EPHEMORA-TRACE_{version}_x64.msi",
+              f"EPHEMORA-TRACE_{version}_x64-setup.exe",
+              f"EPHEMORA-TRACE_{version}_amd64.AppImage",
+              f"EPHEMORA-TRACE_{version}_amd64.deb",
+          }
+          checksum_name = "SHA256SUMS.txt"
+          dist = Path("dist")
+          if dist.is_symlink() or not dist.is_dir():
+              raise SystemExit("dist must be a real directory")
+          required = expected | {checksum_name}
+          actual = {p.name for p in dist.iterdir()}
+          if actual != required:
+              raise SystemExit(f"dist expected {sorted(required)}, found {sorted(actual)}")
+          for name in required:
+              path = dist / name
+              if path.is_symlink() or not path.is_file():
+                  raise SystemExit(f"Asset is not a regular file: {path}")
+
+          def read_bytes(path):
+              fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+              try:
+                  if not stat.S_ISREG(os.fstat(fd).st_mode):
+                      raise SystemExit(f"Not a regular file: {path}")
+                  chunks = []
+                  while True:
+                      chunk = os.read(fd, 1024 * 1024)
+                      if not chunk:
+                          break
+                      chunks.append(chunk)
+                  return b"".join(chunks)
+              finally:
+                  os.close(fd)
+
+          def sha256(path):
+              fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+              try:
+                  if not stat.S_ISREG(os.fstat(fd).st_mode):
+                      raise SystemExit(f"Not a regular file: {path}")
+                  digest = hashlib.sha256()
+                  while True:
+                      chunk = os.read(fd, 1024 * 1024)
+                      if not chunk:
+                          break
+                      digest.update(chunk)
+                  return digest.hexdigest()
+              finally:
+                  os.close(fd)
+
+          try:
+              checksum_text = read_bytes(dist / checksum_name).decode("utf-8")
+          except UnicodeDecodeError as exc:
+              raise SystemExit("SHA256SUMS.txt is not valid UTF-8") from exc
+          pattern = re.compile(r"^([0-9a-fA-F]{64})[ \t]+\*?([A-Za-z0-9][A-Za-z0-9._+-]*)$")
+          found = {}
+          for line_number, line in enumerate(checksum_text.splitlines(), 1):
+              if not line.strip():
+                  continue
+              match = pattern.fullmatch(line)
+              if not match:
+                  raise SystemExit(f"Malformed checksum line {line_number}")
+              digest, name = match.groups()
+              if name not in expected or name in found:
+                  raise SystemExit(f"Unexpected or duplicate checksum asset: {name}")
+              found[name] = digest.lower()
+          if set(found) != expected:
+              raise SystemExit(f"Checksum entries expected {sorted(expected)}, found {sorted(found)}")
+          for name in sorted(expected):
+              if sha256(dist / name) != found[name]:
+                  raise SystemExit(f"Checksum mismatch: {name}")
+          print(f"OK checksums: {len(expected)} assets verified with no-follow reads")
+          PY
+
+      - name: Create / update draft GitHub Release
         uses: softprops/action-gh-release@v3
         with:
-          name: EPHEMORA TRACE ${{ github.ref_name }}
-          draft: false
-          # v0.1.0 → stable release; v0.1.0-beta.1 → pre-release
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          name: TRACE by Ephemora ${{ github.ref_name }}
+          draft: true
+          # The validated tag guard emits this output. Only a prerelease
+          # hyphen before build metadata maps to beta/prerelease; PRODUCT is
+          # currently explicitly beta; stable UI requires a product decision.
+          prerelease: ${{ steps.release-metadata.outputs.prerelease }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           body: |
-            **Download:** pick the file for your platform below, or use the ready-made download page in `website/download.html` (its `latest/download` links always point at the newest release).
+            **Download:** pick the file for your platform below. Prereleases use tag-specific download URLs; stable releases use `releases/latest`.
 
-            **macOS, unsigned build:** the app is not signed with an Apple Developer certificate in this configuration — on first launch, right-click `EPHEMORA TRACE.app` → **Open** (once), or allow it under *System Settings → Privacy & Security*.
+            **macOS:** the release workflow is configured to require codesign, app/DMG notarization, stapling and Gatekeeper checks. Workflow artifacts are maintainer evidence, not a substitute for checking the downloaded bundle. Only unsigned local builds may need Gatekeeper approval.
 
-            **Verify your download:** `SHA256SUMS.txt` contains the SHA-256 checksum of every asset (e.g. `shasum -a 256 -c SHA256SUMS.txt` on macOS/Linux).
+            **Verify your download:** `SHA256SUMS.txt` contains the SHA-256 checksum of every asset (for example `shasum -a 256 -c SHA256SUMS.txt` on macOS/Linux). On Windows PowerShell, use `Get-FileHash <asset> -Algorithm SHA256` and compare the value with the checksum file.
           files: |
-            dist/EPHEMORA-TRACE_*
+            dist/${{ steps.release-assets.outputs.macos_aarch64 }}
+            dist/${{ steps.release-assets.outputs.macos_x64 }}
+            dist/${{ steps.release-assets.outputs.windows_msi }}
+            dist/${{ steps.release-assets.outputs.windows_nsis }}
+            dist/${{ steps.release-assets.outputs.linux_appimage }}
+            dist/${{ steps.release-assets.outputs.linux_deb }}
             dist/SHA256SUMS.txt
+
+  # The release environment must be configured with required reviewers.
+  # Tag pushes only create/update a draft; publishing requires dispatch go=yes.
+  publish:
+    name: Publish approved release (Go required)
+    if: github.event_name == 'workflow_dispatch' && inputs.go == 'yes'
+    needs: [release]
+    runs-on: ubuntu-22.04
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Publish draft after explicit Go decision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: gh release edit "$RELEASE_TAG" --draft=false

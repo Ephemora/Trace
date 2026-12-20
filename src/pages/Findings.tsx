@@ -5,9 +5,9 @@ import { epssMissing, findingsCountBases, hasFixAvailable, sortFindings, suggest
 import type { Finding } from "../lib/types";
 import { cls, ecosystemLabel, pct, PRIORITY_LABEL, priorityLabel, relativeTime, trunc } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import { Link, navigate, useQueryState } from "../lib/router";
+import { Link, navigate, useQueryState, withReturn } from "../lib/router";
 import { useAsync, useStore } from "../lib/store";
-import { Button, Chip, EcoChip, Empty, ErrorState, KevTag, Modal, PageHead, Score, Segmented, SeverityBadge, Skeleton, StatusPill } from "../components/ui";
+import { Banner, Button, Chip, EcoChip, Empty, ErrorState, KevTag, Modal, PageHead, Score, Segmented, SeverityBadge, Skeleton, StatusPill } from "../components/ui";
 
 /** Header button of a sortable column (P2.12) — visually a table header, focusable button. */
 const TH_SORT_BTN: React.CSSProperties = { background: "none", border: 0, padding: 0, font: "inherit", color: "inherit", cursor: "pointer", textAlign: "inherit" };
@@ -31,7 +31,7 @@ export function FindingsPage() {
   const { t } = useI18n();
   const [q, setQ] = useQueryState();
   const { status: engineStatus, exposure } = useStore();
-  const { data: projects } = useAsync(() => api.projects(), []);
+  const { data: projects, error: projectsError } = useAsync(() => api.projects(), []);
   const status = q.status ?? "open,in_progress";
   const severity = q.severity ?? "";
   const project = q.project ?? "";
@@ -98,6 +98,7 @@ export function FindingsPage() {
         <Button icon={<ShieldCheck />} variant={awaitingCount > 0 ? "primary" : undefined} onClick={() => setQ({ status: "resolved", severity: undefined, project: undefined, kev: undefined, fix: undefined })} title={bases ? t("find.basesTotalLine", bases) : undefined}>{t("find.awaiting")}{awaitingCount > 0 ? ` (${awaitingCount})` : ""}</Button>
       </>} />
 
+      {projectsError ? <Banner tone="err">{projectsError}</Banner> : null}
       <div className="row gap-8 wrap" style={{ marginBottom: 10 }}>
         <Segmented value={status} onChange={(v) => setQ({ status: v, severity: undefined, project: undefined, kev: undefined, fix: undefined, unassigned: undefined, priority: undefined })} options={[
           { value: "open,in_progress", label: t("st.open") }, { value: "resolved", label: t("find.awaiting") }, { value: "verified", label: t("st.verified") }, { value: "ignored", label: t("st.ignored") }, { value: "all", label: t("find.segAll") },
@@ -127,7 +128,7 @@ export function FindingsPage() {
         </div>
       ) : null}
 
-      {error && !data ? <ErrorState message={error} onRetry={reload} /> : loading && !data ? (
+      {error ? <ErrorState message={error} onRetry={reload} /> : loading && !data ? (
         <div className="paper">{[0, 1, 2, 3].map((i) => <div key={i} style={{ padding: 14 }}><Skeleton h={15} w="55%" /><div style={{ height: 6 }} /><Skeleton h={12} w="35%" /></div>)}</div>
       ) : filtered.length === 0 && scanActiveForProject ? (
         <div className="paper">
@@ -167,11 +168,11 @@ export function FindingsPage() {
             </thead>
             <tbody>
               {filtered.map((f) => (
-                <tr key={f.id} className="click" tabIndex={0} aria-label={t("find.selectOne", { id: f.cve_id ?? f.vuln_id })} onClick={() => navigate(`/findings/${f.id}`)} onKeyDown={(e) => { if (e.key === "Enter") navigate(`/findings/${f.id}`); }}>
+                <tr key={f.id}>
                   <td onClick={(e) => e.stopPropagation()} style={{ padding: 0 }}><label style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 24, height: 24, cursor: "pointer" }}><input type="checkbox" aria-label={t("find.selectOne", { id: f.cve_id ?? f.vuln_id })} checked={sel.has(f.id)} onChange={() => toggle(f.id)} style={{ width: 16, height: 16, accentColor: "var(--ink)", margin: 0 }} /></label></td>
                   <td><SeverityBadge severity={f.severity} short /></td>
                   <td>
-                    <div className="t-title">{f.cve_id ?? f.vuln_id}{f.kev ? <span style={{ marginLeft: 6 }}><KevTag /></span> : null}</div>
+                    <div className="t-title"><Link to={withReturn(`/findings/${f.id}`, q)} className="row-link" onClick={(e) => e.stopPropagation()}>{f.cve_id ?? f.vuln_id}</Link>{f.kev ? <span style={{ marginLeft: 6 }}><KevTag /></span> : null}</div>
                     <div className="t-sub clamp-2" style={{ maxWidth: 420 }}>{trunc(f.cve_title ?? "", 110)}</div>
                   </td>
                   <td><div className="mono" style={{ fontSize: 12.5 }}>{trunc(f.component_name, 22)} <span className="muted">{f.component_version ?? ""}</span></div><div className="t-sub">{trunc(f.project_name, 22)} · {ecosystemLabel(f.ecosystem)}</div></td>
@@ -202,7 +203,7 @@ export function FindingsPage() {
 
       {/* Consistent with the finding page: the modal toasts “Task … created”, the app opens the
           new task so the user sees which findings were linked (the selection was consumed anyway). */}
-      {taskOpen ? <CreateTaskModal findingIds={Array.from(sel)} onClose={() => setTaskOpen(false)} onCreated={(tid) => { setTaskOpen(false); setSel(new Set()); navigate(`/remediation/tasks/${tid}`); }} /> : null}
+      {taskOpen ? <CreateTaskModal findingIds={Array.from(sel)} onClose={() => setTaskOpen(false)} onCreated={(tid) => { setTaskOpen(false); setSel(new Set()); navigate(withReturn(`/remediation/tasks/${tid}`, q)); }} /> : null}
     </div>
   );
 }

@@ -1,7 +1,7 @@
 /**
  * Pure-logic tests for the Welle-6 UI-2 helpers that live in page components
  * (Assets.tsx / Finding.tsx). Assets.tsx cannot be imported in vitest's node
- * environment because GraphView pulls in sigma/WebGL — the mock below removes
+ * environment because GraphView pulls in WebGL — the mock below removes
  * exactly that import; everything else loads for real.
  */
 import { describe, expect, it, vi } from "vitest";

@@ -10,17 +10,131 @@
  */
 import type { Graph, GraphNode, Severity } from "../types";
 
+export type AdvisoryAmbiguity = "score" | "kev" | "fix" | "fixAvailable";
+
 export interface AdvisoryRef {
   /** Canonical advisory id (CVE preferred — engine-side alias resolution). */
   id: string;
   severity: Severity;
+  /** Null when the score is unknown or findings disagree. */
   score: number | null;
-  kev: boolean;
-  fixAvailable: boolean;
+  /** Null when KEV is unknown or findings disagree; false is a known negative. */
+  kev: boolean | null;
+  /** True only for an applicable, non-* fix; null means unknown/conflicting. */
+  fixAvailable: boolean | null;
+  /** An unambiguous applicable fix target, or null when unknown/multiple. */
   fix: string | null;
   /** First finding carrying this advisory on this component — for navigation. */
   findingId: string | null;
   status: string | null;
+  /** Fields that could not be reduced to one authoritative value. */
+  ambiguous?: AdvisoryAmbiguity[];
+  /** Known values retained when a conflict prevents a scalar score/KEV value. */
+  scoreValues?: number[];
+  kevValues?: boolean[];
+  /** Known non-* fix targets when the scalar fix is ambiguous. */
+  fixVersions?: string[];
+}
+
+/** One finding's contribution to a component/CVE overlay entry. */
+interface AdvisoryDraft {
+  id: string;
+  severity: Severity;
+  score: number | null;
+  kev: boolean | null;
+  fix: string | null;
+  fixAvailable: boolean | null;
+  fixVersions: string[];
+  fixData: boolean;
+  fixAmbiguous: boolean;
+  findingId: string | null;
+  status: string | null;
+}
+
+interface FixDraft {
+  present: boolean;
+  fix: string | null;
+  fixAvailable: boolean | null;
+  fixVersions: string[];
+  ambiguous: boolean;
+}
+
+function finiteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function booleanValue(value: unknown): boolean | null {
+  return typeof value === "boolean" ? value : null;
+}
+
+/**
+ * Version-like values are sufficient for graph display/filtering, but free
+ * text, ranges, placeholders and shell syntax are never considered fixes.
+ * Short numeric versions such as `1.1` remain valid for existing lockfiles.
+ */
+function usableVersion(value: unknown): string | null {
+  if (typeof value !== "string" || value !== value.trim() || !value || value === "*") return null;
+  return /^v?\d+(?:\.\d+)*(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(value)
+    ? value
+    : null;
+}
+
+function uniqueValues<T>(values: T[]): T[] {
+  return Array.from(new Set(values));
+}
+
+/** Read one legacy or current fix payload without trusting `fix.is_some()`. */
+function readFixSource(source: Record<string, unknown>): FixDraft {
+  const has = (key: string) => Object.prototype.hasOwnProperty.call(source, key);
+  const hasFix = has("fix") && source.fix !== null && source.fix !== undefined;
+  const hasVersions = has("fix_versions") && source.fix_versions !== null && source.fix_versions !== undefined;
+  const hasAvailable = has("fix_available") && source.fix_available !== null && source.fix_available !== undefined;
+  const present = hasFix || hasVersions || hasAvailable;
+  if (!present) return { present: false, fix: null, fixAvailable: null, fixVersions: [], ambiguous: false };
+
+  let rawVersions: unknown[] = [];
+  let target: string | null = null;
+  let available = booleanValue(source.fix_available);
+  let ambiguous = false;
+
+  if (hasVersions) {
+    if (Array.isArray(source.fix_versions)) rawVersions = source.fix_versions;
+    else ambiguous = true;
+  }
+  if (hasFix) {
+    if (typeof source.fix === "string") {
+      target = usableVersion(source.fix);
+      if (source.fix.trim() && source.fix !== "*" && !target) ambiguous = true;
+      if (!hasVersions) rawVersions = [source.fix];
+    } else {
+      ambiguous = true;
+    }
+  }
+  if (hasAvailable && typeof source.fix_available !== "boolean") ambiguous = true;
+
+  const validVersions = uniqueValues(rawVersions.map(usableVersion).filter((v): v is string => v !== null));
+  const invalid = rawVersions.some((v) => v !== null && v !== "*" && (typeof v !== "string" || usableVersion(v) === null));
+  if (invalid) {
+    ambiguous = true;
+    target = null;
+    available = null;
+  }
+  if (target && available === false) {
+    ambiguous = true;
+    available = null;
+  }
+  if (!target && available === true) {
+    if (validVersions.length === 1) target = validVersions[0];
+    else {
+      ambiguous = true;
+      available = null;
+    }
+  }
+  if (target && available === null && !hasAvailable) available = true;
+  if (!target && validVersions.length > 0 && available === null) ambiguous = true;
+  if (!target && validVersions.length === 0 && available === null && !ambiguous) available = false;
+
+  return { present: true, fix: target, fixAvailable: available, fixVersions: validVersions, ambiguous };
 }
 
 export interface ComponentNode {
@@ -82,20 +196,55 @@ export function worstSeverity(a: Severity | null, b: Severity | null): Severity 
   return severityRank(a) >= severityRank(b) ? a : b;
 }
 
-/** Merge the per-edge advisory info into a component's overlay list. */
-function pushAdvisory(list: AdvisoryRef[], next: AdvisoryRef) {
-  const existing = list.find((a) => a.id === next.id);
-  if (!existing) {
-    list.push(next);
-    return;
+/** Reduce all findings for one component/CVE pair without inventing authority. */
+function finalizeAdvisory(observations: AdvisoryDraft[]): AdvisoryRef {
+  const first = observations[0];
+  const severity = observations.reduce<Severity>((worst, item) => worstSeverity(worst, item.severity) ?? "unknown", "unknown");
+  const scores = uniqueValues(observations.map((item) => item.score).filter((value): value is number => value !== null));
+  const score = observations.every((item) => item.score !== null) && scores.length === 1 ? scores[0] : null;
+  const kevs = uniqueValues(observations.map((item) => item.kev).filter((value): value is boolean => value !== null));
+  const kev = observations.every((item) => item.kev !== null) && kevs.length === 1 ? kevs[0] : null;
+  const availableValues = uniqueValues(observations.map((item) => item.fixAvailable).filter((value): value is boolean => value !== null));
+  const allFixData = observations.every((item) => item.fixData);
+  const targets = uniqueValues(observations.map((item) => item.fix).filter((value): value is string => value !== null));
+  const fixTargetConflict = targets.length > 1
+    || observations.some((item) => item.fixAmbiguous || (item.fixAvailable === true && item.fix === null));
+  const fixAvailable = allFixData && !fixTargetConflict && observations.every((item) => item.fixAvailable !== null) && availableValues.length === 1
+    ? availableValues[0]
+    : null;
+  const allTargets = observations.every((item) => item.fixData && item.fix !== null && !item.fixAmbiguous);
+  const fix = allTargets && targets.length === 1 ? targets[0] : null;
+  const fixVersions = uniqueValues(observations.flatMap((item) => item.fixVersions));
+  const ambiguous: AdvisoryAmbiguity[] = [];
+  if (score === null && (scores.length > 1 || observations.some((item) => item.score === null))) ambiguous.push("score");
+  if (kev === null && (kevs.length > 1 || observations.some((item) => item.kev === null))) ambiguous.push("kev");
+  if (fixAvailable === null && observations.some((item) => !item.fixData || item.fixAvailable !== null || item.fixAmbiguous)) ambiguous.push("fixAvailable");
+  if (fix === null && (targets.length > 1 || observations.some((item) => item.fixAmbiguous) || fixAvailable === true)) ambiguous.push("fix");
+
+  return {
+    id: first.id,
+    severity,
+    score,
+    kev,
+    fixAvailable,
+    fix,
+    findingId: observations.find((item) => item.findingId !== null)?.findingId ?? null,
+    status: observations.find((item) => item.status !== null)?.status ?? null,
+    ...(ambiguous.length ? { ambiguous } : {}),
+    ...(scores.length ? { scoreValues: scores } : {}),
+    ...(kevs.length ? { kevValues: kevs } : {}),
+    ...(fixVersions.length ? { fixVersions } : {}),
+  };
+}
+
+function finalizeAdvisories(drafts: AdvisoryDraft[]): AdvisoryRef[] {
+  const grouped = new Map<string, AdvisoryDraft[]>();
+  for (const draft of drafts) {
+    const group = grouped.get(draft.id) ?? [];
+    group.push(draft);
+    grouped.set(draft.id, group);
   }
-  // Same canonical id twice (e.g. two engines): keep the strongest record.
-  if (severityRank(next.severity) > severityRank(existing.severity)) existing.severity = next.severity;
-  if (next.score != null && (existing.score == null || next.score > existing.score)) existing.score = next.score;
-  existing.kev = existing.kev || next.kev;
-  existing.fixAvailable = existing.fixAvailable || next.fixAvailable;
-  if (!existing.fix && next.fix) existing.fix = next.fix;
-  if (!existing.findingId && next.findingId) existing.findingId = next.findingId;
+  return Array.from(grouped.values()).map(finalizeAdvisory);
 }
 
 export function buildGraphModel(api: Graph): GraphModel {
@@ -143,6 +292,11 @@ export function buildGraphModel(api: Graph): GraphModel {
   };
 
   const edges: ModelEdge[] = [];
+  const cveEdgeCounts = new Map<string, number>();
+  for (const e of api.edges) {
+    if (e.kind === "vulnerability") cveEdgeCounts.set(e.target, (cveEdgeCounts.get(e.target) ?? 0) + 1);
+  }
+  const advisoryDrafts = new Map<string, AdvisoryDraft[]>();
   let totalAdvisories = 0;
   for (const e of api.edges) {
     if (e.kind === "vulnerability") {
@@ -151,17 +305,29 @@ export function buildGraphModel(api: Graph): GraphModel {
       if (!comp || !cve) continue;
       const d = (e.data ?? {}) as Record<string, unknown>;
       const raw = String(cve.data.vuln_id ?? cve.data.label ?? cve.id);
-      const fix = (cve.data.fix as string) ?? ((d.fix as string) ?? null);
-      pushAdvisory(comp.advisories, {
+      // A shared node's scalar values are not finding-specific. Only a
+      // single-edge legacy graph may use them as a fallback.
+      const allowNodeFallback = (cveEdgeCounts.get(cve.id) ?? 0) === 1;
+      let fixDraft = readFixSource(d);
+      if (!fixDraft.present && allowNodeFallback) fixDraft = readFixSource(cve.data as Record<string, unknown>);
+      const score = finiteNumber(d.score) ?? (allowNodeFallback ? finiteNumber(cve.data.score) : null);
+      const kev = booleanValue(d.kev) ?? (allowNodeFallback ? booleanValue(cve.data.kev) : null);
+      const draft: AdvisoryDraft = {
         id: raw,
-        severity: ((d.severity as Severity) ?? (cve.data.severity as Severity) ?? "unknown"),
-        score: (d.score as number) ?? (cve.data.score as number) ?? null,
-        kev: Boolean(d.kev ?? cve.data.kev),
-        fixAvailable: Boolean(cve.data.fix_available ?? fix),
-        fix: fix && fix !== "*" ? fix : null,
+        severity: ((d.severity as Severity) ?? (allowNodeFallback ? cve.data.severity as Severity : undefined) ?? "unknown"),
+        score,
+        kev,
+        fix: fixDraft.fix,
+        fixAvailable: fixDraft.fixAvailable,
+        fixVersions: fixDraft.fixVersions,
+        fixData: fixDraft.present,
+        fixAmbiguous: fixDraft.ambiguous,
         findingId: (d.finding_id as string) ?? null,
         status: (d.status as string) ?? null,
-      });
+      };
+      const drafts = advisoryDrafts.get(comp.id) ?? [];
+      drafts.push(draft);
+      advisoryDrafts.set(comp.id, drafts);
       continue;
     }
     if (e.kind === "dependency") {
@@ -178,6 +344,7 @@ export function buildGraphModel(api: Graph): GraphModel {
 
   // Finalize aggregates + dependency degree.
   for (const c of components) {
+    c.advisories = finalizeAdvisories(advisoryDrafts.get(c.id) ?? []);
     c.vulnCount = c.advisories.length;
     c.kevCount = c.advisories.filter((a) => a.kev).length;
     c.maxScore = c.advisories.reduce<number | null>((acc, a) => (a.score != null && (acc == null || a.score > acc) ? a.score : acc), null);

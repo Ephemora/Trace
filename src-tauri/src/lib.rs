@@ -2,20 +2,27 @@
 //! The Rust background engine (feed sync, scheduled scans, notifications) runs
 //! here in the tray app; the webview is a pure client of the local engine.
 
-use ephemora_core::api::{self, AppState};
+use ephemora_core::api::AppState;
 use ephemora_core::db::Db;
 use ephemora_core::engine::Engine;
 use ephemora_core::engine::Status;
 use ephemora_core::scanners;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Arc;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_notification::NotificationExt as _;
+
+mod api_startup;
+mod desktop_io;
+mod notifications;
+#[cfg(debug_assertions)]
+mod native_e2e;
+
 // tauri-plugin-opener is initialized below for the webview's JS `open_url`
 // command, which enforces the plugin scope. No Rust code calls the unchecked
 // `Opener` methods (`OpenerExt` is deliberately not imported) — see audit M-04.
@@ -23,7 +30,7 @@ use tauri_plugin_notification::NotificationExt as _;
 struct Shell {
     db: Arc<Db>,
     engine: Engine,
-    port: u16,
+    port: AtomicU16,
     /// Per-process API session token (also injected into the webview).
     token: std::sync::Mutex<String>,
     /// last native notification id we showed, to avoid showing the same twice
@@ -33,30 +40,40 @@ struct Shell {
     /// UI language the current tray menu was built for ("en"/"de"/"ja")
     last_tray_lang: std::sync::Mutex<String>,
     tray_menu: std::sync::Mutex<Option<Menu<tauri::Wry>>>,
+    /// Owned API server handle and its terminal event receiver.
+    api_server: std::sync::Mutex<Option<api_startup::StartedApi>>,
+    /// Prevents overlapping notification dispatches after a timeout.
+    notification_busy: AtomicBool,
     quitting: AtomicBool,
+}
+
+fn shutdown_api(shell: &Shell) {
+    match shell.api_server.lock() {
+        Ok(mut guard) => {
+            if let Some(started) = guard.take() {
+                started.server.abort();
+                // Dropping the receiver and aborting the server wake the
+                // supervisor; `quitting` makes that wake-up a no-op.
+            }
+        }
+        Err(_) => eprintln!("API server handle lock is poisoned"),
+    }
+}
+
+fn request_quit(app: &AppHandle, code: i32) {
+    if let Some(shell) = app.try_state::<Arc<Shell>>() {
+        shell.quitting.store(true, Ordering::SeqCst);
+        shutdown_api(&shell);
+    }
+    app.exit(code);
 }
 
 const TRAY_NORMAL_ID: &str = "normal";
 const TRAY_NEW_ID: &str = "new";
 const TRAY_CRIT_ID: &str = "critical";
 
-fn data_dir() -> PathBuf {
-    if let Ok(d) = std::env::var("EPHEMORA_DATA_DIR") {
-        if !d.is_empty() {
-            return PathBuf::from(d);
-        }
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    let base = PathBuf::from(home).join(".ephemora-trace");
-    let _ = std::fs::create_dir_all(&base);
-    base
-}
-
-fn load_db(dir: &PathBuf) -> Result<Db, String> {
-    let path = dir.join("trace.db");
-    let db = Db::open(&path).map_err(|e| format!("Cannot open database: {e:#}"))?;
-    let _ = db.set_setting("data_dir", &json!(dir.to_string_lossy().to_string()));
-    Ok(db)
+fn load_db(path: &Path) -> Result<Db, String> {
+    Db::open(path).map_err(|e| format!("Cannot open database: {e:#}"))
 }
 
 /// Try to read the status persisted by another running engine instance
@@ -277,10 +294,7 @@ fn build_tray(app: &AppHandle, shell: &Shell) -> tauri::Result<()> {
                     shell_clone.engine.refresh_status();
                     let _ = app.emit("ephemora://event", "status");
                 }
-                "quit" => {
-                    APP_QUITTING.store(true, Ordering::SeqCst);
-                    app.exit(0);
-                }
+                "quit" => request_quit(app, 0),
                 _ => {}
             }
         })
@@ -342,14 +356,20 @@ fn shell_background_get(db_state: State<'_, Arc<Shell>>) -> Value {
 #[tauri::command]
 fn shell_keep_running_set(db_state: State<'_, Arc<Shell>>, enabled: bool) -> Result<Value, String> {
     let db = &db_state.db;
-    let _ = db.set_setting("keep_running_on_close", &json!(enabled));
+    db.set_setting("keep_running_on_close", &json!(enabled)).map_err(|e| e.to_string())?;
     db_state.engine.refresh_status();
     Ok(json!({"keep_running_on_close": enabled}))
 }
 
 #[tauri::command]
-async fn shell_notify_test(app: AppHandle) -> Result<(), String> {
-    app.notification().builder().title("EPHEMORA TRACE").body("Native notifications are working. You will only hear from me when it matters.").show().map_err(|e| e.to_string())
+async fn shell_notify_test(app: AppHandle, db_state: State<'_, Arc<Shell>>) -> Result<(), String> {
+    let lang = db_state.db.get_setting("ui_lang").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "en".into());
+    let body = match lang.as_str() {
+        "de" => "Native Benachrichtigungen funktionieren. Du hörst nur dann von mir, wenn es wichtig ist.",
+        "ja" => "ネイティブ通知は正常に動作しています。重要なときだけお知らせします。",
+        _ => "Native notifications are working. You will only hear from me when it matters.",
+    };
+    app.notification().builder().title("EPHEMORA TRACE").body(body).show().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -370,49 +390,91 @@ fn shell_window(app: AppHandle, action: String) -> Result<(), String> {
 fn shell_meta(state: State<'_, Arc<Shell>>) -> Value {
     json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "data_dir": state.db.get_setting("data_dir"),
+        "data_dir": ephemora_core::paths::data_dir().to_string_lossy().to_string(),
+        "db_path": state.db.path().to_string_lossy().to_string(),
     })
 }
 
 /// Re-render the tray from whatever engine owns the database (this process or
-/// an external background service) and forward new notifications to the OS.
+/// an external background service) and forward pending notifications through
+/// the durable, transactional native dispatcher.
 async fn status_task(app: AppHandle, shell: Arc<Shell>) {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
     loop {
         interval.tick().await;
         let st = shell.engine.refresh_status();
         apply_tray(&app, &shell, &st);
-        // native notifications for items we have not shown yet
-        let max_id = {
-            let c = shell.db.lock();
-            c.query_row("SELECT IFNULL(MAX(id), 0) FROM notifications WHERE read_at IS NULL", [], |r| r.get::<_, i64>(0)).unwrap_or(0)
-        };
-        let mut last = shell.last_notified_id.lock().unwrap();
-        if max_id > *last {
-            let unread = ephemora_core::feed::list_notifications(&shell.db, true, 5).unwrap_or_default();
-            for n in unread.iter().rev() {
-                if n.id > *last {
-                    let title = if n.kind == "asset_critical" { format!("O! {}", n.title) } else { n.title.clone() };
-                    let _ = app.notification().builder().title(&title).body(&n.body).show();
-                }
-            }
-            let _ = &mut *last;
-            if *last == 0 { *last = max_id; } else { *last = max_id; }
-            // on first start of a fresh install show nothing for history
+        if let Err(error) = notifications::dispatch(&shell.db, &shell.last_notified_id, |title, body| {
+            app.notification()
+                .builder()
+                .title(title)
+                .body(body)
+                .show()
+                .map_err(|error| error.to_string())
+        }) {
+            // Keep polling: a transient DB or OS error must not permanently
+            // disable notifications.  The dispatcher has not advanced the
+            // failed item, so the next pass retries it.
+            eprintln!("Native notification error: {error}");
+            let _ = app.emit("ephemora://notification-error", json!({"error": error}));
         }
         let _ = app.emit("ephemora://status", &st);
     }
 }
 
+/// Observe the terminal event of the API server for the entire time the Shell
+/// exists. The server handle remains in `Shell`; only the receiver is moved to
+/// this supervisor. A crash after readiness therefore cannot become a silent
+/// dead API, and normal Shell shutdown does not trigger a crash exit.
+async fn monitor_api_server(app: AppHandle, shell: Arc<Shell>) {
+    let error_rx = {
+        let mut guard = match shell.api_server.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                eprintln!("API server handle lock is poisoned");
+                return;
+            }
+        };
+        guard.as_mut().and_then(|started| started.error_rx.take())
+    };
+    let Some(error_rx) = error_rx else { return };
+
+    // std::mpsc::Receiver is blocking; keep that wait off the async worker.
+    let received = tauri::async_runtime::spawn_blocking(move || error_rx.recv()).await;
+    if shell.quitting.load(Ordering::SeqCst) {
+        return;
+    }
+    let error = match received {
+        Ok(Ok(error)) => error,
+        Ok(Err(_)) => "desktop API server task stopped without an error".to_string(),
+        Err(error) => format!("desktop API server monitor failed: {error}"),
+    };
+    if shell.quitting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    eprintln!("{error}");
+    let _ = app.emit("ephemora://api-error", json!({"error": error}));
+    // Controlled exit is intentional: it avoids leaving a dead API behind and
+    // avoids introducing an untested restart/port-rebind state machine here.
+    request_quit(&app, 1);
+}
+
 pub fn run() {
-    let dir = data_dir();
-    let db = match load_db(&dir) {
+    let db_path = ephemora_core::paths::configured_db_path();
+    let db = match load_db(&db_path) {
         Ok(d) => Arc::new(d),
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(1);
         }
     };
+    #[cfg(debug_assertions)]
+    if native_e2e::enabled() {
+        if let Err(error) = native_e2e::prepare(&db) {
+            eprintln!("Native E2E database setup failed: {error}");
+            std::process::exit(2);
+        }
+    }
     let engine = match Engine::new(db.clone()) {
         Ok(e) => e,
         Err(e) => {
@@ -424,7 +486,29 @@ pub fn run() {
     if db.get_setting("installed_at").is_none() {
         let _ = db.set_setting("installed_at", &json!(ephemora_core::db::now()));
     }
-    let shell = Arc::new(Shell { db: db.clone(), engine: engine.clone(), port: 0, token: std::sync::Mutex::new(String::new()), last_notified_id: std::sync::Mutex::new(0), last_tray: std::sync::Mutex::new(String::new()), last_tray_lang: std::sync::Mutex::new(String::new()), tray_menu: std::sync::Mutex::new(None), quitting: AtomicBool::new(false) });
+    let initial_notification_high_water = match notifications::initialize(&db) {
+        Ok(initial) => initial,
+        Err(error) => {
+            eprintln!("Notification cursor initialization failed: {error}");
+            std::process::exit(1);
+        }
+    };
+    let shell = Arc::new(Shell {
+        db: db.clone(),
+        engine: engine.clone(),
+        port: AtomicU16::new(0),
+        token: std::sync::Mutex::new(String::new()),
+        last_notified_id: std::sync::Mutex::new(initial_notification_high_water),
+        last_tray: std::sync::Mutex::new(String::new()),
+        last_tray_lang: std::sync::Mutex::new(String::new()),
+        tray_menu: std::sync::Mutex::new(None),
+        api_server: std::sync::Mutex::new(None),
+        notification_busy: AtomicBool::new(false),
+        quitting: AtomicBool::new(false),
+    });
+    let context = tauri::generate_context!();
+    #[cfg(debug_assertions)]
+    let context = native_e2e::configure_context(context);
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -441,34 +525,52 @@ pub fn run() {
                     .map(|s| s.db.setting_bool("keep_running_on_close", true))
                     .unwrap_or(true);
                 if !keep_running {
-                    APP_QUITTING.store(true, Ordering::SeqCst);
-                    window.app_handle().exit(0);
+                    request_quit(window.app_handle(), 0);
                     return;
                 }
-                if !APP_QUITTING.load(Ordering::SeqCst) {
+                let quitting = window
+                    .app_handle()
+                    .try_state::<Arc<Shell>>()
+                    .map(|shell| shell.quitting.load(Ordering::SeqCst))
+                    .unwrap_or(false);
+                if !quitting {
                     api.prevent_close();
                     let _ = window.hide();
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![shell_tools, shell_platform, shell_notify_test, shell_window, shell_meta, shell_background_get, shell_keep_running_set])
+        .invoke_handler(tauri::generate_handler![shell_tools, shell_platform, shell_notify_test, shell_window, shell_meta, shell_background_get, shell_keep_running_set, desktop_io::shell_save_file, desktop_io::shell_preview_file])
         .setup(move |app| {
             let handle = app.handle().clone();
-            // pick a free port on loopback for the local API
-            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-            let port = listener.local_addr()?.port();
-            drop(listener);
             // Per-process session token: the webview gets it through the injected
             // initialization script; no other page can read or use the API.
             let token = ephemora_core::db::new_id().replace('-', "");
-            *shell.token.lock().unwrap() = token.clone();
+            #[cfg(debug_assertions)]
+            let token = native_e2e::startup_token(token);
             let state = AppState { db: db.clone(), engine: Some(engine.clone()), token: Some(token.clone()) };
-            let addr = format!("127.0.0.1:{port}");
-            tauri::async_runtime::spawn(async move {
-                if let Err(e) = api::serve(&addr, state).await {
-                    eprintln!("API server error: {e:#}");
+            // Do not create the main window until the core API has passed an
+            // authenticated readiness check.  Startup errors are returned from
+            // setup instead of being reduced to a log line and a dead address.
+            let started = match api_startup::start(handle.clone(), state, token.clone()) {
+                Ok(started) => started,
+                Err(error) => {
+                    let _ = handle.emit("ephemora://api-error", json!({"error": error.clone()}));
+                    #[cfg(debug_assertions)]
+                    if native_e2e::handle_startup_error(handle.clone(), error.clone()) {
+                        return Ok(());
+                    }
+                    return Err(std::io::Error::new(std::io::ErrorKind::Other, error).into());
                 }
-            });
+            };
+            let port = started.port;
+            *shell
+                .api_server
+                .lock()
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "API server handle lock is poisoned"))? = Some(started);
+            shell.port.store(port, Ordering::SeqCst);
+            *shell.token.lock().map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::Other, "API token lock is poisoned")
+            })? = token.clone();
             build_tray(&handle, &shell)?;
             // Engine::run_loop spawns the background task, so it needs to be called
             // inside the Tokio runtime context (the setup hook itself is synchronous).
@@ -494,15 +596,35 @@ pub fn run() {
                 wb = wb.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
             }
             let main_win = wb.build()?;
-            let _ = main_win.show();
-            let _ = shell.port;
+            main_win.show()?;
+            let api_monitor_app = handle.clone();
+            let api_monitor_shell = shell.clone();
+            tauri::async_runtime::spawn(async move {
+                monitor_api_server(api_monitor_app, api_monitor_shell).await;
+            });
+            #[cfg(debug_assertions)]
+            native_e2e::schedule(handle.clone(), shell.clone());
             Ok(())
         })
-        .build(tauri::generate_context!())
-        .expect("error while building EPHEMORA TRACE");
+        .build(context);
+    let app = match app {
+        Ok(app) => app,
+        Err(error) => {
+            eprintln!("Desktop initialization failed: {error}");
+            std::process::exit(1);
+        }
+    };
     app.run(|app, event| {
-        if let RunEvent::ExitRequested { .. } | RunEvent::Exit = event {
-            let _ = app;
+        if matches!(&event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+            if let Some(shell) = app.try_state::<Arc<Shell>>() {
+                shell.quitting.store(true, Ordering::SeqCst);
+                shutdown_api(&shell);
+            }
+        }
+        if matches!(&event, RunEvent::Exit) {
+            if let Err(error) = desktop_io::cleanup_previews() {
+                eprintln!("Preview cleanup failed: {error}");
+            }
         }
         // macOS Dock icon click (or `open -a`) while the window is hidden: the
         // close button only hides the window to keep the tray alive, so "reopen"
@@ -516,4 +638,23 @@ pub fn run() {
     });
 }
 
-static APP_QUITTING: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_db_does_not_patch_data_dir_to_the_db_parent() {
+        let dir = std::env::temp_dir().join(format!(
+            "ephemora-native-db-path-{}",
+            ephemora_core::db::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = load_db(&dir.join("custom.db")).unwrap();
+        let stored_data_dir = db
+            .get_setting("data_dir")
+            .and_then(|value| value.as_str().map(str::to_string));
+        assert_ne!(stored_data_dir, Some(dir.to_string_lossy().to_string()));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -1,15 +1,15 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, ArrowLeft, ArrowRight, BadgeCheck, Check, CircleDot, ClipboardCopy, Clock, Copy, ExternalLink, FileCode2, History, ListPlus, Loader2, Pause, Play, RefreshCw, Send, ShieldCheck, SkipForward, Sparkles, Terminal, Wrench, X, XCircle } from "lucide-react";
-import { api, openExternal, type AiPrompt } from "../lib/api";
+import { api, type AiPrompt } from "../lib/api";
 import { findingIgnoreFrom, ignoreGovernanceText, justificationKey, submitProjectIgnore, toIgnoreBody, validateIgnoreInput, VEX_JUSTIFICATIONS, type IgnoreFormErrors } from "../lib/ignoreGovernance";
-import { afterScanMeasured, deriveFixState, minFixVersion } from "../lib/fixFlow";
+import { afterScanMeasured, deriveFixState, diyInstallCommand, minFixVersion } from "../lib/fixFlow";
 import { absTime, cls, dayStamp, duration, ecosystemLabel, eventLabel, priorityLabel, pct, relativeTime, shortDate, statusLabel, trunc } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import { Link, navigate } from "../lib/router";
+import { Link, navigate, returnTo, useRoute } from "../lib/router";
 import { useAsync, useStore } from "../lib/store";
-import type { AiAdvise, Explanation, Finding, FixResult, VerificationEvidence } from "../lib/types";
+import type { AiAdvise, Explanation, Finding, FixResult, SiblingFinding, VerificationEvidence } from "../lib/types";
 import { AssetTag, Banner, Button, Chip, CodeLine, Collapsible, CopyButton, EcoChip, ErrorState, KevTag, Modal, PageLoading, Score, SectionHead, Segmented, SeverityBadge, Skeleton, StatusPill } from "../components/ui";
-import { ExplainBox, FixBox, KeyDates, RiskStrip } from "../components/CveDossier";
+import { ExplainBox, FixBox, KeyDates, RiskStrip, SafeExternalLink } from "../components/CveDossier";
 import { CreateTaskModal } from "./Findings";
 
 const PRIORITIES = ["none", "low", "medium", "high", "urgent"];
@@ -70,8 +70,126 @@ export function findingJustificationFrom(detail: unknown): string | null {
   return typeof j === "string" && j.trim() ? j.trim() : null;
 }
 
+/**
+ * Graceful reader for the optional reachability / usage-signal enrichment
+ * fields. Source of truth precedence (nested first, top-level only as the
+ * documented fallback — never as an equal second source):
+ *
+ * 1. `finding.component_context.reachability` / `.usage_signal` — the
+ *    backend's current contract (core/src/models.rs `ComponentContext`).
+ * 2. Top-level fallback, consulted only when the nested value is absent,
+ *    null, blank or non-string:
+ *    - `finding.usage_signal` — ALSO shipped top-level by the current
+ *      backend's detail endpoint; it is mirrored into
+ *      `component_context.usage_signal` and both always agree
+ *      (core findings.rs: "nested and top-level usage signals must agree").
+ *    - `finding.reachability` — @deprecated legacy field of OLDER backends;
+ *      the current backend never ships it top-level.
+ *
+ * Absent, null, or non-string input yields null; the UI then marks reachability
+ * as "unknown" and shows the usage signal (if any) without inventing a
+ * reachability verdict.
+ *
+ * Presence (the scanner matched the component) and reachability (the vulnerable
+ * code path is actually exercisable) are DIFFERENT dimensions and must never
+ * be conflated: a finding is always "present" by definition; reachability is
+ * only claimed when the backend explicitly provides a verdict.
+ */
+export function findingReachabilityFrom(f: Partial<Finding>): { reachability: string | null; usageSignal: string | null } {
+  const ctx = f.component_context;
+  // 1) Source of truth: nested component_context (current backend contract)
+  const nestedR = ctx && typeof ctx.reachability === "string" && ctx.reachability.trim() ? ctx.reachability.trim() : null;
+  const nestedU = ctx && typeof ctx.usage_signal === "string" && ctx.usage_signal.trim() ? ctx.usage_signal.trim() : null;
+  // 2) Documented top-level fallback (older backends / context-less payloads)
+  const legacyR = typeof f.reachability === "string" && f.reachability.trim() ? f.reachability.trim() : null;
+  const legacyU = typeof f.usage_signal === "string" && f.usage_signal.trim() ? f.usage_signal.trim() : null;
+  return { reachability: nestedR ?? legacyR, usageSignal: nestedU ?? legacyU };
+}
+
+/**
+ * Graceful reader for the optional upgrade-constraint enrichment fields
+ * (`finding.upgrade_blocked`, `finding.remediation_constraint`,
+ * `finding.managed_by`, `finding.location`). All may be absent on older
+ * backends — the UI renders nothing in those cases. When `upgrade_blocked`
+ * is true or a constraint text is present, the fix card must show a warning
+ * and MUST NOT recommend deleting system-managed files (e.g. Apple-shipped
+ * system Ruby on macOS).
+ */
+export function findingUpgradeConstraintFrom(f: Partial<Finding>): {
+  blocked: boolean; constraint: string | null; managedBy: string | null; location: string | null;
+} {
+  const blocked = f.upgrade_blocked === true;
+  const c = typeof f.remediation_constraint === "string" && f.remediation_constraint.trim() ? f.remediation_constraint.trim() : null;
+  const m = typeof f.managed_by === "string" && f.managed_by.trim() ? f.managed_by.trim() : null;
+  const l = typeof f.location === "string" && f.location.trim() ? f.location.trim() : null;
+  return { blocked, constraint: c, managedBy: m, location: l };
+}
+
+/**
+ * Graceful reader for the optional corroboration field
+ * (`finding.corroborated_by` — other engines/sources confirming this finding).
+ * Absent or malformed input yields an empty array; the UI renders no
+ * corroboration chips in that case.
+ */
+export function findingCorroborationFrom(f: Partial<Finding>): string[] {
+  const c = f.corroborated_by;
+  return Array.isArray(c) ? c.filter((x): x is string => typeof x === "string" && !!x.trim()) : [];
+}
+
+/** Whether the finding is still open (status "open" or "in_progress"). */
+export function isFindingOpen(f: Pick<Finding, "status">): boolean {
+  return f.status === "open" || f.status === "in_progress";
+}
+
+/**
+ * Graceful reader for optional sibling OPEN findings on the same component.
+ * Reads from the single source of truth: `finding.component_context.sibling_open_findings`.
+ *
+ * The backend delivers a REDUCED projection (`SiblingFinding`: id, vuln_id,
+ * cve_id, severity, status, fix_versions — core/src/models.rs), NOT full
+ * Finding objects. Entries that do not match that contract are dropped;
+ * `cve_id` is normalized to null and `fix_versions` to a string array, so
+ * every returned item is a well-formed SiblingFinding. Absent or malformed
+ * input yields an empty array. Used for the component-context section that
+ * shows a consolidated minimum fix across all sibling findings.
+ */
+export function siblingFindingsFrom(detail: unknown): SiblingFinding[] {
+  const ctx = (detail as { finding?: { component_context?: { sibling_open_findings?: unknown } } } | null | undefined)
+    ?.finding?.component_context;
+  const s = ctx?.sibling_open_findings;
+  if (!Array.isArray(s)) return [];
+  return s.flatMap((x): SiblingFinding[] => {
+    if (!x || typeof x !== "object") return [];
+    const o = x as Record<string, unknown>;
+    // Required by the backend contract and by the sibling row rendering.
+    if (typeof o.id !== "string" || typeof o.vuln_id !== "string" || typeof o.severity !== "string" || typeof o.status !== "string") return [];
+    return [{
+      id: o.id,
+      vuln_id: o.vuln_id,
+      cve_id: typeof o.cve_id === "string" && o.cve_id ? o.cve_id : null,
+      severity: o.severity,
+      status: o.status,
+      fix_versions: Array.isArray(o.fix_versions) ? o.fix_versions.filter((v): v is string => typeof v === "string") : [],
+    }];
+  });
+}
+
+/**
+ * Graceful reader for the optional consolidated minimum fix version.
+ * Reads from the single source of truth: `finding.component_context.consolidated_min_fix`.
+ * Absent or non-string input yields null; the UI renders no consolidated-fix row.
+ */
+export function consolidatedMinFixFrom(detail: unknown): string | null {
+  const ctx = (detail as { finding?: { component_context?: { consolidated_min_fix?: unknown } } } | null | undefined)
+    ?.finding?.component_context;
+  const v = ctx?.consolidated_min_fix;
+  return typeof v === "string" && v.trim() ? v.trim() : null;
+}
+
 export function FindingPage({ id }: { id: string }) {
-  const { t } = useI18n();  const { toast, bump } = useStore();
+  const { t } = useI18n();
+  const route = useRoute();
+  const { toast, bump } = useStore();
   const { data, loading, error, reload, setData } = useAsync(() => api.finding(id), [id]);
   const [verifyState, setVerifyState] = useState<"idle" | "running" | "done" | "stuck">("idle");
   const [verifyResult, setVerifyResult] = useState<any>(null);
@@ -104,7 +222,7 @@ export function FindingPage({ id }: { id: string }) {
   useEffect(() => { if (data) setNote(data.finding.notes ?? ""); }, [data?.finding.id, data?.finding.notes]);
 
   if (loading && !data) return <PageLoading />;
-  if (error && !data) return <ErrorState message={error} onRetry={reload} />;
+  if (error) return <ErrorState message={error} onRetry={reload} />;
   if (!data) return null;
   const f = data.finding;
   // P3.25: ignore governance from GET /api/findings/{id} (Nadia-2 ships the field in
@@ -120,11 +238,24 @@ export function FindingPage({ id }: { id: string }) {
   const ev = data.evidence;
   const cve = data.cve;
   const ex = data.explanation;
+  // Optional enrichment fields — graceful when the backend does not ship them yet.
+  const reach = findingReachabilityFrom(f);
+  const upgrade = findingUpgradeConstraintFrom(f);
+  const corroboration = findingCorroborationFrom(f);
+  const siblings = siblingFindingsFrom(data);
+  const consolidatedMinFix = consolidatedMinFixFrom(data);
   const fixVer = f.fix_versions.filter((v) => v && v !== "*");
   // Smallest recorded fix version, independent of the API list's order (it is a
   // branch ladder, not a sorted array). Display-only: the fix call below lets
   // the engine compute its B9 covering target, so "… or later" stays honest.
+  // minFixVersion accepts strict SemVer only — the value is safe to interpolate
+  // into the copy-paste DIY command below (F-sec).
   const minFix = minFixVersion(f.fix_versions);
+  // F-sec: copy-paste-safe DIY command. Component name and version are always
+  // shell-quoted inside diyInstallCommand; unsafe input (non-SemVer version,
+  // unknown ecosystem, empty name) yields null → generic fallback text instead
+  // of a command. Never interpolate backend text unquoted into a command.
+  const diyCommand = minFix ? diyInstallCommand(f.ecosystem, f.component_name, minFix) : null;
   // F4: the fix card's state is derived from the record, never from local state —
   // a reload cannot forget an applied update or a confirming rescan.
   const fixState = deriveFixState(f);
@@ -232,7 +363,7 @@ export function FindingPage({ id }: { id: string }) {
 
   return (
     <div className="page narrow">
-      <div className="crumbs"><button onClick={() => navigate("/findings")}>{t("nav.findings")}</button><span>/</span><span className="mono">{f.cve_id ?? f.vuln_id}</span><span>/</span><span>{f.project_name}</span></div>
+      <div className="crumbs"><button onClick={() => navigate(returnTo("/findings", route.query))}>{t("nav.findings")}</button><span>/</span><span className="mono">{f.cve_id ?? f.vuln_id}</span><span>/</span><span>{f.project_name}</span></div>
 
       {/* Finding header */}
       <div className="row top gap-16" style={{ marginBottom: 8 }}>
@@ -245,6 +376,9 @@ export function FindingPage({ id }: { id: string }) {
             {f.epss != null ? <Chip mono outline title={t("fd.epssTitle")}>EPSS {pct(f.epss, 1)}</Chip> : null}
             <span className="mono" style={{ fontSize: 13, fontWeight: 500 }} title={f.aliases?.length ? `${t("fd.kAliases")}: ${f.aliases.join(", ")}` : undefined}>{f.cve_id ?? f.vuln_id}</span>
             {f.aliases?.length ? <span style={{ fontSize: 11.5, color: "var(--ink-3)" }}>· {f.aliases.join(", ")}</span> : null}
+            {/* Optional corroboration: other engines/sources confirming this finding.
+                Renders only when the backend provides the field. */}
+            {corroboration.length ? <Chip mono outline title={t("fd.corroboratedByTitle")}>{t("fd.corroboratedBy", { list: corroboration.join(", ") })}</Chip> : null}
           </div>
           <h1 className="dossier-title" style={{ margin: 0 }}>{title}</h1>
           <div className="row wrap gap-8" style={{ marginTop: 10, fontSize: 13, color: "var(--ink-3)" }}>
@@ -302,6 +436,40 @@ export function FindingPage({ id }: { id: string }) {
         </div>
       ) : null}
 
+      {/* Presence vs. Reachability — two DIFFERENT dimensions. Presence is
+          always true for a finding (the scanner matched the component). Reachability
+          is shown ONLY when the backend explicitly provides a verdict; when the
+          field is absent, reachability is clearly marked "unknown" and the
+          usage signal (if any) is shown — nothing is invented. */}
+      {(reach.reachability || reach.usageSignal) ? (
+        <div className="box quiet" style={{ marginTop: 14 }}>
+          <div className="box-k"><CircleDot size={13} />{t("fd.presenceReachabilityTitle")}</div>
+          <div className="row gap-16 wrap" style={{ marginTop: 6 }}>
+            <div>
+              <div className="muted" style={{ fontSize: 11.5, fontWeight: 550, marginBottom: 2 }}>{t("fd.presenceLabel")}</div>
+              <Chip tone="green"><Check size={11} />{t("fd.presenceConfirmed")}</Chip>
+            </div>
+            <div>
+              <div className="muted" style={{ fontSize: 11.5, fontWeight: 550, marginBottom: 2 }}>{t("fd.reachabilityLabel")}</div>
+              {reach.reachability ? (
+                <Chip tone={reach.reachability === "reachable" ? "red" : reach.reachability === "not-reachable" ? "green" : undefined}>
+                  {reach.reachability === "reachable" ? t("fd.reachabilityReachable") : reach.reachability === "not-reachable" ? t("fd.reachabilityNotReachable") : t("fd.reachabilityUnknown", { v: reach.reachability })}
+                </Chip>
+              ) : (
+                <Chip outline>{t("fd.reachabilityUnknownLabel")}</Chip>
+              )}
+            </div>
+            {reach.usageSignal ? (
+              <div>
+                <div className="muted" style={{ fontSize: 11.5, fontWeight: 550, marginBottom: 2 }}>{t("fd.usageSignalLabel")}</div>
+                <span style={{ fontSize: 13 }}>{reach.usageSignal}</span>
+              </div>
+            ) : null}
+          </div>
+          {!reach.reachability ? <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>{t("fd.reachabilityNotAssessed")}</div> : null}
+        </div>
+      ) : null}
+
       <div className="split" style={{ marginTop: 20 }}>
         {/* MAIN COLUMN */}
         <div>
@@ -309,20 +477,52 @@ export function FindingPage({ id }: { id: string }) {
             <>
               <SectionHead title={t("fd.fixTitle")} meta={minFix ? `${t("fd.fixMetaMin")} ${minFix}` : t("fd.fixMetaNone")} />
               <div className="paper panel-pad">
+                {/* Optional upgrade constraint — backend field, graceful when absent.
+                    When an upgrade is blocked or constrained, the card warns and
+                    MUST NOT recommend deleting system-managed files (e.g. Apple-
+                    shipped system Ruby on macOS). The constraint text comes from
+                    the backend; the UI never invents one. */}
+                {upgrade.blocked || upgrade.constraint ? (
+                  <div className="banner warn" role="status" style={{ marginBottom: 10 }}>
+                    <div style={{ fontWeight: 600 }}>{t("fd.upgradeBlockedTitle")}</div>
+                    <div style={{ fontSize: 12.5, marginTop: 2 }}>
+                      {upgrade.constraint ?? t("fd.upgradeBlockedBody")}
+                    </div>
+                    {upgrade.managedBy ? <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>{t("fd.managedByLabel", { v: upgrade.managedBy })}</div> : null}
+                    {upgrade.location ? <div className="muted mono" style={{ fontSize: 11.5, marginTop: 2, wordBreak: "break-all" }}>{t("fd.locationLabel", { v: upgrade.location })}</div> : null}
+                  </div>
+                ) : null}
                 {minFix ? (
                   fixState.kind === "updated" ? (
-                    // F4: derived from the record — the last scan already recorded a
-                    // version at/above the smallest recorded fix. Survives reloads;
-                    // the confirmation rescan is the offered next step.
-                    <>
-                      <div className="box quiet" style={{ marginBottom: 10 }}>
-                        <div className="box-k">{t("fixFlow.stateUpdatedTitle")}</div>
-                        <p style={{ margin: "6px 0 0", fontSize: 13 }}>{t("fixFlow.stateUpdatedBody", { name: f.component_name, v: fixState.version, min: fixState.minFix })}</p>
-                      </div>
-                      <div className="row gap-8 wrap">
-                        <Button variant="primary" icon={<ShieldCheck />} busy={verifyState === "running"} onClick={runVerify}>{t("fd.verifyByRescan")}</Button>
-                      </div>
-                    </>
+                    isOpen ? (
+                      // An OPEN finding must never look patched — even when the
+                      // recorded version already satisfies a fix. The status pill
+                      // says "Open"; this card says the same: the version looks
+                      // updated, but the finding is NOT resolved until a rescan
+                      // confirms it. Under-claiming is the safe direction.
+                      <>
+                        <div className="box quiet" style={{ marginBottom: 10, borderColor: "var(--amber)", background: "var(--amber-wash)" }}>
+                          <div className="box-k" style={{ color: "var(--amber)" }}><Clock size={13} />{t("fixFlow.stateUpdatedButOpenTitle")}</div>
+                          <p style={{ margin: "6px 0 0", fontSize: 13 }}>{t("fixFlow.stateUpdatedButOpenBody", { name: f.component_name, v: fixState.version, min: fixState.minFix })}</p>
+                        </div>
+                        <div className="row gap-8 wrap">
+                          <Button variant="primary" icon={<ShieldCheck />} busy={verifyState === "running"} onClick={runVerify}>{t("fd.verifyByRescan")}</Button>
+                        </div>
+                      </>
+                    ) : (
+                      // F4: derived from the record — the last scan already recorded a
+                      // version at/above the smallest recorded fix. Survives reloads;
+                      // the confirmation rescan is the offered next step.
+                      <>
+                        <div className="box quiet" style={{ marginBottom: 10 }}>
+                          <div className="box-k">{t("fixFlow.stateUpdatedTitle")}</div>
+                          <p style={{ margin: "6px 0 0", fontSize: 13 }}>{t("fixFlow.stateUpdatedBody", { name: f.component_name, v: fixState.version, min: fixState.minFix })}</p>
+                        </div>
+                        <div className="row gap-8 wrap">
+                          <Button variant="primary" icon={<ShieldCheck />} busy={verifyState === "running"} onClick={runVerify}>{t("fd.verifyByRescan")}</Button>
+                        </div>
+                      </>
+                    )
                   ) : (
                   <>
                     <div className="row gap-8 wrap" style={{ marginBottom: 8 }}>
@@ -356,7 +556,7 @@ export function FindingPage({ id }: { id: string }) {
                         ) : (
                           <div className="muted" style={{ fontSize: 12.5, marginTop: 6 }}>{t("fd.previewNoEdit")}</div>
                         )}
-                        <div style={{ marginTop: 8 }}><CodeLine command={fixResult.command} /></div>
+                        <div style={{ marginTop: 8 }}>{fixResult.command ? <CodeLine command={fixResult.command} /> : <div className="muted" style={{ fontSize: 12.5 }}>{t("fd.diyFallback", { name: f.component_name, v: fixResult.version })}</div>}</div>
                         {/* Tom#5: lockfile-only fix — the manifest still pins the old
                             version and the next `npm install` would revert the fix.
                             The backend-explicit pin card (path + spec list) supersedes
@@ -379,7 +579,7 @@ export function FindingPage({ id }: { id: string }) {
                         ) : (
                           <div className="box quiet" style={{ marginBottom: 10 }}>
                             <div className="box-k">{t("assets.runThis")}</div>
-                            <CodeLine command={fixResult.command} />
+                            {fixResult.command ? <CodeLine command={fixResult.command} /> : <div className="muted" style={{ fontSize: 12.5 }}>{t("fd.diyFallback", { name: f.component_name, v: fixResult.version })}</div>}
                             {fixResult.skipped?.length ? <div className="muted" style={{ fontSize: 12.5, marginTop: 8 }}><b>{t("assets.manualSteps")}</b><ul className="prose" style={{ margin: "4px 0 0", paddingLeft: 16 }}>{fixResult.skipped.map((s: string, i: number) => <li key={i}>{s}</li>)}</ul></div> : null}
                             {fixResult.manual ? <div className="muted" style={{ fontSize: 12.5, marginTop: 8 }}>{t("fd.noLockfile", { name: f.component_name })}</div> : null}
                           </div>
@@ -396,19 +596,60 @@ export function FindingPage({ id }: { id: string }) {
                     )}
                     <div style={{ borderTop: "1px dashed var(--rule-2)", marginTop: 12, paddingTop: 10 }}>
                       <div className="muted" style={{ fontSize: 12, fontWeight: 550, marginBottom: 4 }}>{t("fd.diy")}</div>
-                      <CodeLine command={f.ecosystem === "npm" ? `npm install ${f.component_name}@${minFix}` : f.ecosystem === "pypi" ? `pip install '${f.component_name}>=${minFix}'` : f.ecosystem === "cargo" ? `cargo update -p ${f.component_name} --precise ${minFix}` : f.ecosystem === "go" ? `go get ${f.component_name}@${minFix}` : t("fd.diyFallback", { name: f.component_name, v: minFix })} />
+                      {diyCommand ? (
+                        // Safe command: every interpolated value is shell-quoted.
+                        <CodeLine command={diyCommand} />
+                      ) : (
+                        // No safe copy-paste command for this ecosystem/input —
+                        // show the generic hint as plain text, never as a fake
+                        // "command" with a copy button.
+                        <div className="muted" style={{ fontSize: 12.5 }}>{t("fd.diyFallback", { name: f.component_name, v: minFix })}</div>
+                      )}
                     </div>
                   </>
                   )
                 ) : (
                   <>
-                    <p style={{ fontSize: 13.5, marginTop: 0 }}>{f.workaround ? <>{t("fd.workaround", { w: f.workaround })}</> : cve?.workarounds?.length ? <>{t("fd.workarounds", { list: cve.workarounds.slice(0, 3).join(" · ") })}</> : <>{t("fd.noFixBody", { line: f.fix_state === "fixed" ? t("fd.productLine") : "" })}</>}</p>
+                    <p style={{ fontSize: 13.5, marginTop: 0 }}>{f.workaround ? <>{t("fd.workaround", { w: f.workaround })}</> : cve?.workarounds?.length ? <>{t("fd.workarounds", { list: cve.workarounds.slice(0, 3).join(" · ") })}</> : f.fix_state === "fixed" ? <>{t("fd.fixStateFixedNoVersion")}</> : <>{t("fd.noFixBody", { line: "" })}</>}</p>
                     <div className="row gap-8 wrap">
                       <Button icon={<RefreshCw className={scanning ? "spin" : ""} />} busy={scanning} onClick={rescan}>{t("fd.rescanNow")}</Button>
-                      {f.kev && cve?.kev_required_action ? <a className="btn" href="#x" onClick={(e) => { e.preventDefault(); openExternal("https://www.cisa.gov/known-exploited-vulnerabilities-catalog"); }}><ExternalLink />{t("cd.cisaAction")}</a> : null}
+                      {f.kev && cve?.kev_required_action ? <SafeExternalLink className="btn" url="https://www.cisa.gov/known-exploited-vulnerabilities-catalog"><ExternalLink />{t("cd.cisaAction")}</SafeExternalLink> : null}
                     </div>
                   </>
                 )}
+              </div>
+            </>
+          ) : null}
+
+          {/* Optional component context — sibling OPEN findings on the same component
+              and the consolidated minimum fix that covers them. Single source of truth:
+              `finding.component_context`. Graceful when absent (nothing renders). */}
+          {siblings.length > 0 || consolidatedMinFix ? (
+            <>
+              <SectionHead title={t("fd.componentContextTitle")} />
+              <div className="paper panel-pad">
+                {consolidatedMinFix ? (
+                  <div style={{ marginBottom: siblings.length ? 10 : 0 }}>
+                    <div className="muted" style={{ fontSize: 12, fontWeight: 550, marginBottom: 3 }}>{t("fd.consolidatedMinFixLabel")}</div>
+                    <span className="mono green" style={{ fontSize: 13.5, fontWeight: 600 }}>→ {consolidatedMinFix}</span>
+                    <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>{t("fd.consolidatedMinFixBody")}</div>
+                  </div>
+                ) : null}
+                {siblings.length ? (
+                  <div>
+                    <div className="muted" style={{ fontSize: 12, fontWeight: 550, marginBottom: 4 }}>{t("fd.siblingFindingsLabel", { n: siblings.length })}</div>
+                    <div className="col gap-4">
+                      {siblings.slice(0, 5).map((s) => (
+                        <button key={s.id} className="btn xs ghost" style={{ justifyContent: "flex-start", padding: "2px 0", height: "auto" }} onClick={() => navigate(`/findings/${s.id}`)}>
+                          <span className="mono" style={{ fontSize: 12 }}>{s.cve_id ?? s.vuln_id}</span>
+                          <StatusPill status={s.status} />
+                          <SeverityBadge severity={s.severity} short />
+                        </button>
+                      ))}
+                      {siblings.length > 5 ? <div className="muted" style={{ fontSize: 11.5 }}>+{siblings.length - 5} {t("w.more")}</div> : null}
+                    </div>
+                  </div>
+                ) : null}
               </div>
             </>
           ) : null}
@@ -442,7 +683,7 @@ export function FindingPage({ id }: { id: string }) {
                 {cve.references.length ? (
                   <div style={{ marginTop: 14 }}>
                     <div className="muted" style={{ fontSize: 12, fontWeight: 550, marginBottom: 4 }}>{t("cd.references")}</div>
-                    <div className="col gap-4">{cve.references.slice(0, 6).map((r, i) => <a key={i} href={r.url} onClick={(e) => { e.preventDefault(); openExternal(r.url); }} style={{ fontSize: 12.5, wordBreak: "break-all" }}>{r.url}</a>)}</div>
+                    <div className="col gap-4">{cve.references.slice(0, 6).map((r, i) => <SafeExternalLink key={i} url={r.url} style={{ fontSize: 12.5, wordBreak: "break-all" }}>{r.url}</SafeExternalLink>)}</div>
                   </div>
                 ) : null}
               </div>
@@ -507,6 +748,12 @@ export function FindingPage({ id }: { id: string }) {
               <dt>{t("fd.kProject")}</dt><dd><button className="btn xs ghost" style={{ padding: 0, height: "auto" }} onClick={() => navigate(`/assets/${f.project_id}`)}>{f.project_name}</button></dd>
               <dt>{t("fd.kComponent")}</dt><dd className="mono" style={{ fontSize: 12 }}>{f.component_name} {f.component_version ?? ""}</dd>
               <dt>{t("fd.kEcosystem")}</dt><dd>{ecosystemLabel(f.ecosystem)}</dd>
+              {/* Optional enrichment — renders only when the backend provides the field. */}
+              {f.affected_range ? <><dt>{t("fd.kAffectedRange")}</dt><dd className="mono" style={{ fontSize: 11.5 }}>{f.affected_range}</dd></> : null}
+              {f.affects_installed_version === true ? <><dt>{t("fd.kAffectsInstalled")}</dt><dd><Chip tone="red">{t("fd.yes")}</Chip></dd></> : f.affects_installed_version === false ? <><dt>{t("fd.kAffectsInstalled")}</dt><dd><Chip tone="green">{t("fd.no")}</Chip></dd></> : null}
+              {f.installed_satisfies_fix === true ? <><dt>{t("fd.kInstalledSatisfiesFix")}</dt><dd><Chip tone="green">{t("fd.yes")}</Chip></dd></> : f.installed_satisfies_fix === false ? <><dt>{t("fd.kInstalledSatisfiesFix")}</dt><dd><Chip tone="amber">{t("fd.no")}</Chip></dd></> : null}
+              {upgrade.managedBy ? <><dt>{t("fd.kManagedBy")}</dt><dd>{upgrade.managedBy}</dd></> : null}
+              {upgrade.location ? <><dt>{t("fd.kLocation")}</dt><dd className="mono" style={{ fontSize: 11, wordBreak: "break-all" }}>{upgrade.location}</dd></> : null}
               {/* Yuki-1: recency facts use relativeTime in text everywhere on this
                   page (header, last seen, status since, resolved, verified) with the
                   absolute timestamp in the tooltip — first seen was the odd one out. */}
@@ -722,13 +969,13 @@ function ManifestPinBanner({ pins, fallbackFile }: { pins: ManifestPin[] | null;
   return null;
 }
 
-function EvidenceCard({ ev, f }: { ev: VerificationEvidence; f: Finding }) {
+export function EvidenceCard({ ev, f }: { ev: VerificationEvidence; f: Finding }) {
   const { t } = useI18n();
   // F6: the first scan reference belongs to the scan that created the evidence row
   // (before and after then describe the same moment). Without a later reference —
   // or a finding the pipeline already closed — the after card must not echo the
   // before values as if a post-fix scan had run.
-  const afterMeasured = afterScanMeasured(ev, f.status);
+  const afterMeasured = ev.scans.length > 0 && afterScanMeasured(ev, f.status);
   return (
     <div className="paper panel-pad">
       <div className="row gap-8 wrap" style={{ marginBottom: 10 }}>
@@ -751,11 +998,13 @@ function EvidenceCard({ ev, f }: { ev: VerificationEvidence; f: Finding }) {
         // prefixes — the full id stays available in the tooltip.
         <div className="muted" style={{ fontSize: 12 }}>{t("fd.scansLabel")} {ev.scans.map((s, i) => <span key={s} className="mono" style={{ marginRight: 6 }} title={s}>{t("verify.scanOrdinal", { n: i + 1 })}{i < ev.scans.length - 1 ? "," : ""}</span>)}</div>
       ) : null}
-      <div className="muted" style={{ fontSize: 12, marginTop: 8, lineHeight: 1.45 }}>{t("fd.evidenceExplains")} {isVerdict(ev, f, t)}{ev.after_fix_ok && ev.before_fix_ok ? ` ${t("fd.verdictStillMatches")}` : ""}</div>
+      <div className="muted" style={{ fontSize: 12, marginTop: 8, lineHeight: 1.45 }}>{t("fd.evidenceExplains")} {isVerdict(ev, f, t)}{ev.after_fix_ok === true && ev.before_fix_ok === true ? ` ${t("fd.verdictStillMatches")}` : ""}</div>
     </div>
   );
 }
 function isVerdict(ev: VerificationEvidence, f: Finding, t: (k: any, v?: any) => string) {
+  // Null is unknown, never a proven negative fix comparison.
+  if (ev.before_fix_ok === null || ev.after_fix_ok === null) return t("fd.verdictPending");
   if (f.status === "verified") return t("fd.verdictVerified");
   if (f.status === "resolved") return t("fd.verdictPending");
   return "";

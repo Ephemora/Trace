@@ -6,9 +6,12 @@ import {
 } from "lucide-react";
 import { cls } from "../lib/format";
 import { navigate, useRoute } from "../lib/router";
-import { pickTourLang, shouldAutoOpenTour } from "../lib/tour";
+import { shouldAutoOpenTour } from "../lib/tour";
 import { authRequiredHint, isShell, shellOrNull } from "../lib/api";
+import { useI18n, type Lang } from "../lib/i18n";
+import { useDialogFocus } from "../lib/dialogStack";
 import { useStore } from "../lib/store";
+import { PRODUCT_NAME } from "../lib/product";
 import { Button } from "./ui";
 
 /**
@@ -16,9 +19,8 @@ import { Button } from "./ui";
  * replayed from Settings → General. Lives on top of the app as a centred modal,
  * never gates startup: when the auth hint is showing (no API token), it stays closed.
  *
- * i18n pilot: the copy is a small dictionary (TEXTS); the tour language is chosen
- * in the tour corner ("EN | DE"), defaults to the browser language and is kept in
- * localStorage "ephemora.lang" — same pattern as "ephemora.theme" in store.tsx.
+ * The copy is a small dictionary (TEXTS). The tour corner ("EN | DE | JA") uses
+ * the central I18nProvider language, so Settings and the tour cannot diverge.
  *
  * Layout: each step is a card — icon in a redline circle, strong title, one short
  * paragraph, then checklist bullets (✓ + mono path chips like "Assets → Add project").
@@ -32,8 +34,6 @@ import { Button } from "./ui";
 export const ONBOARDING_KEY = "ephemora.onboarding";
 export const LANG_KEY = "ephemora.lang";
 const REPLAY_EVENT = "ephemora:onboarding-replay";
-
-type Lang = "en" | "de" | "ja";
 
 /** Replay the introduction (Settings button): reset the done-flag and open the tour now. */
 export function replayOnboarding() {
@@ -70,10 +70,10 @@ const TEXTS: Record<Lang, TourCopy> = {
     steps: [
       {
         title: "Welcome",
-        body: "EPHEMORA TRACE checks your projects against vulnerability databases — entirely on your machine.",
+        body: `${PRODUCT_NAME} checks your projects against vulnerability databases — entirely on your machine.`,
         bullets: [
           { text: "No account, no cloud, no telemetry." },
-          { text: "Nothing scans on its own — every scan is started by you, explicitly." },
+          { text: "Scans start explicitly by default. Scheduled rescans run only when you enable them." },
           { text: "Switch the tour language anytime — top right of this window." },
         ],
       },
@@ -91,7 +91,7 @@ const TEXTS: Record<Lang, TourCopy> = {
         bullets: [
           { text: "Sources: NVD, CISA KEV, EPSS, OSV, GitHub Advisories." },
           { text: "Get notified when something you care about shows up:", path: ["Watchlists"] },
-          { text: "Feeds fetch data — scanning stays manual." },
+          { text: "Feeds fetch data on their schedules; project scans stay manual unless scheduled rescans are enabled." },
         ],
       },
       {
@@ -100,10 +100,10 @@ const TEXTS: Record<Lang, TourCopy> = {
         bullets: [],
       },
       {
-        title: "Everything stays local",
-        body: "Your database lives in your home folder; reports are generated locally.",
+        title: "Local by default",
+        body: "Your database lives in your home folder and reports are generated locally. Outbound requests use only the sources and endpoints you enable or configure.",
         bullets: [
-          { text: "The only network traffic is intelligence you enable: feeds, registry metadata for outdated checks, scanner databases." },
+          { text: "Outbound requests are limited to the feeds, registries, scanner databases, AI endpoint and update host you enable or configure." },
           { text: "Details in the security documentation on the project website." },
         ],
       },
@@ -127,7 +127,7 @@ const TEXTS: Record<Lang, TourCopy> = {
       { icon: "cpu", title: "Ask AI · local model", desc: "Ollama, LM Studio, llama.cpp or vLLM — a GPU server on your network works too.", path: ["Settings", "AI assistant", "Test connection"] },
       { icon: "plug", title: "MCP · read-only", desc: "Connect external AI assistants with read-only access.", code: "trace mcp" },
     ],
-    aiNote: "Nothing is sent until you enable it and press Send.",
+    aiNote: "AI data is sent only when you enable the assistant and press Send; other enabled sources follow their schedules.",
     bg: {
       yes: "Yes, keep it running",
       no: "No, only when I open it",
@@ -153,10 +153,10 @@ const TEXTS: Record<Lang, TourCopy> = {
     steps: [
       {
         title: "Willkommen",
-        body: "EPHEMORA TRACE prüft deine Projekte gegen Schwachstellen-Datenbanken — vollständig auf deinem Rechner.",
+        body: `${PRODUCT_NAME} prüft deine Projekte gegen Schwachstellen-Datenbanken — vollständig auf deinem Rechner.`,
         bullets: [
           { text: "Kein Konto, keine Cloud, keine Telemetrie." },
-          { text: "Nichts scannt von selbst — jeder Scan wird von dir bewusst gestartet." },
+          { text: "Scans starten standardmäßig explizit. Geplante Rescans laufen nur, wenn du sie aktivierst." },
           { text: "Tour-Sprache jederzeit umschalten — oben rechts in diesem Fenster." },
         ],
       },
@@ -183,10 +183,10 @@ const TEXTS: Record<Lang, TourCopy> = {
         bullets: [],
       },
       {
-        title: "Alles bleibt lokal",
-        body: "Deine Datenbank liegt in deinem Home-Ordner; Reports werden lokal erzeugt.",
+        title: "Standardmäßig lokal",
+        body: "Deine Datenbank liegt in deinem Home-Ordner und Reports werden lokal erzeugt. Netzwerkzugriffe nutzen nur aktivierte oder konfigurierte Endpunkte.",
         bullets: [
-          { text: "Einziger Netzverkehr: die Quellen, die du aktivierst — Feeds, Registry-Metadaten für den Outdated-Check, Scanner-Datenbanken." },
+          { text: "Netzwerkzugriffe gelten nur für aktivierte oder konfigurierte Feeds, Register, Scanner-Datenbanken, KI- und Update-Endpunkte." },
           { text: "Details in der Sicherheitsdokumentation auf der Projekt-Website." },
         ],
       },
@@ -200,7 +200,7 @@ const TEXTS: Record<Lang, TourCopy> = {
         body: "Füge dein erstes Projekt hinzu und starte deinen ersten Scan, wenn du bereit bist.",
         bullets: [
           { text: "Der erste Scan dauert ein bis zwei Minuten — jeden Schritt siehst du live auf der Projektseite." },
-          { text: "Scans bleiben manuell: du startest jeden einzelnen." },
+          { text: "Projekt-Scans starten manuell; geplante Rescans laufen nur bei Aktivierung." },
         ],
       },
     ],
@@ -210,7 +210,7 @@ const TEXTS: Record<Lang, TourCopy> = {
       { icon: "cpu", title: "Ask AI · lokales Modell", desc: "Ollama, LM Studio, llama.cpp oder vLLM — auch ein GPU-Server im Netzwerk.", path: ["Einstellungen", "KI-Assistent", "Verbindung testen"] },
       { icon: "plug", title: "MCP · read-only", desc: "Externe KI-Assistenten mit Lesezugriff anbinden.", code: "trace mcp" },
     ],
-    aiNote: "Nichts wird gesendet, bis du es aktivierst und Send drückst.",
+    aiNote: "KI-Daten werden nur bei aktiviertem Assistenten und Send versendet; andere aktivierte Quellen folgen ihren Zeitplänen.",
     bg: {
       yes: "Ja, im Hintergrund behalten",
       no: "Nein, nur wenn ich es öffne",
@@ -236,10 +236,10 @@ const TEXTS: Record<Lang, TourCopy> = {
     steps: [
       {
         title: "ようこそ",
-        body: "EPHEMORA TRACEはプロジェクトを脆弱性データベースと照合します — すべてマシン上で。",
+        body: `${PRODUCT_NAME}はプロジェクトを脆弱性データベースと照合します — すべてマシン上で。`,
         bullets: [
           { text: "アカウント不要、クラウド不要、テレメトリなし。" },
-          { text: "自動でスキャンされることはありません — すべてのスキャンは自分が明示的に開始します。" },
+          { text: "スキャンはデフォルトで明示的に開始されます。スケジュールされた再スキャンは有効にしたときだけ実行されます。" },
           { text: "ツアーの言語はいつでも切り替えられます — このウィンドウの右上。" },
         ],
       },
@@ -257,7 +257,7 @@ const TEXTS: Record<Lang, TourCopy> = {
         bullets: [
           { text: "ソース: NVD、CISA KEV、EPSS、OSV、GitHub Advisories。" },
           { text: "関心のあるものが出現したら通知を受け取る:", path: ["ウォッチリスト"] },
-          { text: "フィードはデータを取得します — スキャンは手動のままです。" },
+          { text: "フィードは予定通りに取得します。プロジェクトスキャンは手動で、スケジュールされた再スキャンは有効時のみ実行されます。" },
         ],
       },
       {
@@ -266,10 +266,10 @@ const TEXTS: Record<Lang, TourCopy> = {
         bullets: [],
       },
       {
-        title: "すべてローカルに留まります",
-        body: "データベースはホームフォルダに保存され、レポートもローカルで生成されます。",
+        title: "デフォルトはローカル",
+        body: "データベースはホームフォルダに保存され、レポートもローカルで生成されます。通信は有効化または設定したエンドポイントのみを使用します。",
         bullets: [
-          { text: "ネットワーク通信は有効にした情報源のみ: フィード、古いバージョン確認のためのレジストリメタデータ、スキャナーデータベース。" },
+          { text: "通信は有効化または設定したフィード、レジストリ、スキャナーデータベース、AIおよびアップデートエンドポイントに限定されます。" },
           { text: "詳細はプロジェクトウェブサイトのセキュリティドキュメントを参照してください。" },
         ],
       },
@@ -283,7 +283,7 @@ const TEXTS: Record<Lang, TourCopy> = {
         body: "準備ができたら、最初のプロジェクトを追加して最初のスキャンを実行してください。",
         bullets: [
           { text: "初回スキャンには1〜2分かかります — 各ステップがプロジェクトページでリアルタイムに見えます。" },
-          { text: "スキャンは手動のまま: すべて自分が開始します。" },
+          { text: "プロジェクトスキャンは手動で開始します。スケジュールされた再スキャンは有効時のみ実行されます。" },
         ],
       },
     ],
@@ -293,7 +293,7 @@ const TEXTS: Record<Lang, TourCopy> = {
       { icon: "cpu", title: "AIに質問 · ローカルモデル", desc: "Ollama、LM Studio、llama.cpp、vLLM — ネットワーク上のGPUサーバーも利用できます。", path: ["設定", "AIアシスタント", "接続テスト"] },
       { icon: "plug", title: "MCP · 読み取り専用", desc: "外部のAIアシスタントを読み取り専用で接続します。", code: "trace mcp" },
     ],
-    aiNote: "有効化して「送信」を押すまで、何も送信されません。",
+    aiNote: "AIデータはアシスタントを有効化して「送信」を押したときのみ送信されます。他の有効なソースは予定通りに動作します。",
     bg: {
       yes: "はい、バックグラウンドで継続",
       no: "いいえ、開いたときだけ",
@@ -439,19 +439,10 @@ function StepIn({ children }: { children: ReactNode }) {  const [on, setOn] = us
   );
 }
 
-/** Initial tour language: stored app language (ephemora.lang) first, then the browser — pure helper in lib/tour.ts. */
-function detectLang(): Lang {
-  let stored: string | null = null;
-  try { stored = localStorage.getItem(LANG_KEY); } catch { /* private mode */ }
-  let nav: string | undefined;
-  try { nav = navigator.language; } catch { /* no navigator */ }
-  return pickTourLang(stored, nav);
-}
-
 export function Onboarding() {
   const { boot, connected } = useStore();
+  const { lang, setLang } = useI18n();
   const route = useRoute();
-  const [lang, setLangState] = useState<Lang>(detectLang);
   const [open, setOpen] = useState(false);
   const [step, setStep] = useState(0);
   const settled = useRef(false);
@@ -469,16 +460,12 @@ export function Onboarding() {
   const BG_STEP = 3; // index of the background-service step in `steps`
   const AI_STEP = 5; // index of the AI-assistant step (rendered as AiRows)
 
-  const setLang = (l: Lang) => {
-    setLangState(l);
-    try { localStorage.setItem(LANG_KEY, l); } catch { /* private mode */ }
-  };
-
   /** Every way out of the tour marks it as seen. */
   const finish = () => {
     try { localStorage.setItem(ONBOARDING_KEY, "done"); } catch { /* private mode */ }
     setOpen(false);
   };
+  useDialogFocus(dlgRef, finish, open);
 
   const openAt = (i: number) => { setStep(i); setOpen(true); };
 
@@ -526,28 +513,15 @@ export function Onboarding() {
     setBgChoice(enabled ? "yes" : "no");
   };
 
-  // Keyboard: Escape closes (flag = done), arrow keys step, Tab stays in the dialog.
+  // Arrow keys remain tour-specific; the shared dialog stack owns Tab and Escape.
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { e.stopPropagation(); finish(); }
-      else if (e.key === "ArrowRight" && step < total - 1) { e.preventDefault(); setStep(step + 1); }
+      if (e.key === "ArrowRight" && step < total - 1) { e.preventDefault(); setStep(step + 1); }
       else if (e.key === "ArrowLeft" && step > 0) { e.preventDefault(); setStep(step - 1); }
-      else if (e.key === "Tab") {
-        const dlg = dlgRef.current;
-        if (!dlg) return;
-        const els = Array.from(dlg.querySelectorAll<HTMLElement>("button, [href], input, select, textarea, [tabindex]:not([tabindex='-1'])")).filter((el) => !el.hasAttribute("disabled"));
-        if (!els.length) return;
-        const first = els[0];
-        const lastEl = els[els.length - 1];
-        const active = document.activeElement as HTMLElement | null;
-        if (e.shiftKey && (active === first || !active || !dlg.contains(active))) { e.preventDefault(); lastEl.focus(); }
-        else if (!e.shiftKey && (active === lastEl || !active || !dlg.contains(active))) { e.preventDefault(); first.focus(); }
-      }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, step, total]);
 
   const goAssetsAdd = () => { finish(); navigate("/assets?add=1"); };
@@ -561,7 +535,7 @@ export function Onboarding() {
     <div className="modal-scrim" onMouseDown={(e) => { if (e.target === e.currentTarget) finish(); }}>
       <div className="modal" role="dialog" aria-modal="true" aria-label={s.title} ref={dlgRef} style={{ width: "min(660px, 100%)" }}>
         <div className="modal-head">
-          <span className="mono" style={{ fontSize: 10.5, letterSpacing: "0.14em", textTransform: "uppercase", color: "var(--ink-4)" }}>{t.kicker}</span>
+          <span className="mono" style={{ fontSize: 10.5, letterSpacing: "0.14em", textTransform: "uppercase", color: "var(--ink-3)" }}>{t.kicker}</span>
           <div className="grow" />
           <div className="ob-lang" role="group" aria-label={t.langAria}>
             <button type="button" className={cls("ob-lang-btn", lang === "en" && "on")} aria-pressed={lang === "en"} onClick={() => setLang("en")}>EN</button>

@@ -91,6 +91,62 @@ fn validate_project_path(source_type: &str, p: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_project_source_uri(source_type: &str, uri: &str) -> Result<()> {
+    // `Some("")` is the legacy representation of an unset optional source
+    // reference. Whitespace-only values remain invalid.
+    if uri.is_empty() {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        !uri.is_empty() && uri.trim() == uri && !uri.chars().any(|c| c.is_whitespace() || c.is_control()),
+        "invalid project source URI: whitespace and surrounding text are not allowed"
+    );
+    let looks_like_url = uri.contains("://") || uri.starts_with("http:") || uri.starts_with("https:")
+        || uri.starts_with("ssh:") || uri.starts_with("git:") || uri.starts_with("git+ssh:");
+    if looks_like_url {
+        let parsed = reqwest::Url::parse(uri)
+            .map_err(|_| anyhow!("invalid project source URI: expected an absolute URL"))?;
+        anyhow::ensure!(
+            !crate::models::url_has_forbidden_export_credentials(&parsed),
+            "invalid project source URI: credentials or sensitive query/path components are not allowed"
+        );
+        if source_type == "git" {
+            validate_git_url(uri)?;
+        }
+        return Ok(());
+    }
+
+    if source_type == "git" {
+        if let Some((left, right)) = uri.split_once(':') {
+            if left.contains('@') && !left.contains('/') && !right.is_empty() {
+                let username = left.split('@').next().unwrap_or_default();
+                anyhow::ensure!(
+                    !crate::models::is_credential_key(username),
+                    "invalid git source URI: credential-like userinfo is not allowed"
+                );
+                anyhow::ensure!(!right.starts_with('-'), "invalid git source URI: option-like repository path");
+                anyhow::ensure!(
+                    !crate::models::path_has_sensitive_credentials(right),
+                    "invalid git source URI: sensitive path components are not allowed"
+                );
+                return Ok(());
+            }
+        }
+        // Keep legacy opaque references usable by existing local/test
+        // callers, but never accept local paths or credential assignments as
+        // a Git source. Full transport validation happens before Git is run.
+        anyhow::ensure!(
+            !uri.starts_with('/') && !uri.starts_with("file:"),
+            "invalid git source URI: local paths are not remote repositories"
+        );
+    }
+    anyhow::ensure!(
+        !crate::models::path_has_sensitive_credentials(uri),
+        "invalid project source URI: credential-bearing path components are not allowed"
+    );
+    Ok(())
+}
+
 pub fn create_project(db: &Db, req: &NewProject) -> Result<Project> {
     let name = req.name.trim();
     if name.is_empty() {
@@ -98,6 +154,9 @@ pub fn create_project(db: &Db, req: &NewProject) -> Result<Project> {
     }
     let source_type = if req.source_type.is_empty() { "local".into() } else { req.source_type.clone() };
     validate_source_type(&source_type)?;
+    if let Some(uri) = &req.source_uri {
+        validate_project_source_uri(&source_type, uri)?;
+    }
     if let Some(p) = &req.local_path {
         validate_project_path(&source_type, p)?;
     }
@@ -122,15 +181,18 @@ pub fn create_project(db: &Db, req: &NewProject) -> Result<Project> {
 /// normalized (callers go through `crate::exclude::normalize_exclude_patterns`
 /// so API/CLI share the same validation and errors).
 pub fn update_project(db: &Db, id: &str, name: Option<&str>, description: Option<&str>, local_path: Option<&str>, source_uri: Option<&str>, tags: Option<Vec<String>>, exclude_patterns: Option<Vec<String>>) -> Result<()> {
-    // H2: a supplied `local_path` is validated like at CREATE (existence and
-    // kind, per the project's source type) — a typo'd path must not be stored
-    // silently. The project lookup also keeps the "not found" error ahead of
-    // any write.
-    if let Some(p) = local_path {
+    // Resolve the source type once so both path and URI updates use the same
+    // validation as CREATE. The lookup also keeps not-found ahead of writes.
+    let source_type = {
         let c = db.lock();
         let source_type: Option<String> = c.query_row("SELECT source_type FROM projects WHERE id = ?1", params![id], |r| r.get(0)).optional()?;
-        let Some(source_type) = source_type else { return Err(anyhow!("project {id} not found")); };
+        source_type.ok_or_else(|| anyhow!("project {id} not found"))?
+    };
+    if let Some(p) = local_path {
         validate_project_path(&source_type, p)?;
+    }
+    if let Some(uri) = source_uri {
+        validate_project_source_uri(&source_type, uri)?;
     }
     let c = db.lock();
     let n = c.execute(
@@ -253,8 +315,98 @@ pub fn component_detail(db: &Db, id: &str) -> Result<Option<(Component, Vec<Find
     Ok(Some((comp, findings)))
 }
 
+/// Active-only component detail for preview/apply and automatic fix-target
+/// selection. The general component detail endpoint intentionally retains all
+/// statuses for history/display; fix operations must never let resolved,
+/// verified or ignored findings influence their target.
+pub fn component_active_detail(db: &Db, id: &str) -> Result<Option<(Component, Vec<Finding>)>> {
+    let Some((comp, findings)) = component_detail(db, id)? else { return Ok(None) };
+    let active = findings
+        .into_iter()
+        .filter(|finding| matches!(finding.status.as_str(), "open" | "in_progress"))
+        .collect();
+    Ok(Some((comp, active)))
+}
+
 pub fn count_components(c: &Connection, project_id: &str) -> Result<i64> {
     Ok(c.query_row("SELECT COUNT(*) FROM components WHERE project_id = ?1", params![project_id], |r| r.get(0))?)
+}
+
+fn metadata_identity_matches(comp: &Component, entry: &crate::scanners::sbom::SbomMetadataEntry) -> bool {
+    if let (Some(comp_purl), Some(entry_purl)) = (&comp.purl, &entry.purl) {
+        if !comp_purl.eq_ignore_ascii_case(entry_purl) { return false; }
+    }
+    if !comp.name.eq_ignore_ascii_case(&entry.name) { return false; }
+    match (&comp.version, &entry.version) {
+        (Some(comp_version), Some(entry_version)) if comp_version != entry_version => return false,
+        (None, Some(_)) | (Some(_), None) if comp.purl.is_none() || entry.purl.is_none() => return false,
+        _ => {}
+    }
+    if !comp.ecosystem.eq_ignore_ascii_case("generic")
+        && !entry.ecosystem.eq_ignore_ascii_case("generic")
+        && !comp.ecosystem.eq_ignore_ascii_case(&entry.ecosystem)
+    {
+        return false;
+    }
+    true
+}
+
+/// Assign SBOM metadata only when both sides have one unambiguous identity
+/// match. In particular, duplicate name/version components never share the
+/// first component's location or owner.
+fn metadata_assignments(comps: &[Component], entries: &[crate::scanners::sbom::SbomMetadataEntry]) -> Vec<Option<usize>> {
+    let mut candidates_by_comp: Vec<Vec<usize>> = Vec::new();
+    let mut claims = vec![0usize; entries.len()];
+    for comp in comps {
+        let mut candidates: Vec<usize> = entries.iter().enumerate()
+            .filter(|(_, entry)| metadata_identity_matches(comp, entry))
+            .map(|(index, _)| index)
+            .collect();
+        // A matching bom-ref/SPDXID is a strong discriminator when old or
+        // hand-built inventories use it as the component id.
+        let exact: Vec<usize> = candidates.iter().copied()
+            .filter(|index| entries[*index].source_id.as_deref() == Some(comp.id.as_str()))
+            .collect();
+        if exact.len() == 1 { candidates = exact; }
+        for index in &candidates { claims[*index] += 1; }
+        candidates_by_comp.push(candidates);
+    }
+    candidates_by_comp.into_iter().map(|candidates| {
+        if candidates.len() == 1 && claims[candidates[0]] == 1 { Some(candidates[0]) } else { None }
+    }).collect()
+}
+
+/// Persist generated metadata through the existing metadata writer. The DB
+/// guard is released before calling `replace_component_metadata`, which takes
+/// its own lock. Explicit values and values produced by other sources are
+/// merged by the metadata module rather than overwritten.
+pub fn persist_component_metadata(
+    db: &Db,
+    source: &str,
+    updates: &[(String, serde_json::Map<String, Value>)],
+) -> Result<()> {
+    for (component_id, generated) in updates {
+        let row: Option<Option<String>> = {
+            let c = db.lock();
+            c.query_row(
+                "SELECT metadata FROM components WHERE id = ?1",
+                params![component_id],
+                |r| r.get(0),
+            ).optional()?
+        };
+        let Some(raw) = row else { continue };
+        let existing = match raw {
+            Some(raw) => match serde_json::from_str::<Value>(&raw) {
+                Ok(value) => Some(value),
+                Err(_) => continue,
+            },
+            None => None,
+        };
+        let Some(merged) = crate::scanners::metadata::merge_source_metadata(existing.as_ref(), source, generated) else { continue };
+        if existing.as_ref() == Some(&merged) { continue; }
+        crate::findings::replace_component_metadata(db, component_id, &merged)?;
+    }
+    Ok(())
 }
 
 /// Replace the inventory of a project (components + edges + SBOM) atomically.
@@ -271,7 +423,10 @@ pub fn count_components(c: &Connection, project_id: &str) -> Result<i64> {
 /// or removing patterns therefore changes the inventory exactly on the next
 /// rescan, deterministically in both directions.
 pub fn store_inventory(db: &Db, project_id: &str, sbom_text: Option<&str>, comps: &[Component], edges: &[(String, String)], generated_by: Option<&str>) -> Result<(usize, usize)> {
-    db.tx(|tx| {
+    let metadata_entries = sbom_text.map(crate::scanners::sbom::metadata_entries).unwrap_or_default();
+    let assignments = metadata_assignments(comps, &metadata_entries);
+    let mut metadata_updates = Vec::new();
+    let result = db.tx(|tx| {
         let ts = now();
         // Map new components onto existing rows by package identity. Matching by
         // name/ecosystem (not only exact purl/version) keeps component ids stable
@@ -318,12 +473,17 @@ pub fn store_inventory(db: &Db, project_id: &str, sbom_text: Option<&str>, comps
         // Upsert in place (never DELETE + re-INSERT: findings reference components with ON DELETE CASCADE)
         let mut n = 0;
         let mut final_ids: Vec<String> = Vec::new();
-        for comp in comps {
+        for (comp_index, comp) in comps.iter().enumerate() {
             let id = id_map.get(&comp.id).cloned().unwrap_or_else(|| comp.id.clone());
             // if two components map to the same existing id, keep the first and give others fresh ids
             let id = if final_ids.contains(&id) { new_id() } else { id };
             id_map.insert(comp.id.clone(), id.clone());
             final_ids.push(id.clone());
+            if let Some(Some(entry_index)) = assignments.get(comp_index) {
+                if let Some(entry) = metadata_entries.get(*entry_index) {
+                    metadata_updates.push((id.clone(), entry.metadata.clone()));
+                }
+            }
             let old_ver: Option<String> = tx.query_row("SELECT version FROM components WHERE id = ?1", params![id], |r| r.get(0)).optional().ok().flatten();
             let version_changed = old_ver.as_deref().is_some() && old_ver.as_deref() != comp.version.as_deref();
             tx.execute(
@@ -367,7 +527,12 @@ pub fn store_inventory(db: &Db, project_id: &str, sbom_text: Option<&str>, comps
         }
         existing.clear();
         Ok((n, ne))
-    })
+    })?;
+    // Metadata is optional and may be unavailable on a legacy/read-only DB.
+    // The inventory transaction has already committed; never turn that into a
+    // failed scan solely because an optional metadata update could not run.
+    let _ = persist_component_metadata(db, crate::scanners::metadata::SBOM_SOURCE, &metadata_updates);
+    Ok(result)
 }
 
 pub fn get_sbom(db: &Db, project_id: &str) -> Result<Option<(String, i64, Option<String>, String)>> {
@@ -375,8 +540,12 @@ pub fn get_sbom(db: &Db, project_id: &str) -> Result<Option<(String, i64, Option
     Ok(c.query_row("SELECT sbom, component_count, generated_by, generated_at FROM sboms WHERE project_id = ?1", params![project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?)
 }
 
-pub fn find_component_for_match(c: &Connection, project_id: &str, purl: Option<&str>, name: &str, version: Option<&str>, package_type: &str) -> Result<Option<String>> {
+/// Return every component identity candidate for a scanner match. The
+/// legacy finding correlator uses the first candidate for compatibility;
+/// metadata producers use the complete list and refuse ambiguous matches.
+pub fn find_components_for_match(c: &Connection, project_id: &str, purl: Option<&str>, name: &str, version: Option<&str>, package_type: &str) -> Result<Vec<String>> {
     let norm = |p: &str| p.split('?').next().unwrap_or(p).to_lowercase();
+    let mut matches = Vec::new();
     if let Some(p) = purl {
         let np = norm(p);
         let stripped = split_purl_version(&np).0;
@@ -384,12 +553,11 @@ pub fn find_component_for_match(c: &Connection, project_id: &str, purl: Option<&
         let rows = stmt.query_map(params![project_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         for (id, cp, _n, cv) in &rows {
             let cpn = norm(cp);
-            if cpn == np { return Ok(Some(id.clone())); }
             let (cbase, cver) = split_purl_version(&cpn);
-            if cbase == stripped && (version.is_none() || Some(cver.as_str()) == Some(version.map(|v| v.to_lowercase()).as_deref().unwrap_or("")) || cv.as_deref().map(|v| v.eq_ignore_ascii_case(version.unwrap_or(""))).unwrap_or(false)) {
-                return Ok(Some(id.clone()));
-            }
+            let base_match = cbase == stripped && (version.is_none() || Some(cver.as_str()) == Some(version.map(|v| v.to_lowercase()).as_deref().unwrap_or("")) || cv.as_deref().map(|v| v.eq_ignore_ascii_case(version.unwrap_or(""))).unwrap_or(false));
+            if cpn == np || base_match { matches.push(id.clone()); }
         }
+        if !matches.is_empty() { return Ok(matches); }
     }
     let eco = match package_type {
         "npm" | "javascript" => Some("npm"), "python" | "pip" | "python-pkg" => Some("pypi"), "cargo" | "rust" => Some("cargo"),
@@ -404,10 +572,14 @@ pub fn find_component_for_match(c: &Connection, project_id: &str, purl: Option<&
         let nn = n.to_lowercase();
         let name_ok = nn == lname || nn.ends_with(&format!("/{lname}")) || nn.ends_with(&format!(":{lname}")) || nn == format!("{}:{}", lname, lname) || lname.ends_with(&format!(":{nn}"));
         if name_ok && (version.is_none() || v.as_deref() == version) {
-            return Ok(Some(id));
+            matches.push(id);
         }
     }
-    Ok(None)
+    Ok(matches)
+}
+
+pub fn find_component_for_match(c: &Connection, project_id: &str, purl: Option<&str>, name: &str, version: Option<&str>, package_type: &str) -> Result<Option<String>> {
+    Ok(find_components_for_match(c, project_id, purl, name, version, package_type)?.into_iter().next())
 }
 
 fn split_purl_version(purl: &str) -> (String, String) {
@@ -475,12 +647,14 @@ pub fn dependency_graph(db: &Db, project_id: &str) -> Result<Value> {
     let comps = stmt.query_map(params![project_id], component_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut est = c.prepare("SELECT from_comp, to_comp FROM component_edges WHERE project_id = ?1")?;
     let edges = est.query_map(params![project_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    let project = c.query_row("SELECT name, source_type, source_uri, local_path FROM projects WHERE id = ?1", params![project_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))).optional()?;
-    let Some((pname, ptype, puri, ppath)) = project else { return Err(anyhow!("project not found")) };
-    let mut nodes: Vec<Value> = vec![serde_json::json!({"id": format!("project:{project_id}"), "type": "project", "data": {"label": pname, "kind": ptype, "uri": puri.or(ppath), "components": comps.len()}})];
+    let project = c.query_row("SELECT name, source_type FROM projects WHERE id = ?1", params![project_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()?;
+    let Some((pname, ptype)) = project else { return Err(anyhow!("project not found")) };
+    // Project source URIs and local paths are internal metadata. Do not select
+    // or serialize them into the shareable graph projection.
+    let mut nodes: Vec<Value> = vec![serde_json::json!({"id": format!("project:{project_id}"), "type": "project", "data": {"label": pname, "kind": ptype, "components": comps.len()}})];
     let mut out_edges: Vec<Value> = vec![];
     let mut seen_cves: std::collections::HashSet<String> = Default::default();
-    let mut fstmt = c.prepare("SELECT f.id, COALESCE(f.cve_id, f.vuln_id), f.vuln_id, f.severity, f.score, f.status, f.fix_versions, f.epss, f.kev, f.verified_at, f.engine FROM findings f WHERE f.component_id = ?1 AND f.status != 'ignored'")?;
+    let mut fstmt = c.prepare("SELECT f.id, COALESCE(f.cve_id, f.vuln_id), f.vuln_id, f.severity, f.score, f.status, f.fix_versions, f.epss, f.kev, f.verified_at, f.engine FROM findings f WHERE f.component_id = ?1 AND f.status IN ('open','in_progress')")?;
     for comp in &comps {
         let cid = format!("comp:{}", comp.id);
         let label = match &comp.version { Some(v) => format!("{}\n{}", comp.name, v), None => comp.name.clone() };
@@ -495,54 +669,125 @@ pub fn dependency_graph(db: &Db, project_id: &str) -> Result<Value> {
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<f64>>(4)?,
             r.get::<_, String>(5)?, json_vec::<String>(r.get(6)?), r.get::<_, Option<f64>>(7)?, bool_col(r, 8)?, r.get::<_, Option<String>>(9)?, r.get::<_, String>(10)?,
         )))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        // Evaluate all open candidate pairs for this component, including
+        // siblings and their CVE branches. Do this with the existing
+        // connection: calling the public DB helpers here would re-enter the
+        // non-reentrant lock. Corrupt/empty candidate pairs remain Unknown in
+        // the conservative evaluator instead of becoming a false negative.
+        let candidate_pairs = {
+            let mut candidate_stmt = c.prepare(
+                "SELECT fix_versions, COALESCE(cve_id, vuln_id) FROM findings WHERE component_id = ?1 AND status IN ('open','in_progress')",
+            )?;
+            let rows = candidate_stmt
+                .query_map(params![comp.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(candidate_stmt);
+            let mut pairs = Vec::with_capacity(rows.len());
+            for (raw_fixes, advisory_id) in rows {
+                let fixes = json_vec::<String>(Some(raw_fixes));
+                let cve_fixes = crate::findings::cve_fix_versions_conn(&c, &advisory_id);
+                pairs.push((fixes, cve_fixes));
+            }
+            pairs
+        };
+        let fix_evaluation = crate::findings::conservative_fix_target_evaluation(
+            comp.version.as_deref(),
+            &candidate_pairs,
+        );
         for (fid, vuln, raw_id, sev, score, status, fixes, epss, kev, verified_at, engine) in findings {
             let nid = format!("cve:{vuln}");
+            // A CVE node can be shared by findings on several components. Its
+            // scalar values must never be copied from the first finding: the
+            // per-finding values live on the vulnerability edges below.
             if seen_cves.insert(nid.clone()) {
-                let fix = fixes.first().cloned();
                 nodes.push(serde_json::json!({"id": nid, "type": "cve", "data": {
-                    "label": vuln, "severity": sev, "score": score, "epss": epss, "kev": kev, "fix": fix.clone(),
-                    "fix_available": fix.is_some(), "vuln_id": vuln,
+                    "label": vuln, "severity": null, "score": null, "epss": null, "kev": null,
+                    "fix": null, "fix_available": null, "vuln_id": vuln,
                 }}));
             }
-            // edge keeps per-finding context (status of this project's finding)
+            // Keep the complete finding context on the edge. In particular,
+            // `*` and versions that do not apply to the installed component
+            // must not become `fix_available=true` through `fix.is_some()`.
+            let (applicable_fix, fix_available) = match &fix_evaluation {
+                crate::version::FixTargetEvaluation::Target(target) => (Some(target.clone()), Some(true)),
+                crate::version::FixTargetEvaluation::NoApplicableFix => (None, Some(false)),
+                crate::version::FixTargetEvaluation::Unknown => (None, None),
+            };
             out_edges.push(serde_json::json!({
                 "id": format!("e:{fid}"), "source": cid, "target": nid, "kind": "vulnerability",
-                "data": {"finding_id": fid, "status": status, "severity": sev, "verified": verified_at.is_some(), "engine": engine, "raw_id": raw_id, "fix": fixes.first().cloned()}
+                "data": {
+                    "finding_id": fid, "status": status, "severity": sev, "verified": verified_at.is_some(),
+                    "engine": engine, "raw_id": raw_id, "score": score, "epss": epss, "kev": kev,
+                    "fix": applicable_fix, "fix_versions": fixes, "fix_available": fix_available,
+                }
             }));
         }
     }
     for (f, t) in &edges {
         out_edges.push(serde_json::json!({"id": format!("e:dep:{f}:{t}"), "source": format!("comp:{f}"), "target": format!("comp:{t}"), "kind": "dependency"}));
     }
-    Ok(serde_json::json!({"project_id": project_id, "nodes": nodes, "edges": out_edges, "note": "Edges come from the SBOM (lockfile) dependencies and recorded findings only. No hypothetical links."}))
+    let graph = serde_json::json!({"project_id": project_id, "nodes": nodes, "edges": out_edges, "note": "Edges come from the SBOM (lockfile) dependencies and recorded findings only. No hypothetical links."});
+    Ok(crate::models::sanitize_export_value(graph))
 }
 
-/// Run git to update a cloned repository (fast-forward only).
-pub async fn pull_git_repo(path: &str) -> Result<String> {
-    let out = tokio::process::Command::new("git").args(["-C", path, "pull", "--ff-only"]).output().await?;
-    if !out.status.success() {
-        return Err(anyhow!("git pull failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+/// Accept only remote Git transports. Local paths, helper protocols and
+/// option-like strings are not repository URLs and are rejected before Git is
+/// spawned. SCP-like `user@host:path` syntax remains supported.
+pub fn validate_git_url(url: &str) -> Result<()> {
+    anyhow::ensure!(!url.is_empty() && url.trim() == url && !url.chars().any(|c| c.is_whitespace() || c.is_control()), "invalid git URL: whitespace and surrounding text are not allowed");
+    anyhow::ensure!(!url.starts_with('-'), "invalid git URL: option-like values are not repositories");
+    if let Some((left, right)) = url.split_once(':') {
+        if left.contains('@') && !left.contains('/') && !right.is_empty() {
+            let username = left.split('@').next().unwrap_or_default();
+            anyhow::ensure!(!crate::models::is_credential_key(username), "invalid git URL: credential-like userinfo is not allowed");
+            anyhow::ensure!(!right.starts_with('-'), "invalid git URL: option-like repository path");
+            anyhow::ensure!(!crate::models::path_has_sensitive_credentials(right), "invalid git URL: sensitive path components are not allowed");
+            return Ok(());
+        }
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let parsed = reqwest::Url::parse(url).map_err(|_| anyhow!("invalid git URL: expected a remote HTTP(S), SSH or Git URL"))?;
+    let scheme = parsed.scheme();
+    anyhow::ensure!(matches!(scheme, "http" | "https" | "ssh" | "git" | "git+ssh"), "invalid git URL: unsupported transport scheme");
+    anyhow::ensure!(parsed.host_str().is_some(), "invalid git URL: missing host");
+    if matches!(scheme, "http" | "https") {
+        anyhow::ensure!(parsed.username().is_empty() && parsed.password().is_none(), "invalid git URL: credentials in HTTP(S) URLs are not allowed");
+    } else {
+        anyhow::ensure!(parsed.password().is_none(), "invalid git URL: passwords in repository URLs are not allowed");
+    }
+    anyhow::ensure!(
+        !crate::models::url_has_forbidden_export_credentials(&parsed),
+        "invalid git URL: credentials or sensitive query/path components are not allowed"
+    );
+    Ok(())
+}
+
+/// Run git to update a cloned repository (fast-forward only), with a bounded
+/// process and without copying raw stderr (which can contain credentials) into
+/// logs or errors.
+pub async fn pull_git_repo(path: &str) -> Result<String> {
+    let args = vec!["-C".into(), path.into(), "pull".into(), "--ff-only".into()];
+    let out = crate::scanners::run_cmd("git", &args, 120, &[("GIT_TERMINAL_PROMPT".into(), "0".into())]).await?;
+    if !out.success {
+        return Err(anyhow!("git pull failed with exit status {:?}", out.code));
+    }
+    Ok(out.stdout.trim().to_string())
 }
 
 /// Clone (or reuse) a git repository into the local cache directory.
 pub async fn ensure_git_repo(url: &str, cache_dir: &Path) -> Result<String> {
-    std::fs::create_dir_all(cache_dir)?;
+    validate_git_url(url)?;
+    crate::paths::ensure_parent_dirs(cache_dir)?;
     let slug: String = url.trim_end_matches('/').rsplit('/').next().unwrap_or("repo").trim_end_matches(".git").chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     let host: String = url.split('/').nth(2).unwrap_or("git").chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     let target = cache_dir.join(format!("{host}-{slug}"));
     if target.join(".git").exists() {
-        let _ = pull_git_repo(&target.to_string_lossy()).await;
+        pull_git_repo(&target.to_string_lossy()).await?;
         return Ok(target.to_string_lossy().to_string());
     }
-    let out = tokio::process::Command::new("git")
-        .args(["clone", "--depth", "1", url, &target.to_string_lossy()])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .await?;
-    if !out.status.success() {
-        return Err(anyhow!("git clone failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    let args = vec!["clone".into(), "--depth".into(), "1".into(), "--".into(), url.into(), target.to_string_lossy().to_string()];
+    let out = crate::scanners::run_cmd("git", &args, 120, &[("GIT_TERMINAL_PROMPT".into(), "0".into())]).await?;
+    if !out.success {
+        return Err(anyhow!("git clone failed with exit status {:?}", out.code));
     }
     Ok(target.to_string_lossy().to_string())
 }
@@ -550,6 +795,7 @@ pub async fn ensure_git_repo(url: &str, cache_dir: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn delete_project_reports_missing_id_instead_of_silent_ok() {
@@ -841,5 +1087,383 @@ mod tests {
         let v = serde_json::to_value(&stored).unwrap();
         assert_eq!(v["resolved_findings"], serde_json::json!(2));
         assert_eq!(v["ignored_findings"], serde_json::json!(1));
+    }
+
+    #[test]
+    fn component_active_detail_excludes_closed_statuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("trace.db")).unwrap();
+        let p = create_project(&db, &NewProject { name: "active detail".into(), ..Default::default() }).unwrap();
+        let ts = crate::db::now();
+        {
+            let c = db.lock();
+            c.execute("INSERT INTO components (id, project_id, name, version, ecosystem, created_at, updated_at) VALUES ('c1',?1,'vite','5.4.21','npm',?2,?2)", params![p.id, ts]).unwrap();
+            for (id, status) in [("open", "open"), ("wip", "in_progress"), ("resolved", "resolved"), ("verified", "verified"), ("ignored", "ignored")] {
+                c.execute("INSERT INTO findings (id, project_id, component_id, vuln_id, engine, status, first_seen, last_seen, status_changed_at) VALUES (?1,?2,'c1',?3,'test',?4,?5,?5,?5)", params![id, p.id, format!("CVE-{id}"), status, ts]).unwrap();
+            }
+        }
+        let (_, all) = component_detail(&db, "c1").unwrap().unwrap();
+        assert_eq!(all.len(), 5, "the display endpoint retains history");
+        let (_, active) = component_active_detail(&db, "c1").unwrap().unwrap();
+        let mut ids: Vec<_> = active.iter().map(|finding| finding.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec!["open", "wip"]);
+    }
+
+    #[test]
+    fn dependency_graph_only_contains_open_findings() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("trace.db")).unwrap();
+        let p = create_project(&db, &NewProject { name: "graph statuses".into(), ..Default::default() }).unwrap();
+        let ts = crate::db::now();
+        {
+            let c = db.lock();
+            c.execute(
+                "INSERT INTO components (id, project_id, name, version, ecosystem, created_at, updated_at) VALUES ('c1',?1,'vite','6.4.6','npm',?2,?2)",
+                params![p.id, ts],
+            ).unwrap();
+            for (id, status, severity) in [
+                ("f_open", "open", "high"),
+                ("f_wip", "in_progress", "medium"),
+                ("f_resolved", "resolved", "critical"),
+                ("f_verified", "verified", "critical"),
+                ("f_ignored", "ignored", "critical"),
+            ] {
+                c.execute(
+                    "INSERT INTO findings (id, project_id, component_id, vuln_id, engine, severity, status, first_seen, last_seen, status_changed_at) VALUES (?1,?2,'c1',?3,'test',?4,?5,?6,?6,?6)",
+                    params![id, p.id, format!("CVE-{id}"), severity, status, ts],
+                ).unwrap();
+            }
+            c.execute(
+                "UPDATE findings SET verified_at = ?1, resolved_at = ?1 WHERE id = 'f_verified'",
+                params![ts],
+            ).unwrap();
+        }
+
+        let graph = dependency_graph(&db, &p.id).unwrap();
+        let component = graph["nodes"].as_array().unwrap().iter().find(|n| n["id"] == "comp:c1").unwrap();
+        assert_eq!(component["data"]["open_findings"], serde_json::json!(2));
+        assert_eq!(component["data"]["severity"], serde_json::json!("high"));
+
+        let vulnerability_ids: Vec<String> = graph["edges"].as_array().unwrap().iter()
+            .filter(|e| e["kind"] == "vulnerability")
+            .map(|e| e["data"]["finding_id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(vulnerability_ids.len(), 2, "only open and in_progress findings belong in the graph: {vulnerability_ids:?}");
+        assert!(vulnerability_ids.contains(&"f_open".to_string()));
+        assert!(vulnerability_ids.contains(&"f_wip".to_string()));
+
+        let node_ids: Vec<String> = graph["nodes"].as_array().unwrap().iter()
+            .map(|n| n["id"].as_str().unwrap().to_string())
+            .collect();
+        for excluded in ["f_resolved", "f_verified", "f_ignored"] {
+            assert!(!vulnerability_ids.contains(&excluded.to_string()), "{excluded} must not be labeled open");
+            assert!(!node_ids.contains(&format!("cve:CVE-{excluded}")), "{excluded} must not leave an advisory node");
+        }
+    }
+
+    #[test]
+    fn dependency_graph_keeps_shared_cve_values_on_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("trace.db")).unwrap();
+        let p = create_project(&db, &NewProject { name: "shared graph".into(), ..Default::default() }).unwrap();
+        let ts = crate::db::now();
+        {
+            let c = db.lock();
+            for (id, name, version) in [("c1", "alpha", "1.0.0"), ("c2", "beta", "5.0.0")] {
+                c.execute(
+                    "INSERT INTO components (id, project_id, name, version, ecosystem, created_at, updated_at) VALUES (?1,?2,?3,?4,'npm',?5,?5)",
+                    params![id, p.id, name, version, ts],
+                ).unwrap();
+            }
+            for (fid, cid, score, kev, fix) in [
+                ("f1", "c1", 5.0, 0, "2.0.0"),
+                ("f2", "c2", 7.0, 1, "4.0.0"),
+            ] {
+                let fixes = serde_json::json!([fix]).to_string();
+                c.execute(
+                    "INSERT INTO findings (id, project_id, component_id, vuln_id, engine, severity, status, score, kev, fix_versions, first_seen, last_seen, status_changed_at) VALUES (?1,?2,?3,'CVE-SHARED','test','high','open',?4,?5,?6,?7,?7,?7)",
+                    params![fid, p.id, cid, score, kev, fixes, ts],
+                ).unwrap();
+            }
+        }
+
+        let graph = dependency_graph(&db, &p.id).unwrap();
+        let node = graph["nodes"].as_array().unwrap().iter()
+            .find(|n| n["id"] == "cve:CVE-SHARED").unwrap();
+        for key in ["severity", "score", "epss", "kev", "fix", "fix_available"] {
+            assert!(node["data"][key].is_null(), "shared node must not inherit first-finding {key}");
+        }
+        let edges = graph["edges"].as_array().unwrap();
+        let first = edges.iter().find(|e| e["data"]["finding_id"] == "f1").unwrap();
+        assert_eq!(first["data"]["score"], serde_json::json!(5.0));
+        assert_eq!(first["data"]["kev"], serde_json::json!(false));
+        assert_eq!(first["data"]["fix"], serde_json::json!("2.0.0"));
+        assert_eq!(first["data"]["fix_available"], serde_json::json!(true));
+        assert_eq!(first["data"]["fix_versions"], serde_json::json!(["2.0.0"]));
+        let second = edges.iter().find(|e| e["data"]["finding_id"] == "f2").unwrap();
+        assert_eq!(second["data"]["score"], serde_json::json!(7.0));
+        assert_eq!(second["data"]["kev"], serde_json::json!(true));
+        assert!(second["data"]["fix"].is_null(), "an older fix must not be offered for 5.0.0");
+        assert_eq!(second["data"]["fix_available"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn dependency_graph_keeps_unknown_fix_availability_for_bad_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("trace.db")).unwrap();
+        let p = create_project(&db, &NewProject { name: "graph unknown".into(), ..Default::default() }).unwrap();
+        let ts = crate::db::now();
+        {
+            let c = db.lock();
+            c.execute(
+                "INSERT INTO components (id, project_id, name, version, ecosystem, created_at, updated_at) VALUES ('c1',?1,'demo','1.0.0','npm',?2,?2)",
+                params![p.id, ts],
+            ).unwrap();
+            for (fid, fixes) in [("f1", "[\"2.0.0\"]"), ("f2", "[\"latest\"]")] {
+                c.execute(
+                    "INSERT INTO findings (id, project_id, component_id, vuln_id, engine, severity, status, fix_versions, first_seen, last_seen, status_changed_at) VALUES (?1,?2,'c1',?3,'test','high','open',?4,?5,?5,?5)",
+                    params![fid, p.id, format!("CVE-{fid}"), fixes, ts],
+                ).unwrap();
+            }
+        }
+        let assert_unknown = |graph: &Value| {
+            for fid in ["f1", "f2"] {
+                let edge = graph["edges"].as_array().unwrap().iter()
+                    .find(|edge| edge["data"]["finding_id"] == fid).unwrap();
+                assert!(edge["data"]["fix"].is_null(), "{fid} must not get a target: {edge}");
+                assert!(edge["data"]["fix_available"].is_null(), "{fid} must stay Unknown: {edge}");
+            }
+        };
+        assert_unknown(&dependency_graph(&db, &p.id).unwrap());
+        {
+            let c = db.lock();
+            c.execute(
+                "INSERT INTO cves (id, severity, fix_versions, created_at, updated_at) VALUES ('CVE-f1','high','[\"2.0.0\"]',?1,?1)",
+                params![ts],
+            ).unwrap();
+            c.execute("UPDATE findings SET fix_versions = '[\"3.0.0\"]' WHERE id = 'f2'", []).unwrap();
+        }
+        let valid = dependency_graph(&db, &p.id).unwrap();
+        for fid in ["f1", "f2"] {
+            let edge = valid["edges"].as_array().unwrap().iter()
+                .find(|edge| edge["data"]["finding_id"] == fid).unwrap();
+            assert_eq!(edge["data"]["fix"], serde_json::json!("3.0.0"));
+            assert_eq!(edge["data"]["fix_available"], serde_json::json!(true));
+        }
+        db.lock().execute("UPDATE cves SET fix_versions = 'not-json' WHERE id = 'CVE-f1'", []).unwrap();
+        assert_unknown(&dependency_graph(&db, &p.id).unwrap());
+        db.lock().execute("UPDATE components SET version = '1.0.0junk' WHERE id = 'c1'", []).unwrap();
+        assert_unknown(&dependency_graph(&db, &p.id).unwrap());
+    }
+
+    #[test]
+    fn git_urls_are_restricted_to_remote_transports() {
+        for valid in [
+            "https://github.com/example/repo.git",
+            "ssh://git@github.com/example/repo.git",
+            "git@github.com:example/repo.git",
+            "git://example.com/repo.git",
+        ] {
+            assert!(validate_git_url(valid).is_ok(), "{valid} must be accepted");
+        }
+        for invalid in [
+            "--upload-pack=touch /tmp/pwn",
+            "file:///tmp/repo",
+            "/tmp/repo",
+            "https://user:secret@example.com/repo.git",
+            "https://",
+        ] {
+            assert!(validate_git_url(invalid).is_err(), "{invalid} must be rejected");
+        }
+    }
+
+    #[test]
+    fn project_create_and_update_reject_credential_source_uris() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("trace.db")).unwrap();
+        let invalid = [
+            "https://user:secret@example.com/repo.git",
+            "https://example.com/repo.git?token=secret",
+            "https://example.com/token/secret",
+            "ssh://git:secret@example.com/repo.git",
+            "git@github.com:example/token/secret",
+            "https://example.com/repo.git?access%5Ftoken=secret",
+        ];
+        for uri in invalid {
+            let req = NewProject {
+                name: format!("invalid-{uri}"), source_type: "git".into(),
+                source_uri: Some(uri.into()), ..Default::default()
+            };
+            let err = create_project(&db, &req).unwrap_err().to_string();
+            assert!(!err.contains("secret"), "URI validation reflected a secret: {err}");
+        }
+        let project = create_project(&db, &NewProject {
+            name: "valid-git".into(), source_type: "git".into(),
+            source_uri: Some("https://github.com/example/repo.git".into()),
+            ..Default::default()
+        }).unwrap();
+        for uri in invalid {
+            let err = update_project(&db, &project.id, None, None, None, Some(uri), None, None)
+                .unwrap_err().to_string();
+            assert!(!err.contains("secret"), "URI update reflected a secret: {err}");
+        }
+        assert_eq!(
+            get_project(&db, &project.id).unwrap().unwrap().source_uri.as_deref(),
+            Some("https://github.com/example/repo.git"),
+            "failed updates must not overwrite the stored URI"
+        );
+    }
+
+    #[test]
+    fn dependency_graph_omits_source_secrets_for_two_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("trace.db")).unwrap();
+        let p1 = create_project(&db, &NewProject {
+            name: "graph secret one".into(), source_type: "git".into(),
+            source_uri: Some("https://github.com/example/one.git".into()),
+            ..Default::default()
+        }).unwrap();
+        let p2 = create_project(&db, &NewProject {
+            name: "graph secret two".into(), source_type: "git".into(),
+            source_uri: Some("https://github.com/example/two.git".into()),
+            ..Default::default()
+        }).unwrap();
+        let secrets = [
+            (&p1, "https://user:secret-one@example.com/one.git?token=query-one", "/private/one"),
+            (&p2, "https://user:secret-two@example.com/two.git?token=query-two", "/private/two"),
+        ];
+        {
+            let c = db.lock();
+            for (project, uri, path) in &secrets {
+                c.execute(
+                    "UPDATE projects SET source_uri = ?2, local_path = ?3 WHERE id = ?1",
+                    params![project.id, uri, path],
+                ).unwrap();
+            }
+        }
+        for (project, uri, path) in &secrets {
+            let graph = dependency_graph(&db, &project.id).unwrap();
+            let text = serde_json::to_string(&graph).unwrap();
+            assert!(!text.contains(uri), "raw source URI leaked: {text}");
+            assert!(!text.contains(path), "raw local path leaked: {text}");
+            let project_node = graph["nodes"].as_array().unwrap().iter()
+                .find(|node| node["type"] == "project").unwrap();
+            assert!(project_node["data"].get("uri").is_none(), "graph retained a uri field");
+        }
+    }
+
+    fn stored_metadata(db: &Db, component_id: &str) -> Option<Value> {
+        let c = db.lock();
+        let raw: Option<String> = c.query_row(
+            "SELECT metadata FROM components WHERE id = ?1",
+            params![component_id],
+            |r| r.get(0),
+        ).unwrap();
+        raw.map(|raw| serde_json::from_str(&raw).unwrap())
+    }
+
+    fn stored_component_id(db: &Db, project_id: &str, name: &str) -> String {
+        let c = db.lock();
+        c.query_row(
+            "SELECT id FROM components WHERE project_id = ?1 AND name = ?2",
+            params![project_id, name],
+            |r| r.get(0),
+        ).unwrap()
+    }
+
+    #[test]
+    fn store_inventory_produces_cyclonedx_metadata_and_preserves_explicit_owner() {
+        let db = Db::open_in_memory().unwrap();
+        let p = create_project(&db, &NewProject { name: "metadata".into(), ..Default::default() }).unwrap();
+        let ts = now();
+        let legacy = Component {
+            id: "legacy".into(), project_id: p.id.clone(), name: "demo".into(),
+            version: Some("1.0.0".into()), ecosystem: "npm".into(),
+            purl: Some("pkg:npm/demo@1.0.0".into()), created_at: ts.clone(), updated_at: ts,
+            ..Default::default()
+        };
+        store_inventory(&db, &p.id, None, &[legacy], &[], Some("test")).unwrap();
+        crate::findings::replace_component_metadata(&db, "legacy", &json!({"owner": "explicit:owner"})).unwrap();
+
+        let doc = json!({
+            "bomFormat": "CycloneDX", "specVersion": "1.5",
+            "components": [{
+                "bom-ref": "pkg-1", "name": "demo", "version": "1.0.0", "purl": "pkg:npm/demo@1.0.0",
+                "properties": [
+                    {"name": "ephemora:install_path", "value": "/opt/demo"},
+                    {"name": "owner", "value": "sbom:owner"},
+                    {"name": "managed_by", "value": "system"},
+                    {"name": "usage_signal", "value": "internal-only"}
+                ]
+            }]
+        });
+        let parsed = crate::scanners::sbom::parse_sbom(&doc.to_string(), &p.id).unwrap();
+        store_inventory(&db, &p.id, Some(&doc.to_string()), &parsed.components, &parsed.edges, Some("test")).unwrap();
+        let id = stored_component_id(&db, &p.id, "demo");
+        assert_eq!(id, "legacy", "inventory identity must remain stable");
+        let metadata = stored_metadata(&db, &id).unwrap();
+        assert_eq!(metadata.get("location"), Some(&json!("/opt/demo")));
+        assert_eq!(metadata.get("owner"), Some(&json!("explicit:owner")), "explicit API metadata wins");
+        assert_eq!(metadata.get("managed_by"), Some(&json!("system")));
+        assert_eq!(metadata.get("usage_signal"), Some(&json!("internal-only")));
+    }
+
+    #[test]
+    fn store_inventory_produces_spdx_external_reference_metadata() {
+        let db = Db::open_in_memory().unwrap();
+        let p = create_project(&db, &NewProject { name: "spdx-metadata".into(), ..Default::default() }).unwrap();
+        let doc = json!({
+            "spdxVersion": "SPDX-2.3", "SPDXID": "SPDXRef-DOCUMENT",
+            "packages": [{
+                "SPDXID": "SPDXRef-pkg", "name": "demo", "versionInfo": "1.0.0",
+                "externalRefs": [
+                    {"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl", "referenceLocator": "pkg:npm/demo@1.0.0"},
+                    {"referenceCategory": "EPHEMORA", "referenceType": "ephemora:install_path", "referenceLocator": "/opt/spdx"},
+                    {"referenceCategory": "EPHEMORA", "referenceType": "owner_user", "referenceLocator": "root"},
+                    {"referenceCategory": "EPHEMORA", "referenceType": "owner_group", "referenceLocator": "wheel"}
+                ]
+            }]
+        });
+        let parsed = crate::scanners::sbom::parse_sbom(&doc.to_string(), &p.id).unwrap();
+        store_inventory(&db, &p.id, Some(&doc.to_string()), &parsed.components, &parsed.edges, Some("test")).unwrap();
+        let id = stored_component_id(&db, &p.id, "demo");
+        let metadata = stored_metadata(&db, &id).unwrap();
+        assert_eq!(metadata.get("location"), Some(&json!("/opt/spdx")));
+        assert_eq!(metadata.get("owner_user"), Some(&json!("root")));
+        assert_eq!(metadata.get("owner_group"), Some(&json!("wheel")));
+    }
+
+    #[test]
+    fn store_inventory_metadata_ambiguity_unknown_and_legacy_stay_null() {
+        let db = Db::open_in_memory().unwrap();
+        let p = create_project(&db, &NewProject { name: "metadata-unknown".into(), ..Default::default() }).unwrap();
+        let ts = now();
+        let comp = Component {
+            id: "c1".into(), project_id: p.id.clone(), name: "demo".into(),
+            version: Some("1.0.0".into()), ecosystem: "generic".into(),
+            created_at: ts.clone(), updated_at: ts, ..Default::default()
+        };
+        let ambiguous = json!({
+            "bomFormat": "CycloneDX", "components": [
+                {"bom-ref": "other-1", "name": "demo", "version": "1.0.0", "properties": [{"name": "location", "value": "/one"}]},
+                {"bom-ref": "other-2", "name": "demo", "version": "1.0.0", "properties": [{"name": "location", "value": "/two"}]}
+            ]
+        });
+        store_inventory(&db, &p.id, Some(&ambiguous.to_string()), &[comp.clone()], &[], Some("test")).unwrap();
+        assert_eq!(stored_metadata(&db, "c1"), None, "duplicate identity must not select a path");
+
+        let unknown = json!({
+            "bomFormat": "CycloneDX", "components": [{
+                "bom-ref": "c1", "name": "demo", "version": "1.0.0",
+                "properties": [{"name": "location", "value": "unknown"}]
+            }]
+        });
+        store_inventory(&db, &p.id, Some(&unknown.to_string()), &[comp.clone()], &[], Some("test")).unwrap();
+        assert_eq!(stored_metadata(&db, "c1"), None, "unknown values stay null");
+
+        let legacy = Component { id: "legacy-2".into(), name: "legacy-only".into(), ..comp };
+        store_inventory(&db, &p.id, None, &[legacy], &[], Some("test")).unwrap();
+        assert_eq!(stored_metadata(&db, "legacy-2"), None, "legacy inventory without SBOM remains unknown");
     }
 }

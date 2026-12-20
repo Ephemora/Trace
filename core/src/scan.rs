@@ -8,7 +8,7 @@ use crate::models::*;
 use crate::scanners::{self, grype, sbom, trivy, RawFinding, ENGINE_GRYPE, ENGINE_OSV, ENGINE_SYFT, ENGINE_TRIVY};
 use crate::sources::osv as osv_src;
 use anyhow::{anyhow, Result};
-use rusqlite::params;
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -21,12 +21,64 @@ pub struct ScanRequest {
     pub use_network: bool,
 }
 
-pub fn cache_dir(db: &Db) -> PathBuf {
-    let dir = db.setting_str("data_dir", "");
-    let base = if dir.is_empty() { std::env::temp_dir().join("ephemora-trace") } else { PathBuf::from(dir) };
-    let c = base.join("cache");
-    let _ = std::fs::create_dir_all(&c);
-    c
+/// The global pause is a network gate, not a reason to reject an otherwise
+/// local scan. Missing or malformed pause state fails closed.
+fn global_network_gate_open(db: &Db) -> bool {
+    matches!(crate::sources::service_paused(db), Ok(false))
+}
+
+impl ScanRequest {
+    /// Construct the request used by API, CLI and engine entry points without
+    /// changing their public shapes. Capability-specific gates are evaluated
+    /// by `ScanNetworkPolicy` when the scan runs.
+    pub(crate) fn for_entry_point(db: &Db, trigger: impl Into<String>) -> Self {
+        Self { trigger: trigger.into(), use_network: global_network_gate_open(db) }
+    }
+
+    /// Apply the global policy even for direct `run_scan` callers. An explicit
+    /// `false` can never be upgraded by database settings.
+    fn effective_for_db(&self, db: &Db) -> Self {
+        Self {
+            trigger: self.trigger.clone(),
+            use_network: self.use_network && global_network_gate_open(db),
+        }
+    }
+}
+
+/// Network permission is capability-scoped. The global request/pause gate is
+/// independent of OSV's offline setting and source gate: disabling OSV must
+/// not accidentally disable Git, image, Grype or Trivy network access (and
+/// vice versa). Every read defaults to closed when its gate is unavailable.
+struct ScanNetworkPolicy<'a> {
+    db: &'a Db,
+    requested: bool,
+}
+
+impl<'a> ScanNetworkPolicy<'a> {
+    fn new(db: &'a Db, requested: bool) -> Self {
+        Self { db, requested }
+    }
+
+    /// Git, image/Syft, Grype and Trivy share only the explicit request and
+    /// global pause gate. OSV-specific settings do not affect these paths.
+    fn general(&self) -> bool {
+        self.requested && global_network_gate_open(self.db)
+    }
+
+    /// OSV network access additionally requires an explicit JSON `false` for
+    /// `osv_offline` and a valid, enabled OSV source gate. Missing/malformed
+    /// values therefore select the existing offline scanner mode.
+    fn osv(&self) -> bool {
+        self.general()
+            && !self.db.setting_bool_strict("osv_offline", true)
+            && crate::sources::source_gate(self.db, "osv").is_ok()
+    }
+}
+
+pub fn cache_dir(_db: &Db) -> Result<PathBuf> {
+    // Cache and cloned repositories belong to the configured application data
+    // directory, never to a shared fixed /tmp path or a custom DB parent.
+    Ok(crate::paths::ensure_cache_dir()?)
 }
 
 pub fn resolve_source_path(db: &Db, project: &Project) -> Result<PathBuf> {
@@ -40,7 +92,7 @@ pub fn resolve_source_path(db: &Db, project: &Project) -> Result<PathBuf> {
         "git" => {
             let url = project.source_uri.clone().ok_or_else(|| anyhow!("This project has no git URL"))?;
             let _ = project.local_path.clone().filter(|l| Path::new(l).join(".git").exists());
-            let target = cache_dir(db).join("git").join(format!("{}-{}", project.id.chars().take(8).collect::<String>(), url.trim_end_matches('/').rsplit('/').next().unwrap_or("repo").trim_end_matches(".git").chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>()));
+            let target = cache_dir(db)?.join("git").join(format!("{}-{}", project.id.chars().take(8).collect::<String>(), url.trim_end_matches('/').rsplit('/').next().unwrap_or("repo").trim_end_matches(".git").chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>()));
             Ok(target)
         }
         other => Err(anyhow!("Source type {other} is scanned through its SBOM instead")),
@@ -168,6 +220,27 @@ struct SbomFileMerge {
     warnings: Vec<String>,
 }
 
+fn merge_component_metadata_sidecar(
+    target: &mut Vec<(String, scanners::metadata::Entries)>,
+    component_id: &str,
+    incoming: scanners::metadata::Entries,
+) -> bool {
+    if incoming.is_empty() { return false; }
+    let before = target.iter()
+        .find(|(id, _)| id == component_id)
+        .map(|(_, entries)| scanners::metadata::extract_metadata(entries.clone()))
+        .unwrap_or_default();
+    match target.iter_mut().find(|(id, _)| id == component_id) {
+        Some((_, current)) => current.extend(incoming),
+        None => target.push((component_id.to_string(), incoming)),
+    }
+    let after = target.iter()
+        .find(|(id, _)| id == component_id)
+        .map(|(_, entries)| scanners::metadata::extract_metadata(entries.clone()))
+        .unwrap_or_default();
+    before != after
+}
+
 /// Ingest standalone SBOM files (`*.cdx.json` / `*.spdx.json`) found in the
 /// project tree into the scan's inventory document. Components are merged by
 /// package identity (ecosystem, name, version):
@@ -194,6 +267,7 @@ fn merge_standalone_sboms(project: &Project, root: &Path, current: &str) -> Resu
     let parsed = sbom::parse_sbom(current, &project.id)?;
     let mut comps = parsed.components;
     let edges = parsed.edges;
+    let mut component_metadata_entries = parsed.component_metadata_entries;
     for f in &files {
         let rel = f.strip_prefix(root).unwrap_or(f).to_string_lossy().to_string();
         let content = match read_sbom_file(f, sbom::SBOM_FILE_MAX_BYTES) {
@@ -203,7 +277,12 @@ fn merge_standalone_sboms(project: &Project, root: &Path, current: &str) -> Resu
         match sbom::parse_sbom(&content, &project.id) {
             Ok(parsed_file) => {
                 let label = format!("{} SBOM", parsed_file.format);
+                let file_metadata = parsed_file.component_metadata_entries.clone();
                 for c in parsed_file.components {
+                    let incoming = file_metadata.iter()
+                        .find(|(id, _)| id == &c.id)
+                        .map(|(_, metadata)| metadata.clone())
+                        .unwrap_or_default();
                     let exists = |x: &Component| {
                         x.ecosystem.eq_ignore_ascii_case(&c.ecosystem)
                             && x.name.eq_ignore_ascii_case(&c.name)
@@ -216,9 +295,14 @@ fn merge_standalone_sboms(project: &Project, root: &Path, current: &str) -> Resu
                         if existing.purl.is_none() && c.purl.is_some() { existing.purl = c.purl.clone(); touched = true; }
                         if existing.license.is_none() && c.license.is_some() { existing.license = c.license.clone(); touched = true; }
                         if existing.cpe.is_none() && c.cpe.is_some() { existing.cpe = c.cpe.clone(); touched = true; }
+                        if merge_component_metadata_sidecar(&mut component_metadata_entries, &existing.id, incoming) {
+                            touched = true;
+                        }
                         if touched { summary.enriched += 1; }
                     } else {
+                        let id = c.id.clone();
                         comps.push(Component { direct: false, found_by: Some(label.clone()), ..c });
+                        component_metadata_entries.push((id, incoming));
                         summary.added += 1;
                     }
                 }
@@ -230,7 +314,11 @@ fn merge_standalone_sboms(project: &Project, root: &Path, current: &str) -> Resu
         // Nothing changed: keep the original document byte-for-byte.
         return Ok((current.to_string(), summary));
     }
-    let doc = sbom::export_cyclonedx(project, &comps, &edges, &[]);
+    let component_metadata: Vec<(String, serde_json::Map<String, Value>)> = component_metadata_entries
+        .into_iter()
+        .map(|(id, entries)| (id, scanners::metadata::extract_metadata(entries)))
+        .collect();
+    let doc = sbom::export_cyclonedx_with_metadata(project, &comps, &edges, &[], &component_metadata);
     Ok((doc.to_string(), summary))
 }
 
@@ -241,36 +329,249 @@ fn purl_to_type_eco(eco: &str) -> &'static str {
     }
 }
 
+const SCAN_LEASE_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+const SCAN_LEASE_STALE_AFTER_MINUTES: i64 = 2;
+
+#[derive(Debug, Clone)]
+struct ScanLeaseRow {
+    run_id: String,
+    owner_id: String,
+    owner_pid: i64,
+    owner_started_at: String,
+    heartbeat_at: String,
+}
+
+fn scan_lease_row(c: &Connection, project_id: &str) -> Result<Option<ScanLeaseRow>> {
+    let row = c.query_row(
+        "SELECT run_id, owner_id, owner_pid, owner_started_at, heartbeat_at FROM scan_leases WHERE project_id = ?1",
+        params![project_id],
+        |r| Ok(ScanLeaseRow {
+            run_id: r.get(0)?,
+            owner_id: r.get(1)?,
+            owner_pid: r.get(2)?,
+            owner_started_at: r.get(3)?,
+            heartbeat_at: r.get(4)?,
+        }),
+    ).optional()?;
+    Ok(row)
+}
+
+/// Liveness is fail-closed: malformed timestamps, invalid PIDs and unknown
+/// liveness results preserve the lease. A recent heartbeat is required when a
+/// PID is alive, which also covers PID reuse by an unrelated process.
+fn scan_lease_is_live(row: &ScanLeaseRow) -> bool {
+    if scanners::scan_is_registered(&row.run_id) { return true; }
+    let Some(owner_started) = parse_dt(&row.owner_started_at) else { return true; };
+    let Some(heartbeat) = parse_dt(&row.heartbeat_at) else { return true; };
+    if heartbeat < owner_started || row.owner_pid <= 0 { return true; }
+    let Ok(pid) = u32::try_from(row.owner_pid) else { return true; };
+    if !crate::engine::pid_alive(pid) { return false; }
+    chrono::Utc::now().signed_duration_since(heartbeat)
+        <= chrono::Duration::minutes(SCAN_LEASE_STALE_AFTER_MINUTES)
+}
+
+fn clear_stale_scan_lease(c: &Connection, project_id: &str, row: &ScanLeaseRow) -> Result<()> {
+    c.execute(
+        "UPDATE scan_runs SET status = 'failed', error = 'Interrupted by stale scan lease', finished_at = ?2 \
+         WHERE id = ?1 AND status = 'running' AND owner_id = ?3 AND owner_pid = ?4",
+        params![row.run_id, now(), row.owner_id, row.owner_pid],
+    )?;
+    c.execute(
+        "DELETE FROM scan_leases WHERE project_id = ?1 AND run_id = ?2 AND owner_id = ?3 AND owner_pid = ?4",
+        params![project_id, row.run_id, row.owner_id, row.owner_pid],
+    )?;
+    c.execute("DELETE FROM scan_progress WHERE run_id = ?1", params![row.run_id])?;
+    Ok(())
+}
+
+struct ScanLeaseGuard<'a> {
+    db: &'a Db,
+    project_id: String,
+    run_id: String,
+    owner_id: String,
+    owner_pid: u32,
+    armed: bool,
+}
+
+impl ScanLeaseGuard<'_> {
+    fn disarm(&mut self) { self.armed = false; }
+}
+
+impl Drop for ScanLeaseGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed { return; }
+        let _ = self.db.tx(|tx| {
+            let deleted = tx.execute(
+                "DELETE FROM scan_leases WHERE project_id = ?1 AND run_id = ?2 AND owner_id = ?3 AND owner_pid = ?4",
+                params![self.project_id, self.run_id, self.owner_id, self.owner_pid],
+            )?;
+            if deleted > 0 {
+                tx.execute(
+                    "UPDATE scan_runs SET status = 'failed', error = COALESCE(error, 'Interrupted scan'), finished_at = ?2 \
+                     WHERE id = ?1 AND status = 'running' AND owner_id = ?3 AND owner_pid = ?4",
+                    params![self.run_id, now(), self.owner_id, self.owner_pid],
+                )?;
+                tx.execute("DELETE FROM scan_progress WHERE run_id = ?1", params![self.run_id])?;
+            }
+            Ok(())
+        });
+    }
+}
+
+fn acquire_scan_lease<'a>(
+    db: &'a Db,
+    project_id: &str,
+    run_id: &str,
+    req: &ScanRequest,
+    owner_id: &str,
+    owner_pid: u32,
+    owner_started_at: &str,
+    started_at: &str,
+) -> Result<ScanLeaseGuard<'a>> {
+    db.tx(|tx| {
+        if let Some(existing) = scan_lease_row(tx, project_id)? {
+            if scan_lease_is_live(&existing) {
+                return Err(anyhow!("A scan for this project is already running"));
+            }
+            clear_stale_scan_lease(tx, project_id, &existing)?;
+        } else {
+            // Legacy running rows predate scan_leases. Preserve unknown owners;
+            // reclaim only rows with a usable owner and demonstrably stale state.
+            let legacy: Vec<(String, Option<String>, Option<i64>, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, owner_id, owner_pid, started_at FROM scan_runs WHERE project_id = ?1 AND status = 'running'",
+                )?;
+                let rows = stmt.query_map(params![project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            };
+            for (legacy_run_id, legacy_owner, legacy_pid, legacy_started) in legacy {
+                let (Some(legacy_owner), Some(legacy_pid)) = (legacy_owner, legacy_pid) else {
+                    return Err(anyhow!("A scan for this project is already running"));
+                };
+                let row = ScanLeaseRow {
+                    run_id: legacy_run_id,
+                    owner_id: legacy_owner,
+                    owner_pid: legacy_pid,
+                    owner_started_at: legacy_started.clone(),
+                    heartbeat_at: legacy_started,
+                };
+                if scan_lease_is_live(&row) {
+                    return Err(anyhow!("A scan for this project is already running"));
+                }
+                clear_stale_scan_lease(tx, project_id, &row)?;
+            }
+        }
+
+        let trigger = if req.trigger.is_empty() { "manual" } else { req.trigger.as_str() };
+        tx.execute(
+            "INSERT INTO scan_runs (id, project_id, status, trigger, started_at, owner_id, owner_pid) VALUES (?1, ?2, 'running', ?3, ?4, ?5, ?6)",
+            params![run_id, project_id, trigger, started_at, owner_id, owner_pid],
+        )?;
+        tx.execute(
+            "INSERT INTO scan_leases (project_id, run_id, owner_id, owner_pid, owner_started_at, heartbeat_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![project_id, run_id, owner_id, owner_pid, owner_started_at, started_at],
+        )?;
+        Ok(())
+    })?;
+    Ok(ScanLeaseGuard {
+        db,
+        project_id: project_id.to_string(),
+        run_id: run_id.to_string(),
+        owner_id: owner_id.to_string(),
+        owner_pid,
+        armed: true,
+    })
+}
+
+fn ensure_scan_lease_owned(db: &Db, project_id: &str, run_id: &str, owner_id: &str, owner_pid: u32) -> Result<()> {
+    let c = db.lock();
+    let owned: Option<i64> = c.query_row(
+        "SELECT 1 FROM scan_leases l JOIN scan_runs r ON r.id = l.run_id \
+         WHERE l.project_id = ?1 AND l.run_id = ?2 AND l.owner_id = ?3 AND l.owner_pid = ?4 AND r.status = 'running'",
+        params![project_id, run_id, owner_id, owner_pid],
+        |r| r.get(0),
+    ).optional()?;
+    if owned.is_some() { Ok(()) } else { Err(anyhow!("scan lease ownership lost")) }
+}
+
+async fn heartbeat_scan_lease(db: &Db, project_id: String, run_id: String, owner_id: String, owner_pid: u32) {
+    let mut interval = tokio::time::interval(SCAN_LEASE_HEARTBEAT_INTERVAL);
+    interval.tick().await; // the acquisition already wrote the initial heartbeat
+    loop {
+        interval.tick().await;
+        let _ = db.tx(|tx| {
+            tx.execute(
+                "UPDATE scan_leases SET heartbeat_at = ?1 WHERE project_id = ?2 AND run_id = ?3 AND owner_id = ?4 AND owner_pid = ?5",
+                params![now(), project_id.as_str(), run_id.as_str(), owner_id.as_str(), owner_pid],
+            )?;
+            Ok(())
+        });
+    }
+}
+
 pub async fn run_scan(db: &Db, project_id: &str, req: &ScanRequest) -> Result<ScanRun> {
+    let owner_id = format!("process:{}:{}", std::process::id(), new_id());
+    let owner_started_at = now();
+    run_scan_with_owner_and_start(db, project_id, req, &owner_id, std::process::id(), &owner_started_at).await
+}
+
+pub async fn run_scan_with_owner(db: &Db, project_id: &str, req: &ScanRequest, owner_id: &str, owner_pid: u32) -> Result<ScanRun> {
+    let owner_started_at = now();
+    run_scan_with_owner_and_start(db, project_id, req, owner_id, owner_pid, &owner_started_at).await
+}
+
+/// Run a scan with an explicit owner-start identity. Engine callers pass their
+/// instance start time; the compatibility wrapper uses the run start time.
+pub async fn run_scan_with_owner_and_start(
+    db: &Db,
+    project_id: &str,
+    req: &ScanRequest,
+    owner_id: &str,
+    owner_pid: u32,
+    owner_started_at: &str,
+) -> Result<ScanRun> {
     let started = std::time::Instant::now();
     let started_at = now();
     let project = crate::projects::get_project(db, project_id)?.ok_or_else(|| anyhow!("Project not found"))?;
     let run_id = new_id();
-    {
-        let c = db.lock();
-        c.execute(
-            "INSERT INTO scan_runs (id, project_id, status, trigger, started_at) VALUES (?1, ?2, 'running', ?3, ?4)",
-            params![run_id, project_id, if req.trigger.is_empty() { "manual" } else { &req.trigger }, started_at],
-        )?;
-    }
-    let result = run_scan_inner(db, &project, run_id.clone(), req).await;
+    let mut lease = acquire_scan_lease(db, project_id, &run_id, req, owner_id, owner_pid, owner_started_at, &started_at)?;
+    let registration = scanners::register_scan(&run_id);
+    // Keep the large scan state machine off the caller's stack. CLI and test
+    // threads can have small stacks even when the scan itself is short-lived.
+    let scan_project = project.clone();
+    let scan_run_id = run_id.clone();
+    let scan = Box::pin(async move {
+        run_scan_inner(db, &scan_project, scan_run_id, req, owner_id, owner_pid).await
+    });
+    let heartbeat = heartbeat_scan_lease(db, project_id.to_string(), run_id.clone(), owner_id.to_string(), owner_pid);
+    let result = scanners::with_scan_cancellation(
+        registration.token(),
+        async {
+            tokio::select! {
+                result = scan => result,
+                _ = heartbeat => unreachable!("scan heartbeat stopped"),
+            }
+        },
+    ).await;
+    drop(registration);
     let duration_ms = started.elapsed().as_millis() as i64;
     match result {
         Ok(mut run) => {
             run.duration_ms = Some(duration_ms);
-            save_run(db, &run)?;
+            if run.finished_at.is_none() { run.finished_at = Some(now()); }
+            save_run(db, &run, owner_id, owner_pid)?;
+            lease.disarm();
             finish_run(db, &run, &project)?;
-            // the scan is no longer running: drop its live progress row
-            crate::db::delete_scan_progress(db, &run.project_id);
             Ok(run)
         }
         Err((mut run, e)) => {
             run.status = "failed".into();
             run.error = Some(format!("{e:#}"));
             run.duration_ms = Some(duration_ms);
-            save_run(db, &run)?;
-            // a failed scan is also a finished scan: drop the progress row
-            crate::db::delete_scan_progress(db, &run.project_id);
+            if run.finished_at.is_none() { run.finished_at = Some(now()); }
+            save_run(db, &run, owner_id, owner_pid)?;
+            lease.disarm();
             Err(anyhow!("Scan failed: {e:#}"))
         }
     }
@@ -284,13 +585,22 @@ fn set_step(db: &Db, project_id: &str, run_id: &str, step: &str, detail: &str) {
     db.emit(&serde_json::json!({"kind": "scan", "project_id": project_id, "step": step, "detail": detail}).to_string());
 }
 
-fn save_run(db: &Db, run: &ScanRun) -> Result<()> {
-    let c = db.lock();
-    c.execute(
-        "UPDATE scan_runs SET status=?2, engines=?3, components=?4, findings_total=?5, findings_new=?6, resolved_now=?7, verified_now=?8, reopened=?9, error=?10, finished_at=?11, duration_ms=?12 WHERE id=?1",
-        params![run.id, run.status, to_json(&run.engines), run.components, run.findings_total, run.findings_new, run.resolved_now, run.verified_now, run.reopened, run.error, run.finished_at, run.duration_ms],
-    )?;
-    Ok(())
+fn save_run(db: &Db, run: &ScanRun, owner_id: &str, owner_pid: u32) -> Result<()> {
+    db.tx(|tx| {
+        let updated = tx.execute(
+            "UPDATE scan_runs SET status=?2, engines=?3, components=?4, findings_total=?5, findings_new=?6, resolved_now=?7, verified_now=?8, reopened=?9, error=?10, finished_at=?11, duration_ms=?12 \
+             WHERE id=?1 AND status='running' AND owner_id=?13 AND owner_pid=?14",
+            params![run.id, run.status, to_json(&run.engines), run.components, run.findings_total, run.findings_new, run.resolved_now, run.verified_now, run.reopened, run.error, run.finished_at, run.duration_ms, owner_id, owner_pid],
+        )?;
+        if updated != 1 { return Err(anyhow!("scan lease ownership lost")); }
+        let deleted = tx.execute(
+            "DELETE FROM scan_leases WHERE project_id=?1 AND run_id=?2 AND owner_id=?3 AND owner_pid=?4",
+            params![run.project_id, run.id, owner_id, owner_pid],
+        )?;
+        if deleted != 1 { return Err(anyhow!("scan lease is missing")); }
+        tx.execute("DELETE FROM scan_progress WHERE run_id=?1", params![run.id])?;
+        Ok(())
+    })
 }
 
 fn scan_notification_fields(run: &ScanRun, project: &Project, ok: bool) -> crate::feed::NotificationFields {
@@ -406,7 +716,7 @@ struct Prepared {
     excl: crate::exclude::Excludes,
 }
 
-async fn prepare_source(db: &Db, project: &Project, run: &mut ScanRun, req: &ScanRequest) -> Result<Option<Prepared>, anyhow::Error> {
+async fn prepare_source(db: &Db, project: &Project, run: &mut ScanRun, policy: &ScanNetworkPolicy<'_>) -> Result<Option<Prepared>, anyhow::Error> {
     let timeout = db.setting_i64("scanner_timeout_seconds", 900).clamp(30, 7200);
     let mut syft_ok = false;
     let mut sbom_text;
@@ -428,6 +738,13 @@ async fn prepare_source(db: &Db, project: &Project, run: &mut ScanRun, req: &Sca
             let image = project.source_uri.clone().ok_or_else(|| anyhow!("Image reference missing"))?;
             if !scanners::engine_on(db, "syft") || !scanners::engine_available(ENGINE_SYFT) {
                 return Err(anyhow!("Scanning container images requires Syft. Install syft and make sure it is on your PATH (see docs/SCANNERS.md)."));
+            }
+            if !policy.general() {
+                // Syft's image target is `registry:<image>` and can pull from a
+                // registry. Stop before Syft is invoked.
+                let message = "Network access is disabled (use_network=false); container image scanning requires network access";
+                run.engines.push(EngineOutcome { engine: ENGINE_SYFT.into(), status: "error".into(), version: None, detail: message.into(), findings: 0, duration_ms: 0 });
+                return Err(anyhow!(message));
             }
             let t0 = std::time::Instant::now();
             set_step(db, &project.id, &run.id, "syft", "generating SBOM from container image with Syft");
@@ -464,7 +781,7 @@ async fn prepare_source(db: &Db, project: &Project, run: &mut ScanRun, req: &Sca
                     // Persist like other projects: SBOM text goes into the sboms
                     // table (store_inventory), plus a file on disk in the cache
                     // that local_path points at (like imported SBOMs).
-                    let dir = cache_dir(db).join("machine");
+                    let dir = cache_dir(db)?.join("machine");
                     let p = dir.join(format!("{}.cdx.json", project.id));
                     let persist = (|| -> Result<()> {
                         std::fs::create_dir_all(&dir)?;
@@ -522,16 +839,34 @@ async fn prepare_source(db: &Db, project: &Project, run: &mut ScanRun, req: &Sca
             let p = if project.source_type == "git" {
                 let url = project.source_uri.clone().ok_or_else(|| anyhow!("Git URL missing"))?;
                 let target = resolve_source_path(db, project)?;
-                let t0 = std::time::Instant::now();
-                match crate::projects::ensure_git_repo(&url, target.parent().unwrap()).await {
-                    Ok(dir) => {
-                        record_git_path(db, &project.id, &dir);
-                        run.engines.push(EngineOutcome { engine: "git".into(), status: "ok".into(), version: None, detail: format!("Repository available at {dir}"), findings: 0, duration_ms: t0.elapsed().as_millis() as i64 });
-                        PathBuf::from(dir)
-                    }
-                    Err(e) => {
-                        run.engines.push(EngineOutcome { engine: "git".into(), status: "error".into(), version: None, detail: format!("{e:#}"), findings: 0, duration_ms: t0.elapsed().as_millis() as i64 });
-                        return Err(e);
+                if !policy.general() {
+                    // Offline scans may reuse an existing clone, but must never
+                    // fall through to ensure_git_repo (which can clone or pull).
+                    let cached = project.local_path.as_deref()
+                        .map(PathBuf::from)
+                        .filter(|path| path.join(".git").exists())
+                        .or_else(|| target.join(".git").exists().then(|| target.clone()));
+                    let Some(cached) = cached else {
+                        let message = format!("Network access is disabled (use_network=false); Git repository is not cached at {}. Clone/pull requires use_network=true", target.display());
+                        run.engines.push(EngineOutcome { engine: "git".into(), status: "error".into(), version: None, detail: message.clone(), findings: 0, duration_ms: 0 });
+                        return Err(anyhow!(message));
+                    };
+                    let dir = cached.to_string_lossy().to_string();
+                    record_git_path(db, &project.id, &dir);
+                    run.engines.push(EngineOutcome { engine: "git".into(), status: "ok".into(), version: None, detail: format!("Using cached repository at {dir} (network disabled)"), findings: 0, duration_ms: 0 });
+                    cached
+                } else {
+                    let t0 = std::time::Instant::now();
+                    match crate::projects::ensure_git_repo(&url, target.parent().unwrap()).await {
+                        Ok(dir) => {
+                            record_git_path(db, &project.id, &dir);
+                            run.engines.push(EngineOutcome { engine: "git".into(), status: "ok".into(), version: None, detail: format!("Repository available at {dir}"), findings: 0, duration_ms: t0.elapsed().as_millis() as i64 });
+                            PathBuf::from(dir)
+                        }
+                        Err(e) => {
+                            run.engines.push(EngineOutcome { engine: "git".into(), status: "error".into(), version: None, detail: format!("{e:#}"), findings: 0, duration_ms: t0.elapsed().as_millis() as i64 });
+                            return Err(e);
+                        }
                     }
                 }
             } else {
@@ -548,7 +883,8 @@ async fn prepare_source(db: &Db, project: &Project, run: &mut ScanRun, req: &Sca
             // re-enter the inventory behind the walker's back.
             excl = crate::exclude::Excludes::from_normalized(&project.exclude_patterns);
             let manifests = find_manifests_excluding(&path, &excl);
-            if scanners::engine_on(db, "syft") && scanners::engine_available(ENGINE_SYFT) {
+            let syft_available = scanners::engine_on(db, "syft") && scanners::engine_available(ENGINE_SYFT);
+            if syft_available && policy.general() {
                 let t0 = std::time::Instant::now();
                 set_step(db, &project.id, &run.id, "syft", "generating SBOM with Syft");
                 let syft_excludes = excl.syft_args();
@@ -588,7 +924,12 @@ async fn prepare_source(db: &Db, project: &Project, run: &mut ScanRun, req: &Sca
                     }
                 }
             } else {
-                run.engines.push(EngineOutcome { engine: ENGINE_SYFT.into(), status: "not-installed".into(), version: None, detail: "Syft not found — manifest parsers used instead. Install Syft for full SBOM coverage.".into(), findings: 0, duration_ms: 0 });
+                let (status, detail) = if syft_available {
+                    ("skipped", "Network disabled (use_network=false) — Syft skipped; local manifest parsers used instead.")
+                } else {
+                    ("not-installed", "Syft not found — manifest parsers used instead. Install Syft for full SBOM coverage.")
+                };
+                run.engines.push(EngineOutcome { engine: ENGINE_SYFT.into(), status: status.into(), version: None, detail: detail.into(), findings: 0, duration_ms: 0 });
                 let (t, c, _e, blocked) = build_manual_sbom(db, project, &path, &manifests)?;
                 run.engines.push(EngineOutcome { engine: "ephemora-manifests".into(), status: if blocked.is_empty() { "ok".into() } else { "partial".into() }, version: None, detail: format!("{} packages parsed from {} manifests{}", c, manifests.len(), if blocked.is_empty() { String::new() } else { format!(" · skipped (no pinned versions): {}", blocked.join(", ")) }), findings: 0, duration_ms: 0 });
                 sbom_text = t;
@@ -610,7 +951,7 @@ async fn prepare_source(db: &Db, project: &Project, run: &mut ScanRun, req: &Sca
             }
         }
     }
-    let _ = (req, syft_ok);
+    let _ = syft_ok;
     Ok(Some(Prepared { run: std::mem::take(run), path, sbom_text, generated_by: generated_by.unwrap_or_default(), excl }))
 }
 
@@ -787,11 +1128,13 @@ fn condense_stderr(stderr: &str) -> String {
     if line.chars().count() > 200 { format!("{}…", line.chars().take(199).collect::<String>()) } else { line }
 }
 
-async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRequest) -> Result<ScanRun, (ScanRun, anyhow::Error)> {
+async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRequest, owner_id: &str, owner_pid: u32) -> Result<ScanRun, (ScanRun, anyhow::Error)> {
+    let effective_req = req.effective_for_db(db);
+    let req = &effective_req;
+    let network = ScanNetworkPolicy::new(db, req.use_network);
     let mut run = ScanRun { id: run_id, project_id: project.id.clone(), project_name: project.name.clone(), status: "running".into(), trigger: if req.trigger.is_empty() { "manual".into() } else { req.trigger.clone() }, started_at: now(), ..Default::default() };
-    scanners::clear_cancel();
     set_step(db, &project.id, &run.id, "inventory", "resolving source and collecting inventory");
-    let prepared = match prepare_source(db, project, &mut run, req).await {
+    let prepared = match prepare_source(db, project, &mut run, &network).await {
         Ok(Some(p)) => p,
         Ok(None) => return Err((run, anyhow!("no source"))),
         Err(e) => return Err((run, e)),
@@ -808,7 +1151,7 @@ async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRe
     std::fs::write(&sbom_path, &prepared.sbom_text).map_err(|e| (run.clone(), anyhow!("cannot write SBOM: {e}")))?;
 
     let mut raw_items: Vec<(Option<String>, String, Option<String>, String, RawFinding)> = Vec::new();
-    let offline = !req.use_network || db.setting_bool("osv_offline", false);
+    let offline = !network.osv();
 
     // --- OSV-Scanner ---
     if !is_image && scanners::engine_on(db, "osv") {
@@ -820,9 +1163,10 @@ async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRe
             let t0 = std::time::Instant::now();
             let osv_out = workdir.join("osv.json");
             let mut args: Vec<String> = vec!["scan".into(), "source".into(), "-r".into(), "--format".into(), "json".into(), "--output-file".into(), osv_out.display().to_string()];
-            if !req.use_network { args.push("--offline-vulnerabilities".into()); args.push("--no-resolve".into()); }
+            if offline { args.push("--offline-vulnerabilities".into()); args.push("--no-resolve".into()); }
+            args.push("--".into());
             args.push(prepared.path.to_string_lossy().to_string());
-            if scanners::is_cancelled() { return Err((run.clone(), anyhow!("cancelled"))); }
+            if scanners::current_scan_is_cancelled() { return Err((run.clone(), anyhow!("cancelled"))); }
             match scanners::run_cmd(ENGINE_OSV, &args, timeout, &[]).await {
                 Ok(res) => {
                     let text = std::fs::read_to_string(&osv_out).unwrap_or_default();
@@ -839,7 +1183,8 @@ async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRe
         } else if scanners::engine_available(ENGINE_OSV) {
             let t0 = std::time::Instant::now();
             let osv_out = workdir.join("osv-sbom.json");
-            let args: Vec<String> = vec!["scan".into(), "source".into(), "--sbom".into(), sbom_path.display().to_string(), "--format".into(), "json".into(), "--output-file".into(), osv_out.display().to_string()];
+            let mut args: Vec<String> = vec!["scan".into(), "source".into(), "--sbom".into(), sbom_path.display().to_string(), "--format".into(), "json".into(), "--output-file".into(), osv_out.display().to_string()];
+            if offline { args.push("--offline-vulnerabilities".into()); args.push("--no-resolve".into()); }
             match scanners::run_cmd(ENGINE_OSV, &args, timeout, &[]).await {
                 Ok(res) => {
                     let text = std::fs::read_to_string(&osv_out).unwrap_or_default();
@@ -868,14 +1213,20 @@ async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRe
             // vulnerability DB first (~3 GB, 10+ min on the very first run).
             // Surface that as the step detail instead of leaving the scan
             // silent for half an hour; a failing check never aborts the scan.
-            let grype_detail = match grype::db_check(60).await {
-                // the UI renders "{step}: {detail}" — no engine prefix here, or it reads "grype: grype: …"
-                Some(true) => "vulnerability DB update required — first run downloads ~3 GB, can take 10+ min",
-                Some(false) | None => "matching SBOM against the Anchore vulnerability DB",
+            let grype_detail = if network.general() {
+                match grype::db_check(60).await {
+                    // the UI renders "{step}: {detail}" — no engine prefix here, or it reads "grype: grype: …"
+                    Some(true) => "vulnerability DB update required — first run downloads ~3 GB, can take 10+ min",
+                    Some(false) | None => "matching SBOM against the Anchore vulnerability DB",
+                }
+            } else {
+                // db_check may contact the upstream DB; the actual scan keeps
+                // GRYPE_DB_AUTO_UPDATE=false below for offline operation.
+                "Network disabled — Grype DB update check skipped; using the local vulnerability DB"
             };
             set_step(db, &project.id, &run.id, "grype", grype_detail);
             let t0 = std::time::Instant::now();
-            let auto_update = db.setting_bool("grype_auto_update", true) && req.use_network && !is_sbom_import;
+            let auto_update = db.setting_bool_strict("grype_auto_update", false) && network.general() && !is_sbom_import;
             match grype::run_on_sbom(&sbom_path.to_string_lossy(), auto_update, timeout + 600).await {
                 Ok(matches) => {
                     let n = matches.len();
@@ -897,7 +1248,11 @@ async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRe
 
     // --- Trivy (optional) ---
     if scanners::engine_on(db, "trivy") {
-        if scanners::engine_available(ENGINE_TRIVY) {
+        if !network.general() {
+            // Trivy can refresh its vulnerability DB or pull image data and
+            // this wrapper exposes no guaranteed offline switch.
+            run.engines.push(EngineOutcome { engine: ENGINE_TRIVY.into(), status: "skipped".into(), version: None, detail: "Network disabled (use_network=false) — Trivy skipped to prevent network access".into(), findings: 0, duration_ms: 0 });
+        } else if scanners::engine_available(ENGINE_TRIVY) {
             let t0 = std::time::Instant::now();
             let res = if is_image { trivy::run_image(project.source_uri.as_deref().unwrap_or(""), timeout).await } else if is_sbom_import || is_machine { Err(anyhow!("skipped — SBOM input is matched by Grype/OSV-Scanner")) } else { trivy::run_fs(&prepared.path.to_string_lossy(), timeout).await };
             match res {
@@ -943,7 +1298,16 @@ async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRe
         let c = db.lock();
         crate::findings::audit_snapshots_for_project(&c, &project.id).unwrap_or_default()
     };
+    ensure_scan_lease_owned(db, &project.id, &run.id, owner_id, owner_pid).map_err(|e| (run.clone(), e))?;
     let (ncomp, _ne) = crate::projects::store_inventory(db, &project.id, Some(&prepared.sbom_text), &comps, &edge_ids, Some(&prepared.generated_by)).map_err(|e| (run.clone(), e))?;
+    // REVIEW FIX: store_inventory only persists SBOM metadata for components
+    // with an unambiguous identity match in the current SBOM. Components that
+    // carried SBOM-generated metadata from an earlier scan but have no current
+    // raw SBOM entry must not keep stale Location/Owner/Management/Reachability
+    // values. Clean them up conservatively: an empty SBOM-source update removes
+    // the stale generated values while explicit and scanner-produced values
+    // remain protected by the metadata merge.
+    let _ = cleanup_stale_sbom_metadata(db, &project.id, &prepared.sbom_text);
     run.components = ncomp as i64;
     let dropped = (comps_before - ncomp as i64).max(0);
     // S2: the findings that existed before the replace but no longer exist
@@ -980,7 +1344,14 @@ async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRe
 
     // --- Correlate raw findings with components ---
     set_step(db, &project.id, &run.id, "correlate", "correlating findings with components");
-    let mut correlated: Vec<Correlated> = correlate_with_identities(db, &project.id, &raw_items, req.use_network).map_err(|e| (run.clone(), e))?;
+    let mut correlated: Vec<Correlated> = correlate_with_identities(db, &project.id, &raw_items, network.general()).map_err(|e| (run.clone(), e))?;
+    // Scanner metadata is additive and best-effort; correlation and finding
+    // reconciliation must still succeed on legacy databases without it.
+    // REVIEW: a persistence failure here is intentionally swallowed (legacy
+    // best-effort behaviour) — the scan must not fail solely because an
+    // optional metadata update could not be written. This is documented and
+    // tested; it is not silently reported as a successful metadata update.
+    let _ = persist_scanner_metadata(db, &project.id, &raw_items);
     let scanners_installed = scanners::engine_available(ENGINE_OSV) || scanners::engine_available(ENGINE_GRYPE) || scanners::engine_available(ENGINE_TRIVY);
     if !scanners_installed {
         // Own matching engine: match the inventory against the local CVE/OSV store.
@@ -989,13 +1360,12 @@ async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRe
         correlated.extend(extra);
     }
     let correlated = dedupe_correlated(correlated);
-    let _ = offline;
-    let _ = std::fs::remove_dir_all(&workdir);
-    if scanners::is_cancelled() {
+    if scanners::current_scan_is_cancelled() {
         return Err((run.clone(), anyhow!("cancelled")));
     }
 
     // --- Reconcile findings ---
+    ensure_scan_lease_owned(db, &project.id, &run.id, owner_id, owner_pid).map_err(|e| (run.clone(), e))?;
     let stats = reconcile_findings(db, &project.id, &run.id, &correlated).map_err(|e| (run.clone(), e))?;
     run.findings_total = stats.total;
     run.findings_new = stats.new;
@@ -1057,6 +1427,7 @@ fn dedupe_correlated(items: Vec<Correlated>) -> Vec<Correlated> {
             for f in &item.raw.fixed_versions { if !r.fixed_versions.contains(f) { r.fixed_versions.push(f.clone()); } }
             for a in &item.raw.aliases { if !r.aliases.contains(a) { r.aliases.push(a.clone()); } }
             for u in &item.raw.urls { if !r.urls.contains(u) { r.urls.push(u.clone()); } }
+            r.component_metadata.extend(item.raw.component_metadata.iter().cloned());
             if severity_rank(&item.raw.severity) > severity_rank(&r.severity) { r.severity = item.raw.severity.clone(); }
             if r.score.is_none() { r.score = item.raw.score; }
             if r.epss.is_none() { r.epss = item.raw.epss; }
@@ -1126,6 +1497,137 @@ pub struct Correlated {
     pub raw: RawFinding,
 }
 
+/// Aggregate explicit scanner fields only when the scanner identity has one
+/// recorded component candidate. Raw entries are combined before extraction
+/// so two scanners disagreeing on a value produce unknown, not a winner.
+fn persist_scanner_metadata(
+    db: &Db,
+    project_id: &str,
+    items: &[(Option<String>, String, Option<String>, String, RawFinding)],
+) -> Result<()> {
+    let mut by_component: HashMap<String, scanners::metadata::Entries> = HashMap::new();
+    let mut ambiguous = std::collections::HashSet::new();
+    {
+        let c = db.lock();
+        for (purl, name, version, package_type, raw) in items {
+            if (raw.engine != ENGINE_GRYPE && raw.engine != ENGINE_TRIVY && raw.engine != ENGINE_OSV)
+                || raw.kind != scanners::RawKind::Component
+            {
+                continue;
+            }
+            let ids = crate::projects::find_components_for_match(&c, project_id, purl.as_deref(), name, version.as_deref(), package_type)?;
+            if ids.len() == 1 {
+                by_component.entry(ids[0].clone()).or_default()
+                    .extend(raw.component_metadata.iter().cloned());
+            } else if ids.len() > 1 {
+                ambiguous.extend(ids);
+            }
+        }
+        // REVIEW FIX: Components that carry metadata from an earlier scan but
+        // have NO current raw entry must not keep stale scanner-generated
+        // Location/Owner/Management/Reachability values. Every existing
+        // metadata row without a current entry receives an empty update; rows
+        // without scanner provenance are left unchanged by the merge.
+        let existing_metadata: Vec<(String, String)> = c.prepare(
+            "SELECT id, metadata FROM components WHERE project_id = ?1 AND metadata IS NOT NULL"
+        )?
+        .query_map(params![project_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, raw) in existing_metadata {
+            let has_scanner = serde_json::from_str::<Value>(&raw)
+                .ok()
+                .as_ref()
+                .map(|value| scanners::metadata::has_source(value, scanners::metadata::SCANNER_SOURCE))
+                .unwrap_or(false);
+            if has_scanner && !by_component.contains_key(&id) && !ambiguous.contains(&id) {
+                by_component.insert(id, Vec::new());
+            }
+        }
+    }
+    // If any match for a component was ambiguous, do not let another match
+    // for that same component re-enable its metadata. Empty updates also
+    // remove scanner-generated values from an earlier scan, while explicit
+    // and SBOM-produced values remain protected by the metadata merge.
+    for component_id in ambiguous {
+        by_component.remove(&component_id);
+        by_component.entry(component_id).or_default();
+    }
+    let updates: Vec<(String, serde_json::Map<String, Value>)> = by_component
+        .into_iter()
+        .map(|(component_id, entries)| (component_id, scanners::metadata::extract_metadata(entries)))
+        .collect();
+    crate::projects::persist_component_metadata(db, scanners::metadata::SCANNER_SOURCE, &updates)
+}
+
+/// REVIEW FIX: Components that carry SBOM-produced metadata from an earlier
+/// scan but have NO current raw SBOM entry must not keep stale
+/// Location/Owner/Management/Reachability values. They receive an empty
+/// SBOM-source update so the metadata merge removes the stale generated
+/// values while preserving explicit and scanner-produced values.
+///
+/// Best-effort: a failure never aborts the scan, mirroring the legacy
+/// `let _ = persist_component_metadata(...)` behaviour in store_inventory.
+fn cleanup_stale_sbom_metadata(db: &Db, project_id: &str, sbom_text: &str) -> Result<()> {
+    // Only a valid inventory document is a source for clearing SBOM facts. An
+    // unreadable/unsupported document must not erase the last known values.
+    if sbom::parse_sbom(sbom_text, project_id).is_err() {
+        return Ok(());
+    }
+    let entries = sbom::metadata_entries(sbom_text);
+    let (rows, existing_metadata): (
+        Vec<(String, Option<String>, String, Option<String>, String)>,
+        HashMap<String, String>,
+    ) = {
+        let c = db.lock();
+        let rows = c.prepare(
+            "SELECT id, purl, name, version, ecosystem FROM components WHERE project_id = ?1"
+        )?
+        .query_map(params![project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+        let existing_metadata = c.prepare(
+            "SELECT id, metadata FROM components WHERE project_id = ?1 AND metadata IS NOT NULL"
+        )?
+        .query_map(params![project_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        (rows, existing_metadata)
+    };
+    let comps: Vec<Component> = rows.into_iter()
+        .map(|(id, purl, name, version, ecosystem)| Component {
+            id,
+            project_id: project_id.to_string(),
+            name,
+            version,
+            ecosystem,
+            purl,
+            ..Default::default()
+        })
+        .collect();
+    // Use exactly the same identity and ambiguity rules as store_inventory.
+    // An unassigned row receives an empty SBOM update: this clears stale SBOM
+    // facts, while explicit and scanner-produced values remain protected by
+    // the source-aware metadata merge.
+    let assignments = sbom::metadata_assignments(&comps, &entries);
+    let mut updates = Vec::new();
+    for (comp, assignment) in comps.iter().zip(assignments) {
+        let generated = assignment
+            .and_then(|index| entries.get(index))
+            .map(|entry| entry.metadata.clone())
+            .unwrap_or_default();
+        let has_sbom = existing_metadata.get(&comp.id)
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .map(|value| scanners::metadata::has_source(&value, scanners::metadata::SBOM_SOURCE))
+            .unwrap_or(false);
+        if generated.is_empty() && !has_sbom {
+            continue;
+        }
+        updates.push((comp.id.clone(), generated));
+    }
+    if updates.is_empty() {
+        return Ok(());
+    }
+    crate::projects::persist_component_metadata(db, scanners::metadata::SBOM_SOURCE, &updates)
+}
+
 /// Correlate raw scanner findings to recorded components. Findings that cannot
 /// be linked to a recorded component are dropped (never invented as assets).
 pub fn correlate_with_identities(db: &Db, project_id: &str, items: &[(Option<String>, String, Option<String>, String, RawFinding)], online: bool) -> Result<Vec<Correlated>> {
@@ -1174,6 +1676,7 @@ pub fn trace_engine_matches(db: &Db, project_id: &str, comps: &[Component]) -> R
                         fix_state: Some(if fixes.is_empty() { "no-fix".into() } else { "fixed".into() }),
                         description: None, title: None, urls: vec![],
                         matched_rule: Some(format!("own matching engine · {} {} matches {} {}", name, version, p.product, p.versions)),
+                        component_metadata: Vec::new(),
                         kind: scanners::RawKind::Component,
                     },
                 });
@@ -1197,13 +1700,38 @@ pub struct ReconcileStats {
     pub reopened: i64,
 }
 
+/// Return only syntactically valid, strictly comparable fix versions that the
+/// installed version satisfies. An empty result means that verification is not
+/// proven: this includes missing/malformed installed versions, empty or
+/// placeholder-only fix lists, malformed candidates and unsatisfied fixes.
+fn strict_satisfied_fixes(installed: Option<&str>, fixes: &[String]) -> Vec<String> {
+    let Some(installed) = installed.filter(|v| !v.is_empty()) else {
+        return Vec::new();
+    };
+    if crate::version::derive_version_flags_strict(Some(installed), fixes).1 != Some(true) {
+        return Vec::new();
+    }
+    fixes
+        .iter()
+        .filter(|raw| {
+            let candidate = raw.trim();
+            !candidate.is_empty()
+                && candidate != "*"
+                && crate::version::is_semver(candidate)
+                && crate::version::compare_version_like(installed, candidate)
+                    .is_some_and(|ordering| ordering != std::cmp::Ordering::Less)
+        })
+        .cloned()
+        .collect()
+}
+
 /// Apply scan results to the findings table:
-/// - new findings become `open`
-/// - existing open/in-progress findings are kept
-/// - existing `resolved` findings that the vendor itself now declares fixed
-///   (fix_state == "fixed") become `verified`; other resolved findings are reopened
-/// - findings absent from this scan become `resolved` and are verified when the
-///   installed version satisfies the recorded fix version
+/// - new findings become `open`;
+/// - existing open/in-progress findings are kept;
+/// - existing `resolved` findings that are still reported are always reopened —
+///   presence and `fix_state == "fixed"` are not verification evidence;
+/// - findings absent from this scan become `resolved` and are verified only
+///   when the installed version strictly satisfies a recorded, valid fix version.
 pub fn reconcile_findings(db: &Db, project_id: &str, run_id: &str, correlated: &[Correlated]) -> Result<ReconcileStats> {
     let mut stats = ReconcileStats::default();
     let ts = now();
@@ -1304,20 +1832,15 @@ pub fn reconcile_findings(db: &Db, project_id: &str, run_id: &str, correlated: &
                 Some((fid, _, _, _, status, cve_id, row_vid)) => {
                     kept.push(fid.clone());
                     if status == "resolved" {
-                        if fix_state.as_deref() == Some("fixed") {
-                            tx.execute("UPDATE findings SET status = 'verified', verified_at = ?2, verified_in_scan = ?3, status_changed_at = ?2, last_seen = ?2, severity = ?4, score = COALESCE(?5, score), fix_versions = ?6, fix_state = ?7 WHERE id = ?1", params![fid, ts, run_id, sev, score, fix_json, fix_state])?;
-                            // F6: the verification end event carries the scan reference
-                            let detail = format!("Still reported as {sev} by {} — the vendor does not treat the installed version as fixed. Status set to verified (vendor states affected) · scan {run_id}", raw.engine);
-                            tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'verified', ?2, 'engine', ?3)", params![fid, detail.clone(), ts])?;
-                            crate::findings::audit_for_finding(tx, fid, "verified", "engine", Some(&detail))?;
-                            stats.verified += 1;
-                        } else {
-                            tx.execute("UPDATE findings SET status = 'open', resolved_at = NULL, verified_at = NULL, resolved_in_scan = NULL, verified_in_scan = NULL, status_changed_at = ?2, last_seen = ?2, severity = ?3 WHERE id = ?1", params![fid, ts, sev])?;
-                            let detail = format!("Still present in scan by {}", raw.engine);
-                            tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'reopened', ?2, 'engine', ?3)", params![fid, detail.clone(), ts])?;
-                            crate::findings::audit_for_finding(tx, fid, "reopened", "engine", Some(&detail))?;
-                            stats.reopened += 1;
-                        }
+                        // A still-reported finding is presence evidence, never
+                        // verification evidence. In particular, `fix_state =
+                        // fixed` and a raw fix list cannot turn it back into
+                        // `verified`; the existing resolved row is reopened.
+                        tx.execute("UPDATE findings SET status = 'open', resolved_at = NULL, verified_at = NULL, resolved_in_scan = NULL, verified_in_scan = NULL, status_changed_at = ?2, last_seen = ?2, severity = ?3, score = COALESCE(?4, score) WHERE id = ?1", params![fid, ts, sev, score])?;
+                        let detail = format!("Still present in scan by {}; a previously resolved finding was reopened because presence alone does not verify a fix", raw.engine);
+                        tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'reopened', ?2, 'engine', ?3)", params![fid, detail.clone(), ts])?;
+                        crate::findings::audit_for_finding(tx, fid, "reopened", "engine", Some(&detail))?;
+                        stats.reopened += 1;
                     } else if status != "ignored" {
                         // Union the new scan's alias set into the stored one:
                         // an engine may learn further identifiers for the same
@@ -1346,21 +1869,15 @@ pub fn reconcile_findings(db: &Db, project_id: &str, run_id: &str, correlated: &
             // The engine that reported the finding no longer reports it.
             let comp_version: Option<String> = tx.query_row("SELECT version FROM components WHERE id = ?1", params![cid], |r| r.get(0)).ok().flatten();
             let fixes: Vec<String> = json_vec(tx.query_row("SELECT fix_versions FROM findings WHERE id = ?1", params![fid], |r| r.get(0))?);
-            let mut resolved_strings: Vec<String> = Vec::new();
-            if let Some(fv) = &comp_version {
-                for f in &fixes {
-                    if f == "*" { resolved_strings.push("vendor no longer affected".into()); continue; }
-                    if crate::version::at_least(fv, f) { resolved_strings.push(format!("{fv} >= {f}")); }
-                }
-            }
+            let satisfied = strict_satisfied_fixes(comp_version.as_deref(), &fixes);
             let engine_ran = true; // engine list checked by caller through outcomes
             let _ = engine_ran;
-            if !resolved_strings.is_empty() {
+            if !satisfied.is_empty() {
                 // Diana#9 + F6: never format an Option with {:?} into
                 // user-visible event text (it prints Some("7.29.17")); and the
                 // verification end event carries the scan reference.
                 let installed = comp_version.as_deref().unwrap_or("unknown");
-                let detail = format!("No longer reported by {eng} after rescan · installed version {installed} satisfies fix {} · scan {run_id}", fixes.join(" / "));
+                let detail = format!("No longer reported by {eng} after rescan · installed version {installed} satisfies fix {} · scan {run_id}", satisfied.join(" / "));
                 tx.execute("UPDATE findings SET status = 'verified', resolved_at = ?2, verified_at = ?2, resolved_in_scan = ?3, verified_in_scan = ?3, status_changed_at = ?2 WHERE id = ?1", params![fid, ts, run_id])?;
                 tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'verified', ?2, 'engine', ?3)", params![fid, detail.clone(), ts])?;
                 crate::findings::audit_for_finding(tx, fid, "verified", "engine", Some(&detail))?;
@@ -1410,6 +1927,60 @@ mod tests {
     fn project(db: &Db, req: &NewProject) -> Project {
         disable_engines(db);
         create_project(db, req).unwrap()
+    }
+
+    #[test]
+    fn network_policy_is_fail_closed_and_capability_scoped() {
+        let db = Db::open_in_memory().unwrap();
+        db.lock().execute("UPDATE sources SET enabled = 1 WHERE id = 'osv'", []).unwrap();
+        let policy = ScanNetworkPolicy::new(&db, true);
+        assert!(policy.general());
+        assert!(policy.osv());
+
+        // OSV-only settings must not disable Git/image/Grype/Trivy paths.
+        db.set_setting("osv_offline", &json!(true)).unwrap();
+        assert!(policy.general());
+        assert!(!policy.osv());
+        db.set_setting("osv_offline", &json!(false)).unwrap();
+        db.lock().execute("UPDATE sources SET enabled = 0 WHERE id = 'osv'", []).unwrap();
+        assert!(policy.general());
+        assert!(!policy.osv());
+
+        // Explicit offline is never upgraded by settings.
+        let offline = ScanNetworkPolicy::new(&db, false);
+        assert!(!offline.general());
+        assert!(!offline.osv());
+
+        // Pause and missing/invalid gates fail closed globally.
+        db.set_setting("service_paused", &json!(true)).unwrap();
+        assert!(!policy.general());
+        assert!(!policy.osv());
+        db.set_setting("service_paused", &json!("not-a-boolean")).unwrap();
+        assert!(!policy.general());
+        db.lock().execute("DELETE FROM settings WHERE key = 'service_paused'", []).unwrap();
+        assert!(!policy.general());
+
+        // OSV also fails closed when its own setting is missing/malformed.
+        db.set_setting("service_paused", &json!(false)).unwrap();
+        db.lock().execute("UPDATE sources SET enabled = 1 WHERE id = 'osv'", []).unwrap();
+        db.lock().execute("DELETE FROM settings WHERE key = 'osv_offline'", []).unwrap();
+        assert!(policy.general());
+        assert!(!policy.osv());
+        db.set_setting("osv_offline", &json!("not-a-boolean")).unwrap();
+        assert!(!policy.osv());
+    }
+
+    #[test]
+    fn entry_point_request_uses_the_global_pause_policy() {
+        let db = Db::open_in_memory().unwrap();
+        let direct = ScanRequest { trigger: "verify".into(), use_network: true };
+        assert!(ScanRequest::for_entry_point(&db, "cli").use_network);
+        assert!(direct.effective_for_db(&db).use_network);
+        db.set_setting("service_paused", &json!(true)).unwrap();
+        assert!(!ScanRequest::for_entry_point(&db, "cli").use_network);
+        assert!(!direct.effective_for_db(&db).use_network, "direct callers must not bypass pause either");
+        let explicit_offline = ScanRequest { trigger: "verify".into(), use_network: false };
+        assert!(!explicit_offline.effective_for_db(&db).use_network);
     }
 
     /// S16: the manifest fallback carries licenses into the built SBOM — npm
@@ -1760,12 +2331,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("t.db")).unwrap();
         for url in ["https://github.com/", "https://github.com", "git@github.com:org/repo.git", "", "/", "https://"] {
-            let p = create_project(&db, &NewProject {
-                name: format!("g{url}"), source_type: "git".into(), source_uri: Some(url.into()), ..Default::default()
-            }).unwrap();
+            // Create/Update intentionally reject malformed, empty and local
+            // Git sources. These values represent legacy database rows, so
+            // construct the project directly to test the resolver itself.
+            let p = Project {
+                id: new_id(),
+                name: format!("g{url}"),
+                source_type: "git".into(),
+                source_uri: Some(url.into()),
+                ..Default::default()
+            };
             let target = resolve_source_path(&db, &p).unwrap();
             let target = target.parent().unwrap().join(target.file_name().unwrap());
-            assert!(target.starts_with(cache_dir(&db).join("git")), "target {target:?} must stay in the git cache");
+            assert!(target.starts_with(cache_dir(&db).unwrap().join("git")), "target {target:?} must stay in the git cache");
         }
     }
 
@@ -2047,6 +2625,39 @@ mod tests {
         assert_eq!(vendored.found_by.as_deref(), Some("SPDX SBOM"));
         let minimist8 = comps.iter().find(|c| c.name == "minimist" && c.version.as_deref() == Some("1.2.8")).unwrap();
         assert_eq!(minimist8.found_by.as_deref(), Some("npm package-lock.json parser"), "a different version of the same name stays a separate component");
+    }
+
+    #[test]
+    fn merge_standalone_sboms_preserves_metadata_through_reexport() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let current = json!({
+            "bomFormat": "CycloneDX", "specVersion": "1.5", "components": [{
+                "type": "library", "name": "express", "version": "4.17.1", "purl": "pkg:npm/express@4.17.1",
+                "licenses": [{"license": {"name": "MIT"}}]
+            }]
+        }).to_string();
+        std::fs::write(root.join("metadata.cdx.json"), json!({
+            "bomFormat": "CycloneDX", "specVersion": "1.5", "components": [{
+                "type": "library", "name": "express", "version": "4.17.1", "purl": "pkg:npm/express@4.17.1",
+                "licenses": [{"license": {"name": "MIT"}}],
+                "properties": [
+                    {"name": "ephemora:install_path", "value": "/opt/express"},
+                    {"name": "owner_user", "value": "root"},
+                    {"name": "owner_group", "value": "wheel"},
+                    {"name": "reachability", "value": "internal-only"}
+                ]
+            }]
+        }).to_string()).unwrap();
+        let project = Project { id: "p1".into(), name: "metadata-merge".into(), ..Default::default() };
+        let (merged, summary) = merge_standalone_sboms(&project, root, &current).unwrap();
+        assert_eq!(summary.enriched, 1, "metadata-only enrichment must trigger a re-export");
+        let entries = sbom::metadata_entries(&merged);
+        let entry = entries.iter().find(|entry| entry.name == "express").unwrap();
+        assert_eq!(entry.metadata.get("location"), Some(&json!("/opt/express")));
+        assert_eq!(entry.metadata.get("owner_user"), Some(&json!("root")));
+        assert_eq!(entry.metadata.get("owner_group"), Some(&json!("wheel")));
+        assert_eq!(entry.metadata.get("reachability"), Some(&json!("internal-only")));
     }
 
     /// No SBOM files in the tree → the inventory document is returned
@@ -2464,6 +3075,78 @@ mod tests {
         (pid, cid)
     }
 
+    #[test]
+    fn resolved_still_reported_is_reopened_even_with_fix_state() {
+        let cases = vec![
+            ("4.17.20", vec![], "open"),
+            ("4.17.20", vec!["*".to_string()], "open"),
+            ("4.17.20", vec!["latest".to_string()], "open"),
+            ("4.17.20", vec!["1.0.0junk".to_string()], "open"),
+            ("4.17.20", vec!["4.17.21".to_string()], "open"),
+            ("4.17.20junk", vec!["4.17.19".to_string()], "open"),
+            (" 4.17.20 ", vec!["4.17.19".to_string()], "open"),
+            ("4.17.20", vec!["4.17.19".to_string()], "open"),
+        ];
+        for (installed, fixes, expected) in cases {
+            let db = Db::open_in_memory().unwrap();
+            let (pid, cid) = textlab(&db);
+            let ts = now();
+            if installed != "4.17.20" {
+                db.lock().execute("UPDATE components SET version = ?1 WHERE id = ?2", params![installed, cid]).unwrap();
+            }
+            let fix_json = to_json(&fixes);
+            db.lock().execute(
+                "INSERT INTO findings (id, project_id, component_id, vuln_id, cve_id, engine, status, fix_versions, fix_state, first_seen, last_seen, status_changed_at) VALUES ('f-present',?1,?2,'CVE-present','CVE-present','grype','resolved',?3,'fixed',?4,?4,?4)",
+                params![pid, cid, fix_json, ts],
+            ).unwrap();
+            let correlated = vec![Correlated {
+                component_id: cid,
+                raw: RawFinding {
+                    engine: "grype".into(), vuln_id: "CVE-present".into(), cve_id: Some("CVE-present".into()),
+                    fixed_versions: fixes, fix_state: Some("fixed".into()), ..Default::default()
+                },
+            }];
+            reconcile_findings(&db, &pid, &new_id(), &correlated).unwrap();
+            let status: String = db.lock().query_row("SELECT status FROM findings WHERE id = 'f-present'", [], |r| r.get(0)).unwrap();
+            assert_eq!(status, expected, "installed={installed}, fixes={fix_json}");
+        }
+    }
+
+    #[test]
+    fn absent_findings_only_verify_with_strict_fix_evidence() {
+        let cases = vec![
+            (Some("4.17.20"), vec![], "resolved"),
+            (Some("4.17.20"), vec!["*".to_string()], "resolved"),
+            (Some("4.17.20"), vec!["latest".to_string()], "resolved"),
+            (Some("4.17.20"), vec!["1.0.0junk".to_string()], "resolved"),
+            (Some("4.17.20"), vec!["4.17.21".to_string()], "resolved"),
+            (Some("4.17.20junk"), vec!["4.17.19".to_string()], "resolved"),
+            (Some(" 4.17.20 "), vec!["4.17.19".to_string()], "resolved"),
+            (None, vec!["4.17.19".to_string()], "resolved"),
+            (Some("4.17.20"), vec!["4.17.19".to_string()], "verified"),
+        ];
+        for (installed, fixes, expected) in cases {
+            let db = Db::open_in_memory().unwrap();
+            let (pid, cid) = textlab(&db);
+            let ts = now();
+            match installed {
+                Some(version) if version != "4.17.20" => {
+                    db.lock().execute("UPDATE components SET version = ?1 WHERE id = ?2", params![version, cid]).unwrap();
+                }
+                None => { db.lock().execute("UPDATE components SET version = NULL WHERE id = ?1", params![cid]).unwrap(); }
+                _ => {}
+            }
+            let fix_json = to_json(&fixes);
+            db.lock().execute(
+                "INSERT INTO findings (id, project_id, component_id, vuln_id, engine, status, fix_versions, first_seen, last_seen, status_changed_at) VALUES ('f-absent',?1,?2,'CVE-absent','grype','open',?3,?4,?4,?4)",
+                params![pid, cid, fix_json, ts],
+            ).unwrap();
+            reconcile_findings(&db, &pid, &new_id(), &[]).unwrap();
+            let status: String = db.lock().query_row("SELECT status FROM findings WHERE id = 'f-absent'", [], |r| r.get(0)).unwrap();
+            assert_eq!(status, expected, "installed={installed:?}, fixes={fix_json}");
+        }
+    }
+
     /// Diana#9 + F6: the resolved/verified event texts must not contain Rust
     /// Debug syntax (`Some("7.29.17")`), and the verified end event carries
     /// the scan reference.
@@ -2619,5 +3302,229 @@ mod tests {
             c.query_row("SELECT engines FROM scan_runs WHERE id = ?1", params![run.id], |r| r.get(0)).unwrap()
         };
         assert!(engines_json.contains("CVE-2026-7777 (elliptic 6.5.4, high)"), "the run record survives the deletion: {engines_json}");
+    }
+
+    #[test]
+    fn scanner_metadata_is_aggregated_after_component_correlation() {
+        let db = Db::open_in_memory().unwrap();
+        let p = project(&db, &NewProject { name: "scanner-metadata".into(), ..Default::default() });
+        let ts = now();
+        let comp = Component {
+            id: "scanner-comp".into(), project_id: p.id.clone(), name: "demo".into(),
+            version: Some("1.0.0".into()), ecosystem: "npm".into(),
+            purl: Some("pkg:npm/demo@1.0.0".into()), created_at: ts.clone(), updated_at: ts,
+            ..Default::default()
+        };
+        crate::projects::store_inventory(&db, &p.id, None, &[comp], &[], Some("test")).unwrap();
+        let raw = |engine: &str, entries: scanners::metadata::Entries| RawFinding {
+            engine: engine.into(), component_metadata: entries, ..Default::default()
+        };
+        let item = |engine: &str, entries: scanners::metadata::Entries| {
+            (Some("pkg:npm/demo@1.0.0".to_string()), "demo".to_string(), Some("1.0.0".to_string()), "npm".to_string(), raw(engine, entries))
+        };
+        let items = vec![
+            item(ENGINE_GRYPE, vec![
+                ("install_path".into(), json!("/opt/demo")),
+                ("managed_by".into(), json!("system")),
+            ]),
+            item(ENGINE_TRIVY, vec![
+                ("usage_signal".into(), json!("internal-only")),
+                ("reachability".into(), json!("internet")),
+            ]),
+        ];
+        persist_scanner_metadata(&db, &p.id, &items).unwrap();
+        let raw_metadata: Option<String> = {
+            let c = db.lock();
+            c.query_row("SELECT metadata FROM components WHERE id = 'scanner-comp'", [], |r| r.get(0)).unwrap()
+        };
+        let metadata: Value = serde_json::from_str(&raw_metadata.unwrap()).unwrap();
+        assert_eq!(metadata.get("location"), Some(&json!("/opt/demo")));
+        assert_eq!(metadata.get("managed_by"), Some(&json!("system")));
+        assert_eq!(metadata.get("usage_signal"), Some(&json!("internal-only")));
+        assert_eq!(metadata.get("reachability"), Some(&json!("internet")));
+
+        let conflicting = vec![
+            item(ENGINE_GRYPE, vec![("location".into(), json!("/one"))]),
+            item(ENGINE_TRIVY, vec![("location".into(), json!("/two"))]),
+        ];
+        persist_scanner_metadata(&db, &p.id, &conflicting).unwrap();
+        let raw_metadata: Option<String> = {
+            let c = db.lock();
+            c.query_row("SELECT metadata FROM components WHERE id = 'scanner-comp'", [], |r| r.get(0)).unwrap()
+        };
+        let metadata: Option<Value> = raw_metadata.map(|raw| serde_json::from_str(&raw).unwrap());
+        assert!(metadata.as_ref().and_then(|value| value.get("location")).is_none(), "conflicting scanner locations stay unknown");
+
+        // Two rows normalize to the same scanner purl (one has a qualifier).
+        // The legacy correlator may pick one, but metadata must not.
+        {
+            let c = db.lock();
+            c.execute(
+                "INSERT INTO components (id, project_id, name, version, ecosystem, purl, created_at, updated_at) VALUES ('scanner-comp-2', ?1, 'demo', '1.0.0', 'npm', 'pkg:npm/demo@1.0.0?arch=x', ?2, ?2)",
+                params![p.id, now()],
+            ).unwrap();
+        }
+        persist_scanner_metadata(&db, &p.id, &items).unwrap();
+        for component_id in ["scanner-comp", "scanner-comp-2"] {
+            let raw_metadata: Option<String> = {
+                let c = db.lock();
+                c.query_row("SELECT metadata FROM components WHERE id = ?1", params![component_id], |r| r.get(0)).unwrap()
+            };
+            let metadata: Option<Value> = raw_metadata.map(|raw| serde_json::from_str(&raw).unwrap());
+            assert!(metadata.as_ref().and_then(|value| value.get("location")).is_none(), "ambiguous scanner identity must not produce metadata for {component_id}");
+        }
+    }
+
+    #[test]
+    fn scanner_metadata_without_current_raw_entry_is_cleared_without_touching_sbom() {
+        let db = Db::open_in_memory().unwrap();
+        let p = project(&db, &NewProject { name: "scanner-stale".into(), ..Default::default() });
+        let ts = now();
+        let comp = Component {
+            id: "scanner-stale-comp".into(), project_id: p.id.clone(), name: "demo".into(),
+            version: Some("1.0.0".into()), ecosystem: "npm".into(),
+            purl: Some("pkg:npm/demo@1.0.0".into()), created_at: ts.clone(), updated_at: ts,
+            ..Default::default()
+        };
+        crate::projects::store_inventory(&db, &p.id, None, &[comp], &[], Some("test")).unwrap();
+        let component_id = "scanner-stale-comp".to_string();
+        crate::projects::persist_component_metadata(
+            &db,
+            scanners::metadata::SBOM_SOURCE,
+            &[(component_id.clone(), serde_json::Map::from_iter([("location".into(), json!("/sbom"))]))],
+        ).unwrap();
+        let raw = RawFinding {
+            engine: ENGINE_GRYPE.into(),
+            component_metadata: vec![
+                ("managed_by".into(), json!("system")),
+                ("reachability".into(), json!("internet")),
+            ],
+            ..Default::default()
+        };
+        let item = (Some("pkg:npm/demo@1.0.0".to_string()), "demo".to_string(), Some("1.0.0".to_string()), "npm".to_string(), raw);
+        persist_scanner_metadata(&db, &p.id, &[item]).unwrap();
+        persist_scanner_metadata(&db, &p.id, &[]).unwrap();
+        let raw_metadata: Option<String> = {
+            let c = db.lock();
+            c.query_row("SELECT metadata FROM components WHERE id = ?1", params![component_id], |r| r.get(0)).unwrap()
+        };
+        let metadata: Option<Value> = raw_metadata.map(|raw| serde_json::from_str(&raw).unwrap());
+        assert_eq!(metadata.as_ref().and_then(|value| value.get("location")), Some(&json!("/sbom")), "another source must survive");
+        assert!(metadata.as_ref().and_then(|value| value.get("managed_by")).is_none(), "stale scanner management must be cleared");
+        assert!(metadata.as_ref().and_then(|value| value.get("reachability")).is_none(), "stale scanner reachability must be cleared");
+    }
+
+    #[test]
+    fn sbom_reconciliation_clears_stale_and_ambiguous_metadata_but_ignores_invalid_source() {
+        let db = Db::open_in_memory().unwrap();
+        let p = project(&db, &NewProject { name: "sbom-stale".into(), ..Default::default() });
+        let ts = now();
+        let comp = Component {
+            id: "sbom-stale-comp".into(), project_id: p.id.clone(), name: "demo".into(),
+            version: Some("1.0.0".into()), ecosystem: "npm".into(),
+            purl: Some("pkg:npm/demo@1.0.0".into()), created_at: ts.clone(), updated_at: ts,
+            ..Default::default()
+        };
+        crate::projects::store_inventory(&db, &p.id, None, &[comp.clone()], &[], Some("test")).unwrap();
+        let initial = json!({
+            "bomFormat": "CycloneDX", "specVersion": "1.5",
+            "components": [{
+                "bom-ref": "initial-entry", "name": "demo", "version": "1.0.0", "purl": "pkg:npm/demo@1.0.0",
+                "properties": [{"name": "location", "value": "/old"}]
+            }]
+        }).to_string();
+        let parsed = sbom::parse_sbom(&initial, &p.id).unwrap();
+        crate::projects::store_inventory(&db, &p.id, Some(&initial), &parsed.components, &parsed.edges, Some("test")).unwrap();
+        let stored = |db: &Db| {
+            let c = db.lock();
+            let raw: Option<String> = c.query_row("SELECT metadata FROM components WHERE id = ?1", params!["sbom-stale-comp"], |r| r.get(0)).unwrap();
+            raw.map(|raw| serde_json::from_str::<Value>(&raw).unwrap())
+        };
+        assert_eq!(stored(&db).as_ref().and_then(|value| value.get("location")), Some(&json!("/old")));
+        cleanup_stale_sbom_metadata(&db, &p.id, "not json").unwrap();
+        assert_eq!(stored(&db).as_ref().and_then(|value| value.get("location")), Some(&json!("/old")), "an invalid source must not erase facts");
+        let ambiguous = json!({
+            "bomFormat": "CycloneDX", "specVersion": "1.5",
+            "components": [
+                {"bom-ref": "one", "name": "demo", "version": "1.0.0", "purl": "pkg:npm/demo@1.0.0", "properties": [{"name": "location", "value": "/one"}]},
+                {"bom-ref": "two", "name": "demo", "version": "1.0.0", "purl": "pkg:npm/demo@1.0.0", "properties": [{"name": "location", "value": "/two"}]}
+            ]
+        }).to_string();
+        cleanup_stale_sbom_metadata(&db, &p.id, &ambiguous).unwrap();
+        assert!(stored(&db).as_ref().and_then(|value| value.get("location")).is_none(), "ambiguous current identities must not retain an old path");
+    }
+
+    #[test]
+    fn standalone_sbom_merge_treats_unknown_as_unknown_instead_of_keeping_old_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let current = json!({
+            "bomFormat": "CycloneDX", "specVersion": "1.5",
+            "components": [{
+                "type": "library", "name": "express", "version": "4.17.1", "purl": "pkg:npm/express@4.17.1",
+                "properties": [{"name": "location", "value": "/old"}]
+            }]
+        }).to_string();
+        std::fs::write(root.join("metadata.cdx.json"), json!({
+            "bomFormat": "CycloneDX", "specVersion": "1.5",
+            "components": [{
+                "type": "library", "name": "express", "version": "4.17.1", "purl": "pkg:npm/express@4.17.1",
+                "properties": [{"name": "location", "value": "unknown"}]
+            }]
+        }).to_string()).unwrap();
+        let project = Project { id: "p1".into(), name: "metadata-unknown-merge".into(), ..Default::default() };
+        let (merged, summary) = merge_standalone_sboms(&project, root, &current).unwrap();
+        assert_eq!(summary.enriched, 1, "unknown current evidence must invalidate the old sidecar");
+        let entries = sbom::metadata_entries(&merged);
+        let entry = entries.iter().find(|entry| entry.name == "express").unwrap();
+        assert!(entry.metadata.get("location").is_none(), "unknown must not become the old path: {entry:?}");
+    }
+
+    #[tokio::test]
+    async fn metadata_persistence_failure_is_reported_but_scan_remains_best_effort() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let sbom_path = dir.path().join("input.cdx.json");
+        let document = |location: &str| json!({
+            "bomFormat": "CycloneDX", "specVersion": "1.5",
+            "components": [{
+                "bom-ref": "demo-entry", "name": "demo", "version": "1.0.0", "purl": "pkg:npm/demo@1.0.0",
+                "properties": [{"name": "location", "value": location}]
+            }]
+        }).to_string();
+        std::fs::write(&sbom_path, document("/old")).unwrap();
+        let p = project(&db, &NewProject {
+            name: "metadata-write-failure".into(), source_type: "sbom".into(),
+            local_path: Some(sbom_path.to_string_lossy().to_string()), ..Default::default()
+        });
+        let req = ScanRequest { trigger: "test".into(), use_network: false };
+        let first = run_scan(&db, &p.id, &req).await.unwrap();
+        assert_eq!(first.status, "ok");
+        {
+            let c = db.lock();
+            c.execute(
+                "CREATE TRIGGER reject_metadata_update BEFORE UPDATE OF metadata ON components BEGIN SELECT RAISE(ABORT, 'metadata update rejected'); END",
+                [],
+            ).unwrap();
+        }
+        std::fs::write(&sbom_path, document("/new")).unwrap();
+        let second = run_scan(&db, &p.id, &req).await.unwrap();
+        assert_eq!(second.status, "ok", "an optional metadata write failure must not fail the scan: {second:?}");
+        let (component_id, raw_metadata): (String, Option<String>) = {
+            let c = db.lock();
+            c.query_row(
+                "SELECT id, metadata FROM components WHERE project_id = ?1",
+                params![p.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap()
+        };
+        let metadata: Value = serde_json::from_str(&raw_metadata.unwrap()).unwrap();
+        assert_eq!(metadata.get("location"), Some(&json!("/old")), "the rejected write must not be reported as persisted");
+        let rejected = crate::projects::persist_component_metadata(
+            &db,
+            scanners::metadata::SBOM_SOURCE,
+            &[(component_id, serde_json::Map::from_iter([("location".into(), json!("/third"))]))],
+        );
+        assert!(rejected.is_err(), "the persistence layer must return the write error to its caller");
     }
 }

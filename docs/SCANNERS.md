@@ -1,4 +1,4 @@
-# Scanners and the built-in engine
+# Scanners and the built-in engine — TRACE by Ephemora
 
 A project scan combines a **built-in inventory/advisory engine** (always available) with optional external scanners that are detected on `PATH`. Results from every engine are merged into one inventory and one finding per component × vulnerability.
 
@@ -6,7 +6,7 @@ A project scan combines a **built-in inventory/advisory engine** (always availab
 
 1. **Resolve the source**
    - `local` folder: read in place.
-   - `git` URL: `git clone --depth 1` into the cache (`<data dir>/cache/git/…`, falling back to the system temp directory when no data dir is configured) on first scan; later scans fast-forward.
+   - `git` URL: `git clone --depth 1` into `<data dir>/cache/git/…` on first scan; later scans fast-forward. The data directory is derived from `EPHEMORA_DATA_DIR` (default `~/.ephemora-trace`), not from a custom database parent.
    - `image` reference: pulled by Syft or Trivy (docker/podman/skopeo underneath) — Syft is required for image inventory.
    - `sbom` file: parsed directly (CycloneDX JSON or SPDX JSON); no folder scan.
 2. **Manifest discovery** (built-in): walks the folder with a bounded depth and a built-in skip list for dependency and vendor directories; prefers lockfiles when both lock and manifest exist in a directory. Supported: `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `package.json`, `requirements.txt`, `poetry.lock`, `Pipfile.lock`, `pyproject.toml`, `go.mod`/`go.sum`, `Cargo.lock`, `Gemfile.lock`, `composer.lock`, `pom.xml`, `*.csproj`, `packages.lock.json`, `Dockerfile`.
@@ -78,7 +78,7 @@ brew install syft grype osv-scanner trivy
 curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin
 curl -sSfL https://raw.githubusercontent.com/anchore/grype/main/install.sh | sh -s -- -b /usr/local/bin
 go install github.com/google/osv-scanner/v2/cmd/osv-scanner@latest
-# trivy: see https://trivy.dev/latest/getting-started/installation/
+# trivy: see https://trivy.dev/docs/latest/getting-started/installation/
 ```
 
 ## Scanners are optional
@@ -87,6 +87,12 @@ go install github.com/google/osv-scanner/v2/cmd/osv-scanner@latest
 - With grype/osv-scanner/trivy installed, coverage increases to their vulnerability databases, container OS packages and ecosystems the manifest parser does not cover.
 - Disable an engine that is slow or unwanted: **System → Scanners**, `trace settings set engines '{"syft":true,"grype":false,"osv":true,"trivy":true}'` or the `{"engines": {...}}` settings patch — the per-engine toggles live in the `engines` object.
 - `scanner_timeout_seconds` (default 900) bounds each external tool; grype gets an additional allowance for its database update.
+
+## Scanner settings
+
+The canonical `engines` object uses the keys `syft`, `osv`, `grype` and `trivy`. The tool/capability report uses the binary name `osv-scanner`; that is the OSV engine, while the canonical settings key is `osv`. The legacy/read alias `osv-scanner` in an `engines` object is mapped to `osv` when settings are evaluated; use `osv` for new canonical writes.
+
+Legacy UI keys `syft_enabled`, `grype_enabled`, `trivy_enabled`, `osv-scanner_enabled` and `osv_enabled` map to the same canonical engines. Writing one updates the canonical `engines` object and retains the alias row for backwards-compatible read-back; writing `engines` removes the legacy alias rows. An API settings patch must use one representation per request (not `engines` together with an alias key), and known scanner values must be JSON booleans.
 
 ## Excluding paths
 
@@ -108,7 +114,7 @@ Every project can carry **exclude patterns** — directories or files taken out 
 ## SBOM
 
 - **Recorded**: the last scan's SBOM is stored (`sboms` table) and downloadable from the project's **SBOM** tab or `GET /api/projects/{id}/sbom`.
-- **Export formats**: `cyclonedx` (JSON), `spdx` (JSON), `vex` (OpenVEX-style statements for findings), `raw` (original scanner output).
+- **Export formats**: `cyclonedx` (JSON), `spdx` (JSON), `vex` (CycloneDX 1.5 VEX document with vulnerability analysis and affected-component references), `raw` (original scanner output).
 - **Import**: add a project of type `sbom` with a CycloneDX JSON or SPDX JSON file (`trace project add <name> --type sbom --sbom file.json --scan`). The project is inventoried from the file and matched with the local advisory data; grype/osv-scanner can scan the SBOM directly, trivy is skipped for imported SBOMs.
 - **SBOM files inside a project as inventory source (CycloneDX/SPDX)**: a local/git project scan also picks up standalone SBOM files in the tree (`*.cdx.json`, `*.spdx.json`, up to 10 MB each). Content is validated before use (`bomFormat: "CycloneDX"` resp. `spdxVersion` — the extension alone is never trusted; symlinks are never followed); components are merged into the inventory by ecosystem+name+version (existing lockfile components are kept, missing purl/license/cpe are enriched, new components are recorded with `direct=0` and found by `CycloneDX SBOM` / `SPDX SBOM`) and reach OSV-Scanner/Grype through the same generated SBOM. An unparseable candidate file is reported as a warning on the `sbom-files` engine outcome and never aborts the scan.
 

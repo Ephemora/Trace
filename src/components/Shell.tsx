@@ -1,47 +1,50 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity, AlertTriangle, Bell, Check, CheckCheck, Cpu, FileText, FolderKanban, Gauge, Github, Info, LayoutDashboard, Loader2,
-  Moon, Radar, RefreshCw, Search, Settings, ShieldAlert, Sun, SunMoon, Wrench, X, History,
+  Moon, Radar, RefreshCw, Search, Settings, ShieldAlert, Sun, SunMoon, Wrench, X, History, ChevronDown,
 } from "lucide-react";
 import { api, authRequiredHint, isShell, originRejectedMessage } from "../lib/api";
 import { useI18n, type MessageKey } from "../lib/i18n";
-import { cls, dayStamp, relativeTime } from "../lib/format";
+import { cls, dayStamp, relativeTime, statusLabel } from "../lib/format";
 import { Link, matchRoute, navigate, useRoute } from "../lib/router";
 import { useAsync, useStore } from "../lib/store";
 import { getAppVersion } from "./UpdateNotice";
 import { notifKindLabel, renderNotification } from "../lib/notifications";
 import type { Cve, Finding, Notification, Project } from "../lib/types";
+import { PRODUCT_NAME, RELEASE_CHANNEL } from "../lib/product";
 
-interface NavDef { group: MessageKey; items: { to: string; label: MessageKey; icon: React.ReactNode; match: string[]; countKey?: "feed" | "findings" | "critical" }[] }
+interface NavItem {
+  to: string;
+  label: MessageKey;
+  icon: React.ReactNode;
+  countKey?: "feed" | "findings" | "critical";
+  /** A separate, non-nested action beside a primary work-area link. */
+  action?: NavItem;
+}
 
-const NAV: NavDef[] = [
-  { group: "nav.group.monitor", items: [
-    { to: "/", label: "nav.overview", icon: <LayoutDashboard />, match: ["/"] },
-    { to: "/exposure", label: "nav.exposure", icon: <Gauge />, match: ["/exposure"] },
-    { to: "/feed", label: "nav.feed", icon: <Radar />, match: ["/feed"], countKey: "feed" },
-    { to: "/watchlists", label: "nav.watchlists", icon: <Github />, match: ["/watchlists"] },
-    { to: "/cves", label: "nav.vulnerabilities", icon: <AlertTriangle />, match: ["/cves"] },
-  ]},
-  { group: "nav.group.remediate", items: [
-    { to: "/assets", label: "nav.assets", icon: <FolderKanban />, match: ["/assets"] },
-    { to: "/findings", label: "nav.findings", icon: <Activity />, match: ["/findings"], countKey: "findings" },
-    { to: "/remediation", label: "nav.remediation", icon: <Wrench />, match: ["/remediation"] },
-    { to: "/audit", label: "audit.nav", icon: <History />, match: ["/audit"] },
-    { to: "/reports", label: "nav.reports", icon: <FileText />, match: ["/reports"] },
-  ]},
-  { group: "nav.group.system", items: [
-    { to: "/system", label: "nav.system", icon: <Cpu />, match: ["/system"] },
-    { to: "/settings", label: "nav.settings", icon: <Settings />, match: ["/settings"] },
-  ]},
+const PRIMARY_NAV: NavItem[] = [
+  { to: "/", label: "nav.overview", icon: <LayoutDashboard /> },
+  { to: "/assets", label: "nav.mySoftware", icon: <FolderKanban /> },
+  { to: "/findings", label: "nav.findingsFixes", icon: <Activity />, countKey: "findings", action: { to: "/remediation", label: "nav.remediation", icon: <Wrench /> } },
+  { to: "/reports", label: "nav.reportsSettings", icon: <FileText />, action: { to: "/settings", label: "nav.settings", icon: <Settings /> } },
 ];
 
-function isActive(path: string, item: NavDef["items"][number]): boolean {
+const ADVANCED_NAV: NavItem[] = [
+  { to: "/exposure", label: "nav.exposure", icon: <Gauge /> },
+  { to: "/feed", label: "nav.feed", icon: <Radar />, countKey: "feed" },
+  { to: "/watchlists", label: "nav.watchlists", icon: <Github /> },
+  { to: "/cves", label: "nav.vulnerabilities", icon: <AlertTriangle /> },
+  { to: "/audit", label: "audit.nav", icon: <History /> },
+  { to: "/system", label: "nav.system", icon: <Cpu /> },
+];
+
+function isActive(path: string, item: NavItem): boolean {
   if (item.to === "/") return path === "/";
   if (item.to === "/assets") return path === "/assets" || path.startsWith("/assets/");
   if (item.to === "/cves") return path.startsWith("/cves");
   if (item.to === "/findings") return path === "/findings" || path.startsWith("/findings/");
   if (item.to === "/remediation") return path === "/remediation" || path.startsWith("/remediation/");
-  return path === item.to || path.startsWith(item.to + "/") || (path === "/system" && item.to === "/system");
+  return path === item.to || path.startsWith(item.to + "/");
 }
 
 /**
@@ -104,7 +107,7 @@ export function useOriginBlocked(active: boolean): boolean {
 
 export function Sidebar() {
   const route = useRoute();
-  const { status, connected } = useStore();
+  const { status, connected, toast, refreshStatus } = useStore();
   const { t } = useI18n();
   const [paused, setPaused] = useState(false);
   // Lena#3/Diana#11: a 403 from the engine's origin gate (readable via api.ts latch)
@@ -113,7 +116,7 @@ export function Sidebar() {
   const originMsg = originRejectedMessage();
   const originProblem = !connected && (originBlocked || !!originMsg);
   // UX-11: real app version (Tauri shell_meta → CARGO_PKG_VERSION; Vite define in the
-  // browser build). "0.1.0" only until the async lookup lands — the documented fallback.
+  // browser build). Until the async lookup lands, show an honest placeholder.
   const [version, setVersion] = useState<string | null>(null);
   useEffect(() => {
     let alive = true;
@@ -124,61 +127,89 @@ export function Sidebar() {
   const togglePause = async () => {
     const next = !(status?.paused ?? false);
     setPaused(true);
-    try { await api.settingsPatch({ service_paused: next }); } catch { /* ignore */ }
-    setPaused(false);
+    try {
+      await api.settingsPatch({ service_paused: next });
+      await refreshStatus();
+    } catch (e: any) {
+      toast(e?.message ?? t("sys.actionFailed"), "error");
+    } finally {
+      setPaused(false);
+    }
   };
+
+  const renderNavItem = (it: NavItem, action = false, sectionActive = false) => {
+    const current = isActive(route.path, it);
+    const active = sectionActive || current;
+    let count: React.ReactNode = null;
+    if (!action && it.countKey === "feed" && status) {
+      const n = status.unread_feed;
+      count = n > 0 ? <span className="nav-count" title={t("top.unreadCount", { n })}>{n > 999 ? "999+" : n}</span> : null;
+    } else if (!action && it.countKey === "findings" && status?.critical_assets_unread) {
+      count = <span className="nav-count dot" aria-label={t("nav.criticalHitsUnread")} />;
+    }
+    return (
+      <a
+        href={"#" + it.to}
+        className={cls(action ? "nav-action" : "nav-item", active && "active")}
+        aria-current={current ? "page" : undefined}
+        aria-label={action ? t(it.label) : undefined}
+        title={action ? t(it.label) : undefined}
+      >
+        <span className="nav-ic">{it.icon}</span>
+        {action ? <span className="sr-only">{t(it.label)}</span> : <span className="nav-text">{t(it.label)}</span>}
+        {count}
+      </a>
+    );
+  };
+
   return (
     <aside className="sidebar">
       <SkipLink />
       <div className="side-top">
-        <a className="brand" href="#/" title="Trace by Ephemora — beta">
+        <a className="brand" href="#/" title={`${PRODUCT_NAME} — ${RELEASE_CHANNEL}`} aria-label={`${PRODUCT_NAME} — ${RELEASE_CHANNEL}`}>
           <span className={cls("brand-mark", o)}><span>O</span><i /></span>
           {/* Brand: "Trace" carries the weight, "by Ephemora" is the quiet maker tag.
               Styling lives in app.css (.brand-name / .brand-beta) — no inline styles. */}
           <span className="brand-name">
-            <b>Trace</b>
+            <b>TRACE</b>
             <span>by Ephemora</span>
           </span>
-          <span className="chip amber brand-beta">BETA</span>
+          <span className="chip amber brand-beta">{RELEASE_CHANNEL.toUpperCase()}</span>
         </a>
       </div>
-      <nav className="nav" aria-label="Main">
-        {NAV.map((g) => (
-          <div key={g.group}>
-            <div className="nav-group">{t(g.group)}</div>
-            {g.items.map((it) => {
-              const active = isActive(route.path, it);
-              let count: React.ReactNode = null;
-              if (it.countKey === "feed" && status) {
-                const n = status.unread_feed;
-                count = n > 0 ? <span className="nav-count" title={t("top.unreadCount", { n })}>{n > 999 ? "999+" : n}</span> : null;
-              } else if (it.countKey === "findings" && status) {
-                if (status.critical_assets_unread > 0) count = <span className="nav-count dot" aria-label={t("nav.criticalHitsUnread")} />;
-              }
-              return (
-                <a key={it.to} href={"#" + it.to} className={cls("nav-item", active && "active")} aria-current={active ? "page" : undefined}>
-                  <span className="nav-ic">{it.icon}</span>
-                  <span>{t(it.label)}</span>
-                  {count}
-                </a>
-              );
-            })}
+      <nav className="nav" aria-label={t("nav.main")}>
+        <div className="nav-primary-list">
+          {PRIMARY_NAV.map((it) => (
+            <div className="nav-primary-row" key={it.to}>
+              {renderNavItem(it, false, !!it.action && isActive(route.path, it.action))}
+              {it.action ? renderNavItem(it.action, true) : null}
+            </div>
+          ))}
+        </div>
+        <details className="nav-advanced">
+          <summary>
+            <span className="nav-ic"><Radar /></span>
+            <span className="nav-text">{t("nav.intelligence")}</span>
+            <ChevronDown className="nav-chevron" aria-hidden />
+          </summary>
+          <div className="nav-advanced-items">
+            {ADVANCED_NAV.map((it) => <div key={it.to}>{renderNavItem(it)}</div>)}
           </div>
-        ))}
+        </details>
       </nav>
       <div className="side-foot">
-        <button className="engine-line" onClick={togglePause} title={originProblem ? (originMsg ?? t("side.originRejectedBody")) : status?.paused ? t("side.tipPaused") : t("side.tipRunning")} disabled={paused || !connected}>
+        <button className="engine-line" onClick={togglePause} aria-label={originProblem ? t("side.originRejected") : !connected ? t("side.engineOffline") : status?.paused ? t("side.monitoringPaused") : t("side.monitoringLive")} aria-pressed={!!status?.paused} title={originProblem ? (originMsg ?? t("side.originRejectedBody")) : status?.paused ? t("side.tipPaused") : t("side.tipRunning")} disabled={paused || !connected}>
           <span className={cls("engine-dot", !connected ? "offline" : status?.paused ? "paused" : "")} />
           <span>{originProblem ? t("side.originRejected") : !connected ? t("side.engineOffline") : status?.paused ? t("side.monitoringPaused") : t("side.monitoringLive")}</span>
           <span className="mono">{connected && !status?.paused ? `PID ${status?.pid ?? "—"}` : "—"}</span>
         </button>
-        <div className="side-version">v{version ?? "0.1.0"} · {t("side.localOnly")}{status?.rss_mb ? ` · ${Math.round(status.rss_mb)} MB` : ""}</div>
+        <div className="side-version">{version ? `v${version}` : "—"} · {t("side.localOnly")}{status?.rss_mb ? ` · ${Math.round(status.rss_mb)} MB` : ""}</div>
       </div>
     </aside>
   );
 }
 
-function SearchBox() {
+export function SearchBox() {
   const [q, setQ] = useState("");
   const [open, setOpen] = useState(false);
   const [sel, setSel] = useState(0);
@@ -190,13 +221,15 @@ function SearchBox() {
   const openRef = useRef(false);
   openRef.current = open;
 
-  const { data } = useAsync(async (signal) => {
+  const { data, loading, error, reload } = useAsync(async (signal) => {
     const s = q.trim();
     if (s.length < 2) return { cves: [] as Cve[], findings: [] as Finding[], projects: [] as Project[] };
+    // Do not turn failed requests into an empty result: the combobox must show
+    // an honest error and offer a retry instead of claiming “nothing found”.
     const [cves, findings, projects] = await Promise.all([
-      api.cveSearch(s, 6).catch(() => [] as Cve[]),
-      api.findings({ q: s, status: "all" }).catch(() => [] as Finding[]),
-      api.projects().catch(() => [] as Project[]),
+      api.cveSearch(s, 6),
+      api.findings({ q: s, status: "all" }),
+      api.projects(),
     ]);
     const ql = s.toLowerCase();
     return { cves, findings: findings.slice(0, 6), projects: projects.filter((p) => p.name.toLowerCase().includes(ql) || (p.local_path ?? "").toLowerCase().includes(ql)).slice(0, 4) };
@@ -207,9 +240,11 @@ function SearchBox() {
     const out: Row[] = [];
     for (const p of data?.projects ?? []) out.push({ key: "p" + p.id, group: "top.groupProjects", icon: <FolderKanban size={14} />, primary: p.name, secondary: p.local_path ?? p.source_uri ?? p.source_type, to: `/assets/${p.id}` });
     for (const c of data?.cves ?? []) out.push({ key: "c" + c.id, group: "top.groupVulnerabilities", icon: <AlertTriangle size={14} />, primary: c.id, secondary: c.title ?? c.summary ?? "", to: `/cves/${encodeURIComponent(c.id)}` });
-    for (const f of data?.findings ?? []) out.push({ key: "f" + f.id, group: "top.groupFindings", icon: <Activity size={14} />, primary: `${f.cve_id ?? f.vuln_id} — ${f.component_name}`, secondary: `${f.project_name} · ${f.status}`, to: `/findings/${f.id}` });
+    for (const f of data?.findings ?? []) out.push({ key: "f" + f.id, group: "top.groupFindings", icon: <Activity size={14} />, primary: `${f.cve_id ?? f.vuln_id} — ${f.component_name}`, secondary: `${f.project_name} · ${statusLabel(f.status)}`, to: `/findings/${f.id}` });
     return out;
   }, [data]);
+  const popupOpen = open && q.trim().length >= 2;
+  const showOptions = !loading && !error && rows.length > 0;
 
   useEffect(() => { setSel(0); }, [q]);
   useEffect(() => {
@@ -241,22 +276,25 @@ function SearchBox() {
     <div className="searchbox" ref={boxRef}>
       <Search className="sb-ic" aria-hidden />
       <input ref={inputRef} value={q} onChange={(e) => { setQ(e.target.value); setOpen(true); }} onFocus={() => setOpen(true)} onKeyDown={onKeyDown}
-        placeholder={t("top.searchPlaceholder")} aria-label={t("top.searchAria")} role="combobox" aria-expanded={open} aria-controls="sb-pop" />
+        placeholder={t("top.searchPlaceholder")} aria-label={t("top.searchAria")} role="combobox" aria-expanded={popupOpen} aria-controls={popupOpen ? "sb-pop" : undefined}
+        aria-autocomplete="list" aria-haspopup="listbox" aria-activedescendant={popupOpen && showOptions && rows[sel] ? `sb-option-${sel}` : undefined} />
       <kbd>{isMac ? "⌘K" : "Ctrl K"}</kbd>
-      {open && q.trim().length >= 2 ? (
+      {popupOpen ? (
         <div className="sb-pop" id="sb-pop" role="listbox">
-          {rows.length === 0 ? <div className="pop-empty">{t("top.searchEmpty", { q: q.trim() })}</div> : rows.map((r, i) => {
+          {loading ? <div className="pop-empty" role="status"><Loader2 className="spin" aria-hidden />{t("top.searchLoading")}</div>
+            : error ? <div className="pop-empty" role="alert"><span>{error}</span><button type="button" className="btn xs ghost" onClick={reload}>{t("ui.tryAgain")}</button></div>
+              : rows.length === 0 ? <div className="pop-empty">{t("top.searchEmpty", { q: q.trim() })}</div> : rows.map((r, i) => {
             const header = r.group !== lastGroup ? <div className="sb-section">{t(r.group)}</div> : null;
             lastGroup = r.group;
             return (
               <div key={r.key}>
                 {header}
-                <a href={"#" + r.to} role="option" aria-selected={i === sel} className={cls("sb-row", i === sel && "sel")} onMouseEnter={() => setSel(i)} onClick={(e) => { e.preventDefault(); go(r); }}>
+                <div id={`sb-option-${i}`} role="option" aria-selected={i === sel} className={cls("sb-row", i === sel && "sel")} onMouseEnter={() => setSel(i)} onMouseDown={(e) => e.preventDefault()} onClick={() => go(r)}>
                   <span className="faint" style={{ display: "inline-flex" }}>{r.icon}</span>
                   <span className="sb-id" style={{ flex: r.group === "top.groupVulnerabilities" ? "none" : undefined }}>{r.group === "top.groupVulnerabilities" ? r.primary : undefined}</span>
                   <span className={cls("ellipsis", r.group === "top.groupVulnerabilities" ? "grow" : "grow")} style={{ fontWeight: r.group === "top.groupVulnerabilities" ? 400 : 500 }}>{r.group === "top.groupVulnerabilities" ? r.secondary : r.primary}</span>
                   {r.group !== "top.groupVulnerabilities" ? <span className="faint ellipsis" style={{ maxWidth: 120, fontSize: 12 }}>{r.secondary}</span> : null}
-                </a>
+                </div>
               </div>
             );
           })}
@@ -281,21 +319,22 @@ function NotificationsTray() {
   const bellRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const { t } = useI18n();
-  const { status, refreshStatus } = useStore();
-  const { data, reload } = useAsync(() => api.notifications(false, 60), [open], { tick: false, pollMs: open ? 8000 : undefined });
+  const { status, refreshStatus, toast } = useStore();
+  const { data, reload, error } = useAsync(() => api.notifications(false, 60), [open], { tick: false, pollMs: open ? 8000 : undefined });
+  const close = () => { setOpen(false); bellRef.current?.focus(); };
 
   useEffect(() => {
-    const onDoc = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false); };
+    const onDoc = (e: MouseEvent) => { if (open && ref.current && !ref.current.contains(e.target as Node)) close(); };
     window.addEventListener("mousedown", onDoc);
     return () => window.removeEventListener("mousedown", onDoc);
-  }, []);
+  }, [open]);
   // UX-04: the tray is a non-modal popover — Esc closes it and hands focus back to the
   // bell; opening moves focus onto the panel so Tab starts inside the tray, not the page.
   useEffect(() => {
     if (!open) return;
     panelRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { e.stopPropagation(); setOpen(false); bellRef.current?.focus(); }
+      if (e.key === "Escape") { e.stopPropagation(); close(); }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
@@ -304,7 +343,10 @@ function NotificationsTray() {
 
   const items = data ?? [];
   const unread = items.filter((n) => !n.read_at).length;
-  const act = async (fn: () => Promise<unknown>) => { await fn(); reload(); refreshStatus(); };
+  const act = async (fn: () => Promise<unknown>) => {
+    try { await fn(); reload(); refreshStatus(); }
+    catch (e: any) { toast(e?.message ?? t("sys.actionFailed"), "error"); }
+  };
   return (
     <div ref={ref} style={{ position: "relative", flex: "none" }}>
       <button ref={bellRef} className={cls("tb-btn", open && "active")} onClick={() => setOpen(!open)} aria-label={`${t("top.notifications")}${unread ? t("top.notificationsUnreadSuffix", { n: unread }) : ""}`} aria-expanded={open} title={t("top.notificationsTip")}>
@@ -317,11 +359,16 @@ function NotificationsTray() {
             <h3>{t("top.notifications")}</h3>
             <div className="row gap-6">
               {unread > 0 ? <button className="btn xs ghost" onClick={() => act(() => api.notificationsReadAll())}><CheckCheck />{t("top.markAllRead")}</button> : null}
-              <button className="icon-btn" onClick={() => setOpen(false)} aria-label={t("top.closeNotifications")}><X /></button>
+              <button className="icon-btn" onClick={close} aria-label={t("top.closeNotifications")}><X /></button>
             </div>
           </div>
           <div className="pop-list">
-            {items.length === 0 ? (
+            {error ? (
+              <div className="pop-empty" role="alert">
+                <span>{error}</span>
+                <button type="button" className="btn xs ghost" onClick={reload}>{t("ui.tryAgain")}</button>
+              </div>
+            ) : items.length === 0 ? (
               <div className="pop-empty">
                 {t("top.notifEmpty")}
               </div>
@@ -409,7 +456,7 @@ function StatusPillTop() {
 export function Topbar() {
   const route = useRoute();
   const { t } = useI18n();
-  const titles: [string, MessageKey][] = [["/exposure", "nav.exposure"], ["/feed", "nav.feed"], ["/watchlists", "nav.watchlists"], ["/cves", "nav.vulnerabilities"], ["/assets", "nav.assets"], ["/findings", "nav.findings"], ["/remediation", "nav.remediation"], ["/audit", "audit.nav"], ["/reports", "nav.reports"], ["/system", "nav.system"], ["/settings", "nav.settings"]];
+  const titles: [string, MessageKey][] = [["/exposure", "nav.exposure"], ["/feed", "nav.feed"], ["/watchlists", "nav.watchlists"], ["/cves", "nav.vulnerabilities"], ["/assets", "nav.mySoftware"], ["/findings", "nav.findingsFixes"], ["/remediation", "nav.remediation"], ["/audit", "audit.nav"], ["/reports", "nav.reportsSettings"], ["/system", "nav.system"], ["/settings", "nav.settings"]];
   const hit = titles.find(([p]) => route.path === p || route.path.startsWith(p + "/"));
   const title = hit ? t(hit[1]) : route.path === "/" ? t("nav.overview") : "";
   return (

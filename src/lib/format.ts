@@ -180,8 +180,21 @@ export function priorityLabel(s?: string | null): string {
   return trLabel("pr.", s, PRIORITY_LABEL);
 }
 
+const EVENT_TRANSLATION_KEYS = {
+  new_cve: "feed.kindNewCve",
+  cve_update: "feed.kindCveUpdate",
+  vendor_advisory: "feed.kindVendorAdvisory",
+  patch: "feed.kindPatch",
+  patch_update: "feed.kindPatch",
+} as const;
+
 export function eventLabel(k?: string | null): string {
   if (!k) return "—";
+  const feedKey = EVENT_TRANSLATION_KEYS[k as keyof typeof EVENT_TRANSLATION_KEYS];
+  if (feedKey) {
+    const translated = translate(feedKey);
+    if (translated !== feedKey) return translated;
+  }
   const key = `ev.${k}` as MessageKey;
   const out = translate(key);
   return out === key ? (EVENT_LABEL[k] ?? k) : out;

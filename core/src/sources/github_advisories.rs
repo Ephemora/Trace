@@ -77,7 +77,7 @@ pub async fn sync_structured(db: &Db, client: &reqwest::Client) -> Result<Source
             let dup_of_cve = state.get("known").and_then(|k| k.get(&ghsa)).is_some();
             if !dup_of_cve {
                 items.push(NewFeedItem {
-                    event_type: "vendor_advisory".into(), source: "GitHub".into(), source_id: src_id.clone(), source_url: Some(link.clone()),
+                    event_type: "vendor_advisory".into(), source: "GitHub Advisories".into(), source_id: src_id.clone(), source_url: Some(link.clone()),
                     cve_id: cve.clone(), other_id: Some(ghsa.clone()),
                     title: format!("{} — {}", cve.clone().unwrap_or_else(|| ghsa.clone()), truncate(advisory.title.trim(), 130)),
                     summary: truncate(&advisory.body.clone().unwrap_or_default(), 500), technical_details: advisory.body.clone(),
@@ -87,7 +87,7 @@ pub async fn sync_structured(db: &Db, client: &reqwest::Client) -> Result<Source
                 });
             } else if !a.get("withdrawn_at").and_then(|w| w.as_str()).map(|w| w.len() > 3).unwrap_or(false) {
                 items.push(NewFeedItem {
-                    event_type: "cve_update".into(), source: "GitHub".into(), source_id: src_id.clone(), source_url: Some(link.clone()),
+                    event_type: "cve_update".into(), source: "GitHub Advisories".into(), source_id: src_id.clone(), source_url: Some(link.clone()),
                     cve_id: cve.clone(), other_id: Some(ghsa.clone()),
                     title: format!("{} — advisory updated on GitHub", cve.clone().unwrap_or_else(|| ghsa.clone())),
                     summary: truncate(&advisory.body.clone().unwrap_or_default(), 300), severity: Some(sev.clone()),
