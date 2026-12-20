@@ -18,12 +18,11 @@ pub async fn run_fs(path: &str, timeout_secs: u64) -> Result<Vec<TrivyMatch>> {
     let dir = super::temp_workdir("trivy")?;
     let args = vec![
         "fs".to_string(), "--format".to_string(), "json".to_string(), "--quiet".to_string(),
-        "--scanners".to_string(), "vuln".to_string(), "--output".to_string(), dir.join("trivy.json").display().to_string(), path.to_string(),
+        "--scanners".to_string(), "vuln".to_string(), "--output".to_string(), dir.join("trivy.json").display().to_string(), "--".to_string(), path.to_string(),
     ];
     let res = run_cmd(ENGINE_TRIVY, &args, timeout_secs, &[]).await?;
     let out = dir.join("trivy.json");
     if !res.success && !out.exists() {
-        let _ = std::fs::remove_dir_all(&dir);
         return Err(anyhow!("trivy exited with {:?}: {}", res.code, res.stderr.trim()));
     }
     let text = std::fs::read_to_string(&out).unwrap_or_default();
@@ -37,11 +36,10 @@ pub async fn run_image(image: &str, timeout_secs: u64) -> Result<Vec<TrivyMatch>
     let out = dir.join("trivy.json");
     let args = vec![
         "image".to_string(), "--format".to_string(), "json".to_string(), "--quiet".to_string(),
-        "--scanners".to_string(), "vuln".to_string(), "--output".to_string(), out.display().to_string(), image.to_string(),
+        "--scanners".to_string(), "vuln".to_string(), "--output".to_string(), out.display().to_string(), "--".to_string(), image.to_string(),
     ];
     let res = run_cmd(ENGINE_TRIVY, &args, timeout_secs, &[]).await?;
     if !res.success && !out.exists() {
-        let _ = std::fs::remove_dir_all(&dir);
         return Err(anyhow!("trivy exited with {:?}: {}", res.code, res.stderr.trim()));
     }
     let text = std::fs::read_to_string(&out).unwrap_or_default();
@@ -96,6 +94,7 @@ pub fn parse(v: &Value) -> Vec<TrivyMatch> {
                     title: vuln.get("Title").and_then(|d| d.as_str()).map(|s| s.to_string()),
                     urls: vuln.get("PrimaryURL").and_then(|u| u.as_str()).map(|s| vec![s.to_string()]).unwrap_or_default(),
                     matched_rule: Some(format!("trivy {ty} package match")),
+                    component_metadata: super::metadata::scanner_entries(r),
                     kind: super::RawKind::Component,
                 },
                 package: pkg,

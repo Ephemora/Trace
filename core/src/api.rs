@@ -57,6 +57,29 @@ fn origin_allowed(origin: &str) -> bool {
     ALLOWED_ORIGINS.contains(&origin)
 }
 
+#[derive(Clone, Copy)]
+struct GatePolicy {
+    allow_missing_token: bool,
+    allow_legacy_non_browser: bool,
+}
+
+impl GatePolicy {
+    fn production() -> Self {
+        Self { allow_missing_token: false, allow_legacy_non_browser: false }
+    }
+
+    #[cfg(test)]
+    fn tests() -> Self {
+        Self { allow_missing_token: true, allow_legacy_non_browser: true }
+    }
+}
+
+#[derive(Clone)]
+struct GateState {
+    app: AppState,
+    policy: GatePolicy,
+}
+
 /// The tokens a request may present (currently the per-process token injected
 /// into the webview / printed by `trace serve`).
 fn expected_tokens(st: &AppState) -> Vec<String> {
@@ -89,56 +112,109 @@ fn is_secret_setting(key: &str) -> bool {
 /// The masked-placeholder prefix produced by `advisor::mask_secret`.
 const SECRET_MASK_PREFIX: &str = "••••";
 
-fn token_ok(st: &AppState, headers: &HeaderMap, query: Option<&str>) -> bool {
-    // No token configured (dev / tests): the server relies on the loopback bind
-    // and the origin check alone.
-    if st.token.is_none() { return true; }
+fn query_token_value(query: Option<&str>) -> Option<&str> {
+    query.and_then(|q| q.split('&').filter_map(|kv| kv.split_once('=')).find(|(k, _)| *k == "token").map(|(_, v)| v))
+}
+
+/// Query credentials are only usable for the two browser workflows that
+/// cannot set a custom header: SSE and GET downloads. Mutations always require
+/// the header, regardless of a valid-looking query token.
+fn query_token_route_allowed(method: &Method, path: &str) -> bool {
+    if method != Method::GET { return false; }
+    let route = path.strip_prefix("/api").unwrap_or(path);
+    route == "/events"
+        || route.starts_with("/reports/")
+        || (route.starts_with("/projects/") && route.ends_with("/sbom"))
+}
+
+fn token_ok(st: &AppState, headers: &HeaderMap, query: Option<&str>, allow_query: bool, allow_missing: bool) -> bool {
+    let Some(configured) = st.token.as_deref() else { return allow_missing; };
+    // An explicitly configured but empty token is never a disabled check.
+    if configured.trim().is_empty() { return false; }
     let token = headers
         .get(TOKEN_HEADER)
         .and_then(|v| v.to_str().ok())
         .filter(|v| !v.is_empty())
-        // EventSource cannot set headers; SSE and downloads may pass ?token=… instead.
-        .or_else(|| query.and_then(|q| q.split('&').filter_map(|kv| kv.split_once('=')).find(|(k, _)| *k == "token").map(|(_, v)| v)));
+        .or_else(|| if allow_query { query_token_value(query) } else { None });
     let Some(got) = token else { return false };
     if got.is_empty() { return false; }
     expected_tokens(st).iter().any(|t| ct_eq(t, got))
 }
 
-fn origin_ok(headers: &HeaderMap, query: Option<&str>) -> bool {
-    // Same-origin/CLI requests have no Sec-Fetch-Site or an explicit "same-origin".
-    // Browsers always send Sec-Fetch-Site for cross-site fetches; a missing header
-    // is treated as non-browser (curl, tests).
-    // The browser UI (Vite dev server on 127.0.0.1:5178) is a different origin than
-    // the API port; EventSource cannot send headers, so an explicit token in the
-    // query is accepted as proof of possession for that one long-lived request.
-    if query.and_then(|q| q.split('&').filter_map(|kv| kv.split_once('=')).find(|(k, _)| *k == "token")).is_some() {
-        return true;
-    }
-    match headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
-        Some(v) if v.eq_ignore_ascii_case("same-origin") || v.eq_ignore_ascii_case("none") => true,
-        // "same-site" (UI port → API port on the same host, e.g. 5178 → 47820) and
-        // "cross-site" both identify a browser request: accept it only when its
-        // Origin is on the allowlist; without an Origin header it cannot be
-        // attributed to an allowed context → reject.
-        Some(_) => match headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-            Some(o) => origin_allowed(o),
-            None => false,
-        },
-        None => match headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-            Some(o) => origin_allowed(o),
-            None => true,
-        },
-    }
+fn single_header_value<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ()> {
+    let mut values = headers.get_all(name).iter();
+    let Some(first) = values.next() else { return Ok(None); };
+    if values.next().is_some() { return Err(()); }
+    first.to_str().map(Some).map_err(|_| ())
 }
 
-async fn gate(State(st): State<AppState>, req: Request, next: Next) -> Response {
+fn explicit_non_browser(headers: &HeaderMap) -> bool {
+    if matches!(single_header_value(headers, "sec-fetch-site"), Ok(Some(site)) if site.eq_ignore_ascii_case("none")) {
+        return true;
+    }
+    let Some(user_agent) = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()) else { return false; };
+    let user_agent = user_agent.to_ascii_lowercase();
+    ["curl/", "wget/", "httpie/", "ephemoratrace/", "trace/"]
+        .iter()
+        .any(|prefix| user_agent.starts_with(prefix))
+}
+
+fn origin_ok_with_policy(headers: &HeaderMap, allow_legacy_non_browser: bool) -> bool {
+    let origin = match single_header_value(headers, "origin") {
+        Ok(value) => value,
+        Err(()) => return false,
+    };
+    let site = match single_header_value(headers, "sec-fetch-site") {
+        Ok(value) => value,
+        Err(()) => return false,
+    };
+    if let Some(origin) = origin {
+        // An Origin is always authoritative for the allowlist, regardless of
+        // Sec-Fetch-Site. Contradictory or unknown metadata is rejected too.
+        if !origin_allowed(origin) { return false; }
+        if let Some(site) = site {
+            if site.eq_ignore_ascii_case("none") { return false; }
+            if !["same-origin", "same-site", "cross-site"]
+                .iter()
+                .any(|allowed| site.eq_ignore_ascii_case(allowed))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    let Some(site) = site else {
+        // Only an explicitly identified non-browser client may omit both
+        // browser metadata headers. The test router has a separate compatibility
+        // policy; production never falls back to an empty-header allow rule.
+        return allow_legacy_non_browser || explicit_non_browser(headers);
+    };
+    // `none` is the explicit non-browser fetch-metadata signal. Browser
+    // metadata without Origin cannot be attributed and is therefore rejected.
+    site.eq_ignore_ascii_case("none")
+}
+
+fn origin_ok(headers: &HeaderMap, _query: Option<&str>) -> bool {
+    origin_ok_with_policy(headers, false)
+}
+
+async fn gate(State(gate): State<GateState>, req: Request, next: Next) -> Response {
     // CORS preflight requests carry no credentials; the CorsLayer decides whether
     // the origin is allowed (it answers 200 with or without the allow-origin header).
     if req.method() == Method::OPTIONS {
         return next.run(req).await;
     }
+    let GateState { app: st, policy } = gate;
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let allow_query_token = query_token_route_allowed(&method, &path);
     let (parts, body) = req.into_parts();
-    if !origin_ok(&parts.headers, parts.uri.query()) {
+    let origin_allowed = if policy.allow_legacy_non_browser {
+        origin_ok_with_policy(&parts.headers, true)
+    } else {
+        origin_ok(&parts.headers, parts.uri.query())
+    };
+    if !origin_allowed {
         // F8 (Diana#11/Lena#3): the 403 body explains itself and names the
         // allowed UI origins, so the UI can build a real message from it.
         // The gate logic itself is unchanged — only the body got clearer.
@@ -147,12 +223,8 @@ async fn gate(State(st): State<AppState>, req: Request, next: Next) -> Response 
             ALLOWED_ORIGINS.join(", ")
         )).into_response();
     }
-    if !token_ok(&st, &parts.headers, parts.uri.query()) {
-        // Truth about where the token lives: the desktop shell injects a
-        // per-process token into the webview; `trace serve` prints it at
-        // startup ("API token: …") and stores it as the `api_token` setting.
-        // `ephemora status` does NOT show it.
-        return ApiError(StatusCode::UNAUTHORIZED, "Missing or invalid API token. Use the desktop app, or `trace serve` — the token is printed at startup (\"API token: …\") and stored as the `api_token` setting; send it as the `X-Ephemora-Token` header.".into()).into_response();
+    if !token_ok(&st, &parts.headers, parts.uri.query(), allow_query_token, policy.allow_missing_token) {
+        return ApiError(StatusCode::UNAUTHORIZED, "Missing or invalid API token. Use the desktop app or configure a non-empty token for `trace serve`.".into()).into_response();
     }
     next.run(Request::from_parts(parts, body)).await
 }
@@ -163,7 +235,8 @@ pub struct ApiError(pub StatusCode, pub String);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"error": self.1}))).into_response()
+        let message = crate::advisor::redact_sensitive_text(&self.1, &[]);
+        (self.0, Json(json!({"error": message}))).into_response()
     }
 }
 
@@ -180,11 +253,18 @@ impl From<rusqlite::Error> for ApiError {
 }
 
 fn bad<T: std::fmt::Display>(msg: T) -> ApiError {
-    ApiError(StatusCode::BAD_REQUEST, format!("{msg:#}"))
+    let message = crate::advisor::redact_sensitive_text(&format!("{msg:#}"), &[]);
+    ApiError(StatusCode::BAD_REQUEST, message)
+}
+
+fn bad_with_db<T: std::fmt::Display>(db: &Db, msg: T) -> ApiError {
+    let message = crate::advisor::redact_sensitive_with_settings(db, &format!("{msg:#}"));
+    ApiError(StatusCode::BAD_REQUEST, message)
 }
 
 fn ok(v: impl serde::Serialize) -> ApiResult {
-    Ok(Json(serde_json::to_value(v).unwrap_or(Value::Null)))
+    let value = serde_json::to_value(v).unwrap_or(Value::Null);
+    Ok(Json(crate::advisor::sanitize_json_urls(value)))
 }
 
 /// B15: axum's default response for unmatched routes is a 404 with an EMPTY
@@ -212,6 +292,15 @@ async fn method_not_allowed_body(req: Request, next: Next) -> Response {
 }
 
 pub fn router(state: AppState) -> Router {
+    router_inner(state, GatePolicy::production())
+}
+
+#[cfg(test)]
+pub fn test_router(state: AppState) -> Router {
+    router_inner(state, GatePolicy::tests())
+}
+
+fn router_inner(state: AppState, policy: GatePolicy) -> Router {
     let api = Router::new()
         .route("/status", get(status))
         .route("/events", get(events))
@@ -304,7 +393,7 @@ pub fn router(state: AppState) -> Router {
     // before a 405 is even possible to reach).
     let gated = api
         .layer(middleware::from_fn(method_not_allowed_body))
-        .layer(middleware::from_fn_with_state(state.clone(), gate))
+        .layer(middleware::from_fn_with_state(GateState { app: state.clone(), policy }, gate))
         .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES));
     Router::new()
         .nest("/api", gated)
@@ -312,11 +401,62 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-pub async fn serve(addr: &str, state: AppState) -> anyhow::Result<()> {
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!("EPHEMORA TRACE API listening on http://{addr}");
+pub fn loopback_bind_addr(addr: &str) -> anyhow::Result<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs;
+    let addrs = addr.to_socket_addrs().map_err(|e| anyhow::anyhow!("invalid API bind address: {e}"))?;
+    for candidate in addrs {
+        if candidate.ip().is_loopback() { return Ok(candidate); }
+    }
+    anyhow::bail!("API bind address must resolve to a loopback interface; refusing non-loopback exposure")
+}
+
+fn ensure_loopback_addr(addr: std::net::SocketAddr) -> anyhow::Result<()> {
+    if addr.ip().is_loopback() {
+        Ok(())
+    } else {
+        anyhow::bail!("API bind address must be a loopback interface; refusing non-loopback exposure")
+    }
+}
+
+/// Serve an already bound Tokio listener. The listener keeps ownership of the
+/// reserved socket; no second bind or port reservation is performed.
+fn require_production_token(state: &AppState) -> anyhow::Result<()> {
+    if state.token.as_deref().map(str::trim).filter(|token| !token.is_empty()).is_none() {
+        anyhow::bail!("API token must be configured and non-empty in production");
+    }
+    Ok(())
+}
+
+pub async fn serve_listener(listener: tokio::net::TcpListener, state: AppState) -> anyhow::Result<()> {
+    let bind_addr = listener.local_addr()?;
+    ensure_loopback_addr(bind_addr)?;
+    require_production_token(&state)?;
+    tracing::info!("EPHEMORA TRACE API listening on http://{bind_addr}");
     axum::serve(listener, router(state)).await?;
     Ok(())
+}
+
+/// Serve an already bound standard-library listener without a port race.
+///
+/// The caller transfers ownership of `listener`; this function validates its
+/// local address, switches it to nonblocking mode and converts it to Tokio.
+/// Native startup can therefore pass its reserved `std::net::TcpListener`
+/// directly instead of dropping it and rebinding the same port.
+pub async fn serve_bound_listener(listener: std::net::TcpListener, state: AppState) -> anyhow::Result<()> {
+    let bind_addr = listener.local_addr()?;
+    ensure_loopback_addr(bind_addr)?;
+    listener.set_nonblocking(true)?;
+    let listener = tokio::net::TcpListener::from_std(listener)?;
+    serve_listener(listener, state).await
+}
+
+pub async fn serve(addr: &str, state: AppState) -> anyhow::Result<()> {
+    // Resolve and validate before binding: 0.0.0.0, :: and non-loopback DNS
+    // results are rejected rather than briefly exposing the API.
+    let bind_addr = loopback_bind_addr(addr)?;
+    require_production_token(&state)?;
+    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    serve_listener(listener, state).await
 }
 
 #[cfg(test)]
@@ -348,14 +488,14 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_missing_token() {
-        let app = router(test_state(Some("secret-token")));
+        let app = test_router(test_state(Some("secret-token")));
         let res = app.oneshot(HttpRequest::builder().uri("/api/status").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
     async fn accepts_valid_token() {
-        let app = router(test_state(Some("secret-token")));
+        let app = test_router(test_state(Some("secret-token")));
         let (k, v) = ok_token();
         let res = app.oneshot(HttpRequest::builder().uri("/api/status").header(k, v).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
@@ -363,22 +503,233 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_wrong_token() {
+    async fn production_router_requires_a_nonempty_token() {
+        for state in [test_state(None), test_state(Some("")), test_state(Some("   "))] {
+            let app = router(state);
+            let res = app.oneshot(
+                HttpRequest::builder()
+                    .uri("/api/status")
+                    .header("sec-fetch-site", "none")
+                    .body(Body::empty())
+                    .unwrap(),
+            ).await.unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        }
         let app = router(test_state(Some("secret-token")));
+        let res = app.oneshot(
+            HttpRequest::builder()
+                .uri("/api/status")
+                .header(TOKEN_HEADER, "secret-token")
+                .header("sec-fetch-site", "none")
+                .body(Body::empty())
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn production_serve_validation_rejects_missing_or_empty_tokens() {
+        for state in [test_state(None), test_state(Some("")), test_state(Some("   "))] {
+            assert!(require_production_token(&state).is_err());
+        }
+        assert!(require_production_token(&test_state(Some("secret-token"))).is_ok());
+    }
+
+    #[tokio::test]
+    async fn rejects_wrong_token() {
+        let app = test_router(test_state(Some("secret-token")));
         let res = app.oneshot(HttpRequest::builder().uri("/api/status").header(TOKEN_HEADER, "nope").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
     async fn accepts_query_token_for_sse() {
-        let app = router(test_state(Some("secret-token")));
+        let app = test_router(test_state(Some("secret-token")));
         let res = app.oneshot(HttpRequest::builder().uri("/api/events?token=secret-token").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
     }
 
     #[tokio::test]
+    async fn query_token_is_not_accepted_for_regular_routes() {
+        let app = test_router(test_state(Some("secret-token")));
+        let res = app.oneshot(HttpRequest::builder().uri("/api/status?token=secret-token").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn query_token_does_not_bypass_cross_origin_mutation_gate() {
+        let app = test_router(test_state(Some("secret-token")));
+        let res = app.oneshot(
+            HttpRequest::builder()
+                .method(Method::POST)
+                .uri("/api/settings?token=secret-token")
+                .header("sec-fetch-site", "cross-site")
+                .header(header::ORIGIN, "https://evil.example")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn api_token_rotation_is_rejected_without_changing_running_token() {
+        let app = test_router(test_state(Some("old-token")));
+        let res = app.clone().oneshot(
+            HttpRequest::builder()
+                .method(Method::PATCH)
+                .uri("/api/settings")
+                .header(TOKEN_HEADER, "old-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"api_token":"new-token"}"#))
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        let old = app.clone().oneshot(HttpRequest::builder().uri("/api/status").header(TOKEN_HEADER, "old-token").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(old.status(), StatusCode::OK);
+        let new = app.oneshot(HttpRequest::builder().uri("/api/status").header(TOKEN_HEADER, "new-token").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(new.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn loopback_bind_addresses_are_enforced() {
+        assert!(loopback_bind_addr("127.0.0.1:0").is_ok());
+        assert!(loopback_bind_addr("localhost:0").is_ok());
+        assert!(loopback_bind_addr("0.0.0.0:0").is_err());
+        assert!(loopback_bind_addr("[::]:0").is_err());
+    }
+
+    #[tokio::test]
+    async fn bound_listener_handoff_serves_the_reserved_socket() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_bound_listener(listener, test_state(Some("secret-token"))));
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(b"GET /api/status HTTP/1.1\r\nHost: localhost\r\nX-Ephemora-Token: secret-token\r\nSec-Fetch-Site: none\r\nConnection: close\r\n\r\n").await.unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await.unwrap();
+            String::from_utf8_lossy(&response).to_string()
+        }).await.expect("reserved listener must serve without a second bind");
+        assert!(result.starts_with("HTTP/1.1 200"), "{result}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bound_listener_rejects_a_non_loopback_socket() {
+        let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let error = serve_bound_listener(listener, test_state(None)).await.unwrap_err();
+        assert!(error.to_string().contains("loopback"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn bootstrap_reports_the_cache_data_dir_for_a_custom_db() {
+        let st = test_state(None);
+        let expected = crate::paths::data_dir().to_string_lossy().to_string();
+        let app = test_router(st);
+        let res = app.oneshot(HttpRequest::builder().uri("/api/bootstrap").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(body["data_dir"], json!(expected));
+        assert!(body["db_path"].as_str().unwrap_or_default().ends_with("trace.db"));
+    }
+
+    #[test]
+    fn update_urls_require_https_and_same_host_downloads() {
+        assert!(update_url_allowed("https://example.com/manifest.json"));
+        assert!(!update_url_allowed("http://example.com/manifest.json"));
+        assert!(!update_url_allowed("https://user:secret@example.com/manifest.json"));
+        assert!(!update_url_allowed("https://user@example.com/manifest.json"));
+        assert!(!update_url_allowed("https://@example.com/manifest.json"));
+        assert!(!update_url_allowed("https:////@example.com/manifest.json"));
+        assert!(!update_url_allowed("https://example.com:443@evil.example/manifest.json"));
+        assert!(!update_url_allowed("https://"));
+        assert!(!update_url_allowed("blob:https://example.com/id"));
+        assert!(!update_url_allowed("/update-check"));
+        let manifest = reqwest::Url::parse("https://example.com/manifest.json").unwrap();
+        assert!(update_download_url_allowed("https://example.com/download", &manifest));
+        assert!(update_download_url_allowed("https://example.com:443/download", &manifest));
+        assert!(!update_download_url_allowed("https://evil.example/download", &manifest));
+        assert!(!update_download_url_allowed("https://example.com:444/download", &manifest));
+        assert!(!update_download_url_allowed("http://example.com/download", &manifest));
+        assert!(!update_download_url_allowed("https://example.com/download?api_key=secret", &manifest));
+        let credential_manifest = reqwest::Url::parse("https://example.com/manifest.json#token=secret").unwrap();
+        assert!(!update_download_url_allowed("https://example.com/download", &credential_manifest));
+    }
+
+    #[test]
+    fn update_urls_reject_credential_bearing_query_and_fragment() {
+        let urls = [
+            "https://example.com/manifest.json?api_key=secret",
+            "https://example.com/manifest.json?token=secret",
+            "https://example.com/manifest.json?access_token=secret",
+            "https://example.com/manifest.json?authorization=secret",
+            "https://example.com/manifest.json?API%5FKEY=secret",
+            "https://example.com/manifest.json?api-key=secret",
+            "https://example.com/manifest.json?apiKey=secret",
+            "https://example.com/manifest.json?sessionToken=secret",
+            "https://example.com/manifest.json?api%252Fkey=secret",
+            "https://example.com/manifest.json?foo=bar;api_key=secret",
+            "https://example.com/manifest.json?foo=bar%26api_key%3Dsecret",
+            "https://example.com/manifest.json?foo=bar%2526api_key%253Dsecret",
+            "https://example.com/manifest.json?foo=bar/api_key:secret",
+            "https://example.com/manifest.json?api_key%3Dsecret",
+            "https://example.com/manifest.json#api_key=secret",
+            "https://example.com/manifest.json#?token=secret",
+            "https://example.com/manifest.json#ACCESS_TOKEN=secret",
+            "https://example.com/manifest.json#/manifest?api_key=secret",
+            "https://example.com/manifest.json#foo=bar?api_key=secret",
+            "https://example.com/manifest.json#api_key:secret",
+            "https://example.com/manifest.json#foo=bar/api_key=secret",
+            "https://example.com/manifest.json#foo=bar/api_key:secret",
+            "https://example.com/manifest.json#/foo/api/key=secret",
+            "https://example.com/manifest.json#/foo/api/key:secret",
+        ];
+        for raw in urls {
+            assert!(!update_url_allowed(raw), "{raw}");
+        }
+    }
+
+    #[test]
+    fn update_urls_allow_non_credential_query_and_fragment() {
+        let urls = [
+            "https://example.com/manifest.json?channel=stable&lang=de",
+            "https://example.com/manifest.json#release",
+            "https://example.com/manifest.json?next=/docs/token",
+            "https://example.com/manifest.json?next=/docs/token:foo",
+            "https://example.com/manifest.json?monkey=value",
+            "https://example.com/manifest.json?keyboard=value",
+            "https://example.com/manifest.json?tokenizer=value",
+            "https://example.com/manifest.json?secretary=value",
+            "https://example.com/manifest.json?passwordless=value",
+            "https://example.com/manifest.json?foo=100%25",
+            "https://example.com/manifest.json?foo=100%2525",
+            "https://example.com/manifest.json#/docs/token",
+            "https://example.com/manifest.json#release?foo=bar",
+        ];
+        for raw in urls {
+            assert!(update_url_allowed(raw), "{raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_feed_and_notification_mutations_are_404() {
+        let app = test_router(test_state(None));
+        for request in [
+            HttpRequest::builder().method(Method::POST).uri("/api/feed/missing/read").body(Body::empty()).unwrap(),
+            HttpRequest::builder().method(Method::DELETE).uri("/api/feed/missing").body(Body::empty()).unwrap(),
+            HttpRequest::builder().method(Method::POST).uri("/api/notifications/999999/read").body(Body::empty()).unwrap(),
+            HttpRequest::builder().method(Method::DELETE).uri("/api/notifications/999999").body(Body::empty()).unwrap(),
+        ] {
+            let res = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        }
+    }
+
+    #[tokio::test]
     async fn rejects_cross_site_requests() {
-        let app = router(test_state(Some("secret-token")));
+        let app = test_router(test_state(Some("secret-token")));
         let res = app.oneshot(
             HttpRequest::builder().uri("/api/status").header(TOKEN_HEADER, "secret-token")
                 .header("sec-fetch-site", "cross-site").header(header::ORIGIN, "https://evil.example")
@@ -389,7 +740,7 @@ mod tests {
 
     #[tokio::test]
     async fn allows_dev_origin_with_token() {
-        let app = router(test_state(Some("secret-token")));
+        let app = test_router(test_state(Some("secret-token")));
         let res = app.oneshot(
             HttpRequest::builder().uri("/api/status").header(TOKEN_HEADER, "secret-token")
                 .header("sec-fetch-site", "same-origin").header(header::ORIGIN, "http://127.0.0.1:5178")
@@ -401,7 +752,7 @@ mod tests {
 
     #[tokio::test]
     async fn preflight_from_unknown_origin_is_rejected() {
-        let app = router(test_state(Some("secret-token")));
+        let app = test_router(test_state(Some("secret-token")));
         let res = app.oneshot(
             HttpRequest::builder().method(Method::OPTIONS).uri("/api/status")
                 .header(header::ORIGIN, "https://evil.example")
@@ -414,7 +765,7 @@ mod tests {
     /// Dev/test mode: no token configured → loopback + origin check still apply.
     #[tokio::test]
     async fn token_less_state_allows_local_requests() {
-        let app = router(test_state(None));
+        let app = test_router(test_state(None));
         let res = app.oneshot(HttpRequest::builder().uri("/api/status").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
     }
@@ -451,18 +802,37 @@ mod tests {
         assert!(origin_ok(&h, None));
     }
 
-    /// (d) explicit same-origin is always fine.
+    /// (d) browser metadata without Origin cannot be attributed.
     #[test]
-    fn origin_ok_same_origin() {
+    fn origin_ok_same_origin_without_origin_rejected() {
         let h = headers_with(&[("sec-fetch-site", "same-origin")]);
-        assert!(origin_ok(&h, None));
+        assert!(!origin_ok(&h, None));
     }
 
-    /// (e) no Sec-Fetch-Site / no Origin header → non-browser client (curl, tests).
+    /// (e) empty metadata is not an implicit non-browser allow rule.
     #[test]
-    fn origin_ok_no_headers() {
+    fn origin_ok_no_headers_rejected_without_non_browser_signal() {
         let h = headers_with(&[]);
-        assert!(origin_ok(&h, None));
+        assert!(!origin_ok(&h, None));
+    }
+
+    #[test]
+    fn origin_ok_explicit_non_browser_and_conflicting_metadata() {
+        let non_browser = headers_with(&[("sec-fetch-site", "none")]);
+        assert!(origin_ok(&non_browser, None));
+        let curl = headers_with(&[("user-agent", "curl/8.0")]);
+        assert!(origin_ok(&curl, None));
+        let startup_probe = headers_with(&[("user-agent", "trace/startup-probe")]);
+        assert!(origin_ok(&startup_probe, None));
+        let generic = headers_with(&[("user-agent", "Mozilla/5.0")]);
+        assert!(!origin_ok(&generic, None));
+
+        let conflict = headers_with(&[("sec-fetch-site", "none"), ("origin", "tauri://localhost")]);
+        assert!(!origin_ok(&conflict, None));
+        let unknown = headers_with(&[("sec-fetch-site", "garbage"), ("origin", "tauri://localhost")]);
+        assert!(!origin_ok(&unknown, None));
+        let evil = headers_with(&[("sec-fetch-site", "same-origin"), ("origin", "https://evil.example")]);
+        assert!(!origin_ok(&evil, None));
     }
 
     /// Browser request without an Origin header cannot be attributed → rejected.
@@ -546,7 +916,7 @@ mod tests {
         let fid = seed_finding(&st.db);
         let pid = crate::findings::get_finding(&st.db, &fid).unwrap().unwrap().project_id;
         let ignore = |vuln_body: String| {
-            let app = router(st.clone());
+            let app = test_router(st.clone());
             let uri = format!("/api/projects/{pid}/ignore");
             async move {
                 app.oneshot(
@@ -650,7 +1020,7 @@ mod tests {
         let other = crate::projects::create_project(&st.db, &crate::projects::NewProject { name: "other".into(), ..Default::default() }).unwrap();
 
         let get = |pid: String| {
-            let app = router(st.clone());
+            let app = test_router(st.clone());
             async move {
                 app.oneshot(HttpRequest::builder().uri(format!("/api/projects/{pid}/audit-verify")).body(Body::empty()).unwrap()).await.unwrap()
             }
@@ -667,7 +1037,7 @@ mod tests {
         assert!(body_json(res).await["error"].is_string());
 
         // 405 for POST on the GET-only route, with the documented body
-        let res = router(st.clone()).oneshot(
+        let res = test_router(st.clone()).oneshot(
             HttpRequest::builder().method("POST").uri(format!("/api/projects/{pid}/audit-verify")).body(Body::empty()).unwrap(),
         ).await.unwrap();
         assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
@@ -693,7 +1063,7 @@ mod tests {
     async fn finding_detail_carries_structured_explain_parts() {
         let st = test_state(None);
         let fid = seed_finding(&st.db); // left-pad 1.3.0 / CVE-2026-31337, fix 1.3.17, epss 0.31, KEV
-        let app = router(st.clone());
+        let app = test_router(st.clone());
         let res = app.oneshot(HttpRequest::builder().uri(format!("/api/findings/{fid}")).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let body = body_json(res).await;
@@ -709,6 +1079,34 @@ mod tests {
         assert!(parts["kev_added_at"].is_null(), "KEV listed without a date → null");
     }
 
+    #[tokio::test]
+    async fn finding_detail_serializes_unknown_evidence_as_null() {
+        let st = test_state(None);
+        let fid = seed_finding(&st.db);
+        let finding = crate::findings::get_finding(&st.db, &fid).unwrap().unwrap();
+        let ev = crate::evidence::FindingEvidence {
+            finding_id: finding.id.clone(),
+            project_id: Some(finding.project_id.clone()),
+            component_id: Some(finding.component_id.clone()),
+            cve_id: finding.cve_id.clone(),
+            raw_vid: finding.vuln_id.clone(),
+            before_fix_ok: None,
+            after_fix_ok: None,
+            ..Default::default()
+        };
+        {
+            let c = st.db.lock();
+            crate::evidence::save(&c, &ev).unwrap();
+        }
+        let res = test_router(st.clone()).oneshot(
+            HttpRequest::builder().uri(format!("/api/findings/{fid}")).body(Body::empty()).unwrap(),
+        ).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert!(body["evidence"]["before_fix_ok"].is_null(), "{body}");
+        assert!(body["evidence"]["after_fix_ok"].is_null(), "{body}");
+    }
+
     /// P1.7-B: GET /api/findings/{id} carries the structured ignore info from
     /// the finding's `ignored_vulns` row (reason, review_by, expires_at,
     /// ignored_at) or `ignore: null`; the vuln_id-keyed row wins over the
@@ -722,7 +1120,7 @@ mod tests {
             let st = st.clone();
             let uri = format!("/api/findings/{fid}");
             move || {
-                let app = router(st.clone());
+                let app = test_router(st.clone());
                 let uri = uri.clone();
                 async move {
                     app.oneshot(HttpRequest::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap()
@@ -733,7 +1131,7 @@ mod tests {
             let st = st.clone();
             let uri = format!("/api/projects/{pid}/ignore");
             move |body: String| {
-                let app = router(st.clone());
+                let app = test_router(st.clone());
                 let uri = uri.clone();
                 async move {
                     app.oneshot(HttpRequest::builder().method("POST").uri(uri)
@@ -781,13 +1179,13 @@ mod tests {
         let fid = seed_finding(&st.db);
         let finding = crate::findings::get_finding(&st.db, &fid).unwrap().unwrap();
         let pid = finding.project_id.clone();
-        let res = router(st.clone()).oneshot(
+        let res = test_router(st.clone()).oneshot(
             HttpRequest::builder().method("POST").uri(format!("/api/projects/{pid}/ignore"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(r#"{"vuln_id":"CVE-2026-31337","reason":"not reachable","justification":"code_not_reachable"}"#)).unwrap(),
         ).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let res = router(st.clone()).oneshot(
+        let res = test_router(st.clone()).oneshot(
             HttpRequest::builder().uri(format!("/api/findings/{fid}")).body(Body::empty()).unwrap(),
         ).await.unwrap();
         let body = body_json(res).await;
@@ -796,17 +1194,144 @@ mod tests {
 
         // Un-ignoring leaves the governance row for history, but the detail
         // field must become null again rather than exposing a stale decision.
-        let res = router(st.clone()).oneshot(
+        let res = test_router(st.clone()).oneshot(
             HttpRequest::builder().method("PATCH").uri(format!("/api/findings/{fid}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(r#"{"status":"open"}"#)).unwrap(),
         ).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let res = router(st.clone()).oneshot(
+        let res = test_router(st.clone()).oneshot(
             HttpRequest::builder().uri(format!("/api/findings/{fid}")).body(Body::empty()).unwrap(),
         ).await.unwrap();
         let body = body_json(res).await;
         assert!(body["finding"]["ignore_justification"].is_null());
+    }
+
+    /// The structured remediation/verification contract on the finding
+    /// detail endpoint: version flags, score source, CVSS vector, CWEs,
+    /// published date, corroborated_by, and component context. Fields without
+    /// metadata or another recorded source stay null.
+    #[tokio::test]
+    async fn finding_detail_carries_structured_remediation_contract() {
+        let st = test_state(None);
+        let fid = seed_finding(&st.db); // left-pad 1.3.0 / CVE-2026-31337, fix 1.3.17, cvss31 8.1, epss 0.31, KEV
+        let app = test_router(st.clone());
+        let res = app.oneshot(HttpRequest::builder().uri(format!("/api/findings/{fid}")).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        let finding = &body["finding"];
+
+        // Version flags: installed 1.3.0 < fix 1.3.17 → still affected, fix not satisfied
+        assert_eq!(finding["affects_installed_version"], true, "1.3.0 < 1.3.17 → affected");
+        assert_eq!(finding["installed_satisfies_fix"], false, "1.3.0 does not satisfy fix 1.3.17");
+
+        // Score source: cvss31 is the most specific source
+        assert_eq!(finding["score_source"], "cvss31");
+
+        // Published date and CWEs come from the CVE row
+        assert!(finding["published"].is_null(), "seeded CVE has no published date → null");
+        assert_eq!(finding["cwes"], serde_json::json!(["CWE-79"]));
+
+        // CVSS vector: seeded CVE has no vector → null
+        assert!(finding["cvss_vector"].is_null());
+
+        // Fields with no stored source stay null — never invented
+        assert!(finding["affected_range"].is_null());
+        assert!(finding["location"].is_null());
+        assert!(finding["owner"].is_null());
+        assert!(finding["managed_by"].is_null());
+        assert!(finding["upgrade_blocked"].is_null());
+        assert!(finding["remediation_constraint"].is_null());
+        assert!(finding["usage_signal"].is_null());
+
+        // corroborated_by: matched_rule is "ecosystem:npm" (no other engine) → empty
+        assert_eq!(finding["corroborated_by"], serde_json::json!([]));
+
+        // Component context: no siblings or usage/reachability metadata in
+        // the seed → null
+        assert!(finding["component_context"].is_null());
+    }
+
+    /// Generic component metadata and the scanner's explicit affected range
+    /// are exposed through the existing detail response without changing its
+    /// shape or requiring a frontend migration.
+    #[tokio::test]
+    async fn finding_detail_applies_generic_component_metadata() {
+        let st = test_state(None);
+        let fid = seed_finding(&st.db);
+        let finding = crate::findings::get_finding(&st.db, &fid).unwrap().unwrap();
+        let component_id = finding.component_id.clone();
+        crate::findings::replace_component_metadata(&st.db, &component_id, &serde_json::json!({
+            "install_path": "/opt/example/lib",
+            "owner": "root:wheel",
+            "managed_by": "system",
+            "usage_signal": "internal-only",
+            "reachability": "internet-facing",
+            "upgrade_blocked": true
+        })).unwrap();
+        {
+            let c = st.db.lock();
+            c.execute(
+                "UPDATE findings SET matched_rule = ?2 WHERE id = ?1",
+                rusqlite::params![fid, "affected by < 1.3.17 · matcher test"],
+            ).unwrap();
+        }
+        let app = test_router(st.clone());
+        let res = app.oneshot(HttpRequest::builder().uri(format!("/api/findings/{fid}")).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        let finding = &body["finding"];
+        assert_eq!(finding["affected_range"], "< 1.3.17");
+        assert_eq!(finding["location"], "/opt/example/lib");
+        assert_eq!(finding["owner"], "root:wheel");
+        assert_eq!(finding["managed_by"], "system");
+        assert_eq!(finding["remediation_constraint"], "system-managed");
+        assert_eq!(finding["usage_signal"], "internal-only");
+        assert_eq!(finding["upgrade_blocked"], true);
+        let ctx = &finding["component_context"];
+        assert!(!ctx.is_null(), "usage metadata creates a context without siblings");
+        assert_eq!(ctx["usage_signal"], "internal-only", "nested usage mirrors the top-level value");
+        assert_eq!(ctx["reachability"], "internet-facing", "reachability comes only from its explicit key");
+        assert_eq!(ctx["sibling_open_findings"], serde_json::json!([]));
+        assert_eq!(ctx["consolidated_min_fix"], "1.3.17", "the current finding is included even without siblings");
+    }
+
+    /// Component context with siblings: two open findings on the same
+    /// component produce a sibling list and a consolidated minimum fix that
+    /// covers every sibling (the covering max of per-finding fixes).
+    #[tokio::test]
+    async fn finding_detail_carries_component_context_with_siblings() {
+        let st = test_state(None);
+        let fid = seed_finding(&st.db);
+        let finding = crate::findings::get_finding(&st.db, &fid).unwrap().unwrap();
+        let comp_id = finding.component_id.clone();
+        let pid = finding.project_id.clone();
+        let ts = crate::db::now();
+        // Add a sibling open finding on the same component with a higher fix
+        {
+            let c = st.db.lock();
+            c.execute(
+                "INSERT INTO findings (id, project_id, component_id, vuln_id, cve_id, engine, severity, status, fix_versions, first_seen, last_seen, status_changed_at) \
+                 VALUES ('f-sibling', ?1, ?2, 'GHSA-sibling-1', 'CVE-2026-sibling', 'osv', 'critical', 'open', '[\"1.3.20\"]', ?3, ?3, ?3)",
+                rusqlite::params![pid, comp_id, ts],
+            ).unwrap();
+        }
+        let app = test_router(st.clone());
+        let res = app.oneshot(HttpRequest::builder().uri(format!("/api/findings/{fid}")).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        let ctx = &body["finding"]["component_context"];
+        assert!(!ctx.is_null(), "component context exists when siblings are present");
+        assert_eq!(ctx["component_name"], "left-pad");
+        assert_eq!(ctx["installed_version"], "1.3.0");
+        let siblings = ctx["sibling_open_findings"].as_array().unwrap();
+        assert_eq!(siblings.len(), 1, "one sibling open finding");
+        assert_eq!(siblings[0]["id"], "f-sibling");
+        assert_eq!(siblings[0]["fix_versions"], serde_json::json!(["1.3.20"]));
+        // Consolidated min fix: main needs 1.3.17, sibling needs 1.3.20 → covering max is 1.3.20
+        assert_eq!(ctx["consolidated_min_fix"], "1.3.20", "smallest version covering every sibling");
+        assert!(ctx["usage_signal"].is_null(), "nested usage is serialized as null without metadata");
+        assert!(ctx["reachability"].is_null(), "nested reachability is serialized as null without metadata");
     }
 
     #[tokio::test]
@@ -826,7 +1351,7 @@ mod tests {
             ).unwrap();
             c.execute("DELETE FROM findings WHERE id = ?1", rusqlite::params![fid]).unwrap();
         }
-        let app = router(st.clone());
+        let app = test_router(st.clone());
         let res = app.oneshot(
             HttpRequest::builder()
                 .uri(format!("/api/audit?project={project_id}&limit=1&offset=0"))
@@ -857,7 +1382,7 @@ mod tests {
         }).unwrap();
 
         let patch = |st: AppState, pid: String, body: String| {
-            let app = router(st);
+            let app = test_router(st);
             async move {
                 app.oneshot(
                     HttpRequest::builder().method("PATCH").uri(format!("/api/projects/{pid}"))
@@ -921,7 +1446,7 @@ mod tests {
             })
             .collect();
         crate::projects::store_inventory(&st.db, &p.id, None, &comps, &[], Some("test")).unwrap();
-        let app = router(st);
+        let app = test_router(st);
         let res = app
             .oneshot(HttpRequest::builder().uri(format!("/api/projects/{}", p.id)).body(Body::empty()).unwrap())
             .await
@@ -936,7 +1461,7 @@ mod tests {
     async fn finding_aipack_route_returns_markdown_pack() {
         let st = test_state(None);
         let fid = seed_finding(&st.db);
-        let app = router(st);
+        let app = test_router(st);
         let res = app.oneshot(HttpRequest::builder().uri(format!("/api/findings/{fid}/aipack")).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let body = body_json(res).await;
@@ -948,7 +1473,7 @@ mod tests {
 
     #[tokio::test]
     async fn finding_aipack_unknown_id_is_404() {
-        let app = router(test_state(None));
+        let app = test_router(test_state(None));
         let res = app.oneshot(HttpRequest::builder().uri("/api/findings/does-not-exist/aipack").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
@@ -961,7 +1486,7 @@ mod tests {
     async fn project_create_machine_is_idempotent_with_default_name() {
         let st = test_state(None);
         let post_machine = || {
-            let app = router(st.clone());
+            let app = test_router(st.clone());
             async {
                 app.oneshot(
                     HttpRequest::builder().method("POST").uri("/api/projects")
@@ -984,7 +1509,7 @@ mod tests {
         assert_eq!(second["id"], first["id"], "machine project must be idempotent");
         assert_eq!(second["name"], first["name"]);
         // and a normal local project can still be created next to it
-        let app = router(st);
+        let app = test_router(st);
         let res3 = app.oneshot(
             HttpRequest::builder().method("POST").uri("/api/projects")
                 .header(header::CONTENT_TYPE, "application/json")
@@ -999,7 +1524,7 @@ mod tests {
     async fn ai_advise_without_configuration_is_400_with_clear_text() {
         let st = test_state(None);
         let fid = seed_finding(&st.db);
-        let app = router(st);
+        let app = test_router(st);
         let res = app.oneshot(
             HttpRequest::builder().method("POST").uri(format!("/api/findings/{fid}/ai-advise"))
                 .header(header::CONTENT_TYPE, "application/json")
@@ -1015,7 +1540,7 @@ mod tests {
     async fn settings_get_masks_ai_api_key() {
         let st = test_state(None);
         st.db.set_setting("ai_api_key", &json!("sk-supersecret-9876")).unwrap();
-        let app = router(st);
+        let app = test_router(st);
         let res = app.oneshot(HttpRequest::builder().uri("/api/settings").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let body = body_json(res).await;
@@ -1038,7 +1563,7 @@ mod tests {
         for (k, v) in secrets {
             st.db.set_setting(k, &json!(v)).unwrap();
         }
-        let app = router(st);
+        let app = test_router(st);
         let res = app.oneshot(HttpRequest::builder().uri("/api/settings").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let body = body_json(res).await;
@@ -1057,7 +1582,7 @@ mod tests {
         let st = test_state(None);
         st.db.set_setting("nvd_api_key", &json!("real-nvd-key-7777")).unwrap();
         let db = st.db.clone();
-        let app = router(st);
+        let app = test_router(st);
         // 1. The masked placeholder is treated as "unchanged": the stored key survives.
         let res = app.clone().oneshot(
             HttpRequest::builder().method("PATCH").uri("/api/settings")
@@ -1081,6 +1606,68 @@ mod tests {
         assert_eq!(db.get_setting("nvd_api_key"), Some(json!("brand-new-key-4321")));
     }
 
+    #[tokio::test]
+    async fn settings_patch_validates_urls_and_redacts_credential_values() {
+        let st = test_state(None);
+        let app = test_router(st.clone());
+        for (key, value) in [
+            ("ai_base_url", "https://user:secret@example.com/v1"),
+            ("update_manifest_url", "https://example.com/manifest.json?token=secret"),
+        ] {
+            let before = st.db.get_setting(key);
+            let res = app.clone().oneshot(
+                HttpRequest::builder()
+                    .method(Method::PATCH)
+                    .uri("/api/settings")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&json!({ (key): value })).unwrap()))
+                    .unwrap(),
+            ).await.unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{key} must be rejected");
+            assert_eq!(st.db.get_setting(key), before, "rejected URL must not be written");
+        }
+        let res = app.oneshot(
+            HttpRequest::builder()
+                .method(Method::PATCH)
+                .uri("/api/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&json!({
+                    "ai_base_url": "http://127.0.0.1:11434/v1",
+                    "update_manifest_url": "https://example.com/manifest.json"
+                })).unwrap()))
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn settings_patch_maps_ui_scanner_switches_and_rejects_non_booleans() {
+        let st = test_state(None);
+        let db = st.db.clone();
+        let app = test_router(st);
+        for (key, engine) in [
+            ("syft_enabled", "syft"),
+            ("grype_enabled", "grype"),
+            ("trivy_enabled", "trivy"),
+            ("osv-scanner_enabled", "osv"),
+        ] {
+            let res = app.clone().oneshot(
+                HttpRequest::builder().method(Method::PATCH).uri("/api/settings")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&json!({(key): false})).unwrap())).unwrap(),
+            ).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{key} must use the backend scanner contract");
+            assert!(!crate::scanners::engine_on(&db, engine), "{key} must disable {engine}");
+        }
+        let res = app.oneshot(
+            HttpRequest::builder().method(Method::PATCH).uri("/api/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"syft_enabled":"false"}"#)).unwrap(),
+        ).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert!(!crate::scanners::engine_on(&db, "syft"), "a rejected patch must not change the switch");
+    }
+
     /// Constant-time token equality: same content → equal, any byte difference
     /// → unequal, length mismatch → unequal (checked up front, content-independent).
     #[test]
@@ -1101,14 +1688,14 @@ mod tests {
             let c = st.db.lock();
             c.execute("INSERT INTO settings (key, value) VALUES ('raw_corrupt', 'not-json{')", []).unwrap();
         }
-        let app = router(st);
+        let app = test_router(st);
         let res = app.oneshot(HttpRequest::builder().uri("/api/settings").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let body = body_json(res).await;
         assert_eq!(body["raw_corrupt"], json!("not-json{"), "corrupt value surfaces as string");
         assert!(body.get("status").is_none(), "internal status key stays masked");
         // unknown keys are accepted by PATCH and echoed back
-        let app2 = router(test_state(None));
+        let app2 = test_router(test_state(None));
         let res2 = app2.oneshot(
             HttpRequest::builder().method("PATCH").uri("/api/settings")
                 .header(header::CONTENT_TYPE, "application/json")
@@ -1128,7 +1715,7 @@ mod tests {
         st.db.set_setting("ai_enabled", &json!(true)).unwrap();
         st.db.set_setting("ai_base_url", &json!(fake.base_url())).unwrap();
         st.db.set_setting("ai_model", &json!("test-model")).unwrap();
-        let app = router(st);
+        let app = test_router(st);
         let res = app.oneshot(
             HttpRequest::builder().method("POST").uri(format!("/api/findings/{fid}/ai-advise"))
                 .header(header::CONTENT_TYPE, "application/json")
@@ -1150,7 +1737,7 @@ mod tests {
     async fn finding_patch_notes_null_clears_the_note() {
         let st = test_state(None);
         let fid = seed_finding(&st.db);
-        let app = router(st);
+        let app = test_router(st);
         // set a note
         let res = app.clone().oneshot(
             HttpRequest::builder().method("PATCH").uri(format!("/api/findings/{fid}"))
@@ -1175,7 +1762,7 @@ mod tests {
     /// the gate logic itself is unchanged (allowlisted origins still pass).
     #[tokio::test]
     async fn cross_origin_403_body_explains_allowed_ui_origins() {
-        let app = router(test_state(Some("secret-token")));
+        let app = test_router(test_state(Some("secret-token")));
         let res = app.oneshot(
             HttpRequest::builder().uri("/api/status").header(TOKEN_HEADER, "secret-token")
                 .header("sec-fetch-site", "cross-site").header(header::ORIGIN, "https://evil.example")
@@ -1187,7 +1774,7 @@ mod tests {
         assert!(msg.contains("cross-origin request rejected"), "got: {msg}");
         assert!(msg.contains("allowed UI origins: 127.0.0.1:5178, 127.0.0.1:47820, desktop app"), "got: {msg}");
         // guard: the gate logic is untouched — an allowlisted origin passes
-        let app = router(test_state(Some("secret-token")));
+        let app = test_router(test_state(Some("secret-token")));
         let res = app.oneshot(
             HttpRequest::builder().uri("/api/status").header(TOKEN_HEADER, "secret-token")
                 .header("sec-fetch-site", "same-origin").header(header::ORIGIN, "http://127.0.0.1:5178")
@@ -1208,7 +1795,7 @@ mod tests {
             ("/api/findings?severity=bogus", "severity"),
             ("/api/findings?status=open,bogus", "status"),
         ] {
-            let app = router(st.clone());
+            let app = test_router(st.clone());
             let res = app.oneshot(HttpRequest::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
             assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{uri} must be a 400");
             let body = body_json(res).await;
@@ -1216,7 +1803,7 @@ mod tests {
             assert!(msg.contains("invalid") && msg.contains(param) && msg.contains("allowed"), "{uri}: clear error expected, got: {msg}");
         }
         for uri in ["/api/findings?status=open", "/api/findings?status=open,verified", "/api/findings?status=active", "/api/findings?status=all", "/api/findings?severity=high", "/api/findings?severity=critical,high", "/api/findings?severity=all"] {
-            let app = router(st.clone());
+            let app = test_router(st.clone());
             let res = app.oneshot(HttpRequest::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
             assert_eq!(res.status(), StatusCode::OK, "{uri} must stay valid");
         }
@@ -1234,7 +1821,7 @@ mod tests {
             c.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'detected', 'legacy', 'engine', ?2)", rusqlite::params![fid, crate::db::now()]).unwrap();
         }
         crate::findings::update_finding_actor(&st.db, &fid, &crate::findings::FindingPatch { priority: Some("high".into()), ..Default::default() }, crate::findings::ACTOR_API).unwrap();
-        let app = router(st);
+        let app = test_router(st);
         let res = app.oneshot(HttpRequest::builder().uri(format!("/api/projects/{pid}/audit-verify")).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let body = body_json(res).await;
@@ -1251,7 +1838,7 @@ mod tests {
     async fn finding_verify_writes_audit_events() {
         let st = test_state(None);
         let fid = seed_finding(&st.db);
-        let app = router(st.clone());
+        let app = test_router(st.clone());
         let res = app.oneshot(HttpRequest::builder().method("POST").uri(format!("/api/findings/{fid}/verify")).body(Body::empty()).unwrap()).await.unwrap();
         // the rescan either completes (finding still open → verification_failed)
         // or fails (→ verification_failed); both leave the trail
@@ -1263,6 +1850,82 @@ mod tests {
         };
         assert!(events.iter().any(|(a, actor, _)| a == "verification_started" && actor == "api"), "verification_started with actor api expected, got: {events:?}");
         assert!(events.iter().any(|(a, actor, d)| a == "verification_failed" && actor == "api" && d.contains("scan")), "an outcome event naming the scan expected, got: {events:?}");
+    }
+
+    #[tokio::test]
+    async fn project_scan_paused_entry_point_uses_network_policy() {
+        let base = test_state(None);
+        let engine = Engine::new(base.db.clone()).unwrap();
+        let st = AppState { db: base.db.clone(), engine: Some(engine), token: None };
+        let p = crate::projects::create_project(&st.db, &crate::projects::NewProject {
+            name: "paused api git".into(),
+            source_type: "git".into(),
+            source_uri: Some("not-a-url".into()),
+            ..Default::default()
+        }).unwrap();
+        st.db.set_setting("service_paused", &json!(true)).unwrap();
+        let app = test_router(st.clone());
+        let res = app.oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri(format!("/api/projects/{}/scan", p.id))
+                .body(Body::empty())
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // The route starts a task; wait for its persisted terminal state.
+        let mut terminal = None;
+        for _ in 0..200 {
+            let row = {
+                let c = st.db.lock();
+                c.query_row(
+                    "SELECT status, error FROM scan_runs WHERE project_id = ?1 ORDER BY started_at DESC LIMIT 1",
+                    rusqlite::params![p.id.as_str()],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+                ).optional().unwrap()
+            };
+            if let Some((status, error)) = row {
+                if status != "running" {
+                    terminal = Some((status, error));
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let (status, error) = terminal.expect("paused API scan must finish");
+        assert_eq!(status, "failed");
+        let error = error.unwrap_or_default();
+        assert!(error.contains("Network access is disabled"), "paused API scan must use the network policy: {error}");
+        assert!(!error.contains("git clone"), "the Git process must not be reached: {error}");
+    }
+
+    #[tokio::test]
+    async fn finding_verify_paused_entry_point_uses_network_policy() {
+        let st = test_state(None);
+        let fid = seed_finding(&st.db);
+        let pid = crate::findings::get_finding(&st.db, &fid).unwrap().unwrap().project_id;
+        {
+            let c = st.db.lock();
+            c.execute(
+                "UPDATE projects SET source_type = 'git', source_uri = 'not-a-url', local_path = NULL WHERE id = ?1",
+                rusqlite::params![pid.as_str()],
+            ).unwrap();
+        }
+        st.db.set_setting("service_paused", &json!(true)).unwrap();
+        let app = test_router(st.clone());
+        let res = app.oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri(format!("/api/findings/{fid}/verify"))
+                .body(Body::empty())
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = body_json(res).await;
+        let msg = body["error"].as_str().unwrap_or_default();
+        assert!(msg.contains("Network access is disabled"), "paused verification must use the network policy: {msg}");
+        assert!(!msg.contains("git clone"), "the Git process must not be reached: {msg}");
     }
 
     /// F5 end-to-end: the VEX export carries the ignore governance dates as
@@ -1278,13 +1941,13 @@ mod tests {
             c.execute("INSERT INTO sboms (project_id, sbom, component_count, generated_by, generated_at) VALUES (?1,'{\"bomFormat\":\"CycloneDX\"}',1,'test',?2)", rusqlite::params![pid, crate::db::now()]).unwrap();
         }
         let future = (chrono::Utc::now() + chrono::Duration::days(30)).format("%Y-%m-%d").to_string();
-        let app = router(st.clone());
+        let app = test_router(st.clone());
         let res = app.oneshot(HttpRequest::builder().method("POST").uri(format!("/api/projects/{pid}/ignore"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(format!(r#"{{"vuln_id":"GHSA-route-test-1","reason":"not reachable","review_by":"2027-01-31","expires_at":"{future}"}}"#)))
             .unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let app = router(st.clone());
+        let app = test_router(st.clone());
         let res = app.oneshot(HttpRequest::builder().uri(format!("/api/projects/{pid}/sbom?format=vex")).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
@@ -1313,7 +1976,7 @@ mod tests {
             c.execute("INSERT INTO sboms (project_id, sbom, component_count, generated_by, generated_at) VALUES (?1,'{\"bomFormat\":\"CycloneDX\"}',1,'test',?2)", rusqlite::params![pid, crate::db::now()]).unwrap();
         }
         let post_ignore = |body: String| {
-            let app = router(st.clone());
+            let app = test_router(st.clone());
             let uri = format!("/api/projects/{pid}/ignore");
             async move {
                 app.oneshot(HttpRequest::builder().method("POST").uri(uri)
@@ -1337,7 +2000,7 @@ mod tests {
             assert_eq!(j.as_deref(), Some("code_not_present"));
         }
         // the VEX export carries analysis.justification and not_affected
-        let app = router(st.clone());
+        let app = test_router(st.clone());
         let res = app.oneshot(HttpRequest::builder().uri(format!("/api/projects/{pid}/sbom?format=vex")).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
@@ -1397,12 +2060,18 @@ async fn bootstrap(State(st): State<AppState>) -> ApiResult {
     let db = &st.db;
     let stt = match &st.engine { Some(e) => e.refresh_status(), None => crate::tray::read_status(db).as_object().cloned().map(Value::Object).map(|v| serde_json::from_value::<crate::engine::Status>(v).unwrap_or_default()).unwrap_or_default() };
     let sources = crate::engine::list_sources(db)?;
+    let db_path = db.path().to_string_lossy().to_string();
+    // The cache and CLI use the configured application data directory, not
+    // the parent of an optional custom DB override.
+    let data_dir = crate::paths::data_dir().to_string_lossy().to_string();
     ok(json!({
         "status": stt,
         "version": env!("CARGO_PKG_VERSION"),
         "sources": sources,
         "tools": crate::scanners::capability_report(db),
         "history": if let Some(e) = &st.engine { e.resource_history(60) } else { vec![] },
+        "db_path": db_path,
+        "data_dir": data_dir,
     }))
 }
 
@@ -1431,6 +2100,22 @@ pub struct HashMap2 {
 /// the JSON through. Any failure — unset URL, non-https, network error, bad JSON —
 /// answers `{"available": false}` so the UI stays silent. Token-protected like the
 /// rest of the API (the UI calls it through its authed request helper).
+pub fn update_url_allowed(raw: &str) -> bool {
+    let raw = raw.trim();
+    let Ok(url) = reqwest::Url::parse(raw) else { return false; };
+    url.scheme() == "https"
+        && url.host_str().is_some()
+        && !crate::advisor::url_has_forbidden_credentials(raw, &url)
+}
+
+fn update_download_url_allowed(raw: &str, manifest: &reqwest::Url) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else { return false; };
+    update_url_allowed(raw)
+        && !crate::advisor::url_has_forbidden_credentials(manifest.as_str(), manifest)
+        && url.host_str() == manifest.host_str()
+        && url.port_or_known_default() == manifest.port_or_known_default()
+}
+
 async fn update_check(State(st): State<AppState>) -> ApiResult {
     let unavailable = || ok(json!({ "available": false }));
     let url = st
@@ -1439,10 +2124,17 @@ async fn update_check(State(st): State<AppState>) -> ApiResult {
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_default();
     let url = url.trim().to_string();
-    if url.is_empty() || !url.starts_with("https://") {
+    if url.is_empty() || !update_url_allowed(&url) {
         return unavailable();
     }
-    let client = match reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build() {
+    let manifest_url = match reqwest::Url::parse(&url) {
+        Ok(parsed) => parsed,
+        Err(_) => return unavailable(),
+    };
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build() {
         Ok(c) => c,
         Err(_) => return unavailable(),
     };
@@ -1461,7 +2153,13 @@ async fn update_check(State(st): State<AppState>) -> ApiResult {
         Err(_) => return unavailable(),
     };
     match serde_json::from_slice::<Value>(&body) {
-        Ok(v) if v.is_object() => ok(v),
+        Ok(v) if v.is_object() => {
+            if let Some(download) = v.get("url") {
+                let Some(download) = download.as_str() else { return unavailable(); };
+                if !update_download_url_allowed(download, &manifest_url) { return unavailable(); }
+            }
+            ok(v)
+        }
         _ => unavailable(),
     }
 }
@@ -1471,18 +2169,63 @@ async fn settings_get(State(st): State<AppState>) -> ApiResult {
     let mut m = serde_json::Map::new();
     for (k, v) in c.prepare("SELECT key, value FROM settings")?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.filter_map(|x| x.ok()) {
         if k == "status" { continue; }
-        let mut val = serde_json::from_str::<Value>(&v).unwrap_or(Value::String(v));
-        // Never hand out secrets in cleartext: credential settings are masked
-        // (last 4 characters only) — the same treatment for every secret key.
-        if is_secret_setting(&k) {
-            if let Some(s) = val.as_str() { val = Value::String(crate::advisor::mask_secret(s)); }
-        }
+        let val = serde_json::from_str::<Value>(&v).unwrap_or(Value::String(v));
+        // Never hand out secrets in cleartext, including legacy non-string
+        // values; URL-valued settings are sanitized at the same boundary.
+        let val = crate::advisor::sanitize_setting_value(&k, &val);
         m.insert(k, val);
     }
     ok(m)
 }
 
 async fn settings_patch(State(st): State<AppState>, Json(patch): Json<serde_json::Map<String, Value>>) -> ApiResult {
+    // Validate scanner controls before applying any part of the patch. The
+    // UI's <engine>_enabled keys and the canonical engines object therefore
+    // share one strict boolean contract instead of accepting truthy strings.
+    if patch.contains_key("engines") && patch.keys().any(|key| crate::settings::engine_for_setting(key).is_some()) {
+        return Err(bad("engines and <engine>_enabled keys cannot be patched together; use one representation"));
+    }
+    let allow_remote_http = match patch.get(crate::advisor::AI_ALLOW_REMOTE_HTTP_SETTING) {
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(bad("ai_allow_remote_http must be a JSON boolean")),
+        None => crate::advisor::ai_remote_http_allowed(&st.db),
+    };
+    for (key, value) in &patch {
+        if is_secret_setting(key) && !value.is_string() {
+            return Err(bad(format!("secret setting {key} must be a JSON string")));
+        }
+        if key == crate::advisor::AI_ALLOW_REMOTE_HTTP_SETTING && !value.is_boolean() {
+            return Err(bad("ai_allow_remote_http must be a JSON boolean"));
+        }
+        if crate::settings::engine_for_setting(key).is_some() && !value.is_boolean() {
+            return Err(bad(format!("scanner setting {key} must be a JSON boolean")));
+        }
+        if key == "engines" {
+            crate::settings::validate_engines_value(value).map_err(bad)?;
+        }
+        if key == "data_dir" {
+            let canonical = crate::paths::data_dir().to_string_lossy().to_string();
+            if value.as_str() != Some(canonical.as_str()) {
+                return Err(bad("data_dir is derived from EPHEMORA_DATA_DIR and cannot be changed independently of the cache location"));
+            }
+        }
+        if matches!(key.as_str(), "ai_base_url" | "update_manifest_url") {
+            let Some(raw) = value.as_str() else { return Err(bad(format!("{key} must be a URL string"))); };
+            if key == "ai_base_url" {
+                crate::advisor::target_allowed(raw, allow_remote_http).map_err(bad)?;
+            } else if !update_url_allowed(raw) {
+                return Err(bad("update_manifest_url must be an HTTPS URL without credentials"));
+            }
+        }
+    }
+    // AppState deliberately keeps its process token immutable. Reject a real
+    // rotation instead of silently storing a token the running server does not
+    // use; a masked placeholder is just the UI's unchanged-value marker.
+    if patch.get("api_token").is_some_and(|v| {
+        !v.as_str().map(|s| s.starts_with(SECRET_MASK_PREFIX)).unwrap_or(false)
+    }) {
+        return Err(ApiError(StatusCode::CONFLICT, "API token rotation requires a server restart; the running token was not changed.".into()));
+    }
     let mut out = serde_json::Map::new();
     for (k, v) in patch {
         if k == "status" { continue; }
@@ -1495,10 +2238,8 @@ async fn settings_patch(State(st): State<AppState>, Json(patch): Json<serde_json
             st.db.set_setting(&k, &v)?;
             // The echo masks the freshly written value too: the PATCH response
             // must not become a channel that hands the credential back out.
-            match v.as_str() {
-                Some(s) => { out.insert(k, Value::String(crate::advisor::mask_secret(s))); }
-                None => { out.insert(k, v.clone()); }
-            }
+            let masked = crate::advisor::sanitize_setting_value(&k, &v);
+            out.insert(k, masked);
             continue;
         }
         st.db.set_setting(&k, &v)?;
@@ -1549,7 +2290,9 @@ async fn feed_stats(State(st): State<AppState>) -> ApiResult {
 }
 
 async fn feed_read(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
-    crate::feed::mark_feed_item_read(&st.db, &id)?;
+    if !crate::feed::mark_feed_item_read(&st.db, &id)? {
+        return Err(ApiError(StatusCode::NOT_FOUND, "feed item not found".into()));
+    }
     if let Some(e) = &st.engine { e.refresh_status(); e.emit("feed"); }
     ok(json!({"ok": true}))
 }
@@ -1575,7 +2318,9 @@ async fn feed_item(State(st): State<AppState>, Path(id): Path<String>) -> ApiRes
 }
 
 async fn feed_delete(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
-    crate::feed::delete_feed_item(&st.db, &id)?;
+    if !crate::feed::delete_feed_item(&st.db, &id)? {
+        return Err(ApiError(StatusCode::NOT_FOUND, "feed item not found".into()));
+    }
     ok(json!({"ok": true}))
 }
 
@@ -1617,23 +2362,29 @@ async fn notifications(State(st): State<AppState>, Query(q): Query<UnreadQ>) -> 
 pub struct UnreadQ { pub unread: Option<bool>, pub limit: Option<i64> }
 
 async fn notification_read(State(st): State<AppState>, Path(id): Path<i64>) -> ApiResult {
-    crate::feed::mark_notification_read(&st.db, id)?;
+    if !crate::feed::mark_notification_read(&st.db, id)? {
+        return Err(ApiError(StatusCode::NOT_FOUND, "notification not found".into()));
+    }
     if let Some(e) = &st.engine { e.refresh_status(); }
     ok(json!({"ok": true}))
 }
 async fn notification_unread(State(st): State<AppState>, Path(id): Path<i64>) -> ApiResult {
-    crate::feed::mark_notification_unread(&st.db, id)?;
+    if !crate::feed::mark_notification_unread(&st.db, id)? {
+        return Err(ApiError(StatusCode::NOT_FOUND, "notification not found".into()));
+    }
     if let Some(e) = &st.engine { e.refresh_status(); }
     ok(json!({"ok": true}))
 }
 async fn notification_delete(State(st): State<AppState>, Path(id): Path<i64>) -> ApiResult {
-    crate::feed::delete_notification(&st.db, id)?;
+    if !crate::feed::delete_notification(&st.db, id)? {
+        return Err(ApiError(StatusCode::NOT_FOUND, "notification not found".into()));
+    }
     ok(json!({"ok": true}))
 }
 async fn notifications_read_all(State(st): State<AppState>) -> ApiResult {
-    crate::feed::mark_all_notifications_read(&st.db)?;
+    let updated = crate::feed::mark_all_notifications_read(&st.db)?;
     if let Some(e) = &st.engine { e.refresh_status(); }
-    ok(json!({"ok": true}))
+    ok(json!({"ok": true, "updated": updated}))
 }
 
 // ---------------- watchlists ----------------
@@ -1796,7 +2547,8 @@ async fn project_scan(State(st): State<AppState>, Path(id): Path<String>, Query(
     eng.emit("status");
     let eng2 = eng.clone();
     tokio::spawn(async move {
-        let res = crate::scan::run_scan(&eng2.db, &id, &crate::scan::ScanRequest { trigger, use_network: true }).await;
+        let request = crate::scan::ScanRequest::for_entry_point(&eng2.db, trigger);
+        let res = crate::scan::run_scan_with_owner(&eng2.db, &id, &request, eng2.instance_id(), std::process::id()).await;
         eng2.end(&key).await;
         eng2.refresh_status();
         eng2.emit("projects");
@@ -1807,23 +2559,51 @@ async fn project_scan(State(st): State<AppState>, Path(id): Path<String>, Query(
     ok(json!({"started": true}))
 }
 
-/// Cancel the scan with the given id. A nonexistent scan id must not silently
-/// set the global cancel flag — that would abort an unrelated running scan.
-async fn scan_cancel(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
-    {
-        let c = st.db.lock();
-        let exists: Option<String> = c.query_row("SELECT id FROM scan_runs WHERE id = ?1", rusqlite::params![id], |r| r.get(0)).ok();
-        if exists.is_none() { return Err(ApiError(StatusCode::NOT_FOUND, "scan not found".into())); }
-    }
-    crate::scanners::request_cancel();
-    ok(json!({"ok": true}))
+async fn scan_status(db: &Db, id: &str) -> Result<Option<String>, ApiError> {
+    let c = db.lock();
+    Ok(c.query_row("SELECT status FROM scan_runs WHERE id = ?1", rusqlite::params![id], |r| r.get(0)).optional()?)
 }
 
-/// Cancel whatever scan is currently running (the route the web UI calls).
+async fn cancel_scan_by_id(st: &AppState, id: &str) -> ApiResult {
+    if scan_status(&st.db, id).await?.as_deref() != Some("running") {
+        return Err(ApiError(StatusCode::NOT_FOUND, "running scan not found".into()));
+    }
+    if !crate::scanners::cancel_scan(id) {
+        return Err(ApiError(StatusCode::CONFLICT, "scan is not registered in this API process".into()));
+    }
+    // Do not claim success merely because a flag was set. Wait for the run to
+    // acknowledge cancellation and persist a terminal state.
+    for _ in 0..40 {
+        match scan_status(&st.db, id).await?.as_deref() {
+            Some("running") => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+            Some(_) => return ok(json!({"ok": true, "cancelled": true, "scan_id": id})),
+            None => return Err(ApiError(StatusCode::NOT_FOUND, "scan disappeared during cancellation".into())),
+        }
+    }
+    Err(ApiError(StatusCode::CONFLICT, "cancellation requested but the scan has not stopped yet".into()))
+}
+
+/// Cancel exactly the scan with the given id.
+async fn scan_cancel(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    cancel_scan_by_id(&st, &id).await
+}
+
+/// Backwards-compatible no-id route: it is safe only when exactly one run is
+/// active. With parallel scans it asks for an explicit id instead of cancelling
+/// an unrelated scan.
 async fn scan_cancel_any(State(st): State<AppState>) -> ApiResult {
-    let _ = st;
-    crate::scanners::request_cancel();
-    ok(json!({"ok": true}))
+    let ids = {
+        let c = st.db.lock();
+        let mut statement = c.prepare("SELECT id FROM scan_runs WHERE status = 'running'")?;
+        let rows = statement.query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    match ids.len() {
+        0 => Err(ApiError(StatusCode::NOT_FOUND, "no running scan found".into())),
+        1 => cancel_scan_by_id(&st, &ids[0]).await,
+        _ => Err(ApiError(StatusCode::CONFLICT, "multiple scans are running; specify a scan id".into())),
+    }
 }
 
 async fn project_schedule(State(st): State<AppState>, Path(id): Path<String>, Json(b): Json<ScheduleBody>) -> ApiResult {
@@ -2027,37 +2807,51 @@ fn read_manifest_pin(root: &std::path::Path, manifest: &std::path::Path, ecosyst
 /// the same rule as the CLI (B9; a union-min would pick one stale branch fix,
 /// e.g. vite 5.4.21 → 6.4.2 instead of the covering 6.4.6).
 async fn component_fix(State(st): State<AppState>, Path(id): Path<String>, Json(b): Json<FixBody>) -> ApiResult {
-    let Some((comp, findings)) = crate::projects::component_detail(&st.db, &id)? else { return Err(ApiError(StatusCode::NOT_FOUND, "component not found".into())); };
-    let version = match b.version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let Some((comp, findings)) = crate::projects::component_active_detail(&st.db, &id)? else { return Err(ApiError(StatusCode::NOT_FOUND, "component not found".into())); };
+    // Conservative contract: only open/in_progress findings influence the
+    // fix target. resolved/ignored/verified findings must NOT narrow or
+    // redirect the target — they are already handled or accepted.
+    let active_findings: Vec<_> = findings.iter()
+        .filter(|f| matches!(f.status.as_str(), "open" | "in_progress"))
+        .cloned()
+        .collect();
+    let version = match b.version.as_deref().filter(|s| !s.is_empty()) {
         Some(v) => {
             if !crate::version::is_semver(v) {
-                return Err(bad(format!("Invalid version \"{v}\": it must be a semantic version like 4.17.21 — free text is never written into lockfiles.")));
+                return Err(bad("Invalid version: expected a strict semantic version like 4.17.21 — free text is never written into lockfiles."));
             }
             if let Some(installed) = comp.version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 if crate::version::compare(v, installed) == std::cmp::Ordering::Less {
-                    return Err(bad(format!("Refusing downgrade: {v} is older than the installed {installed}.")));
+                    return Err(bad("Refusing downgrade: the target is older than the installed version."));
                 }
             }
             v.to_string()
         }
         None => {
             let installed = comp.version.clone().unwrap_or_default();
-            let mut vs: Vec<String> = findings.iter().flat_map(|f| f.fix_versions.iter().cloned()).filter(|v| v != "*" && !v.trim().is_empty()).collect();
-            vs.sort_by(|a, b| crate::version::compare(a, b));
-            vs.dedup();
-            // B9: same target rule as the CLI — the smallest single upgrade
-            // that covers EVERY finding (highest per-finding applicable fix),
-            // never a union-min over all candidates that would pick one stale
-            // branch fix.
-            let pick = if installed.trim().is_empty() {
-                vs.first().cloned() // no installed version recorded: smallest recorded fix
-            } else {
-                crate::version::component_fix_target(&installed, &crate::findings::fix_candidates(&st.db, &findings))
+            // Use the conservative target rule: every open/in_progress finding
+            // must be covered by the target, and a finding with unknown or
+            // malformed fix candidates makes the target unknown (None) rather
+            // than being silently discarded. Legacy filter logic that drops
+            // malformed candidates is never used.
+            let per_finding = crate::findings::fix_candidates(&st.db, &active_findings);
+            let pick = crate::version::component_fix_target_conservative(
+                if installed.trim().is_empty() { None } else { Some(installed.as_str()) },
+                &per_finding,
+            );
+            let Some(v) = pick else {
+                return Err(bad("No fix version is recorded for this component that safely upgrades every open finding. Unknown or malformed fix candidates make the target ambiguous — check the vendor advisory."));
             };
-            let Some(v) = pick else { return Err(bad("No fix version is recorded for this component that upgrades the installed one. Check the vendor advisory.")); };
             v
         }
     };
+    // Both client-supplied and automatically selected targets cross the same
+    // validation boundary. In particular, an external OSV/Trivy value can never
+    // bypass validation by arriving through the automatic branch.
+    if let Err(message) = crate::version::validate_fix_target(&version, comp.version.as_deref()) {
+        return Err(bad(message));
+    }
+    let version = crate::version::normalize_fix_target(&comp.ecosystem, &version).map_err(bad)?;
     let root = {
         let c = st.db.lock();
         c.query_row("SELECT local_path FROM projects WHERE id = ?1", rusqlite::params![comp.project_id], |r| r.get::<_, Option<String>>(0)).ok().flatten()
@@ -2113,13 +2907,11 @@ async fn component_fix(State(st): State<AppState>, Path(id): Path<String>, Json(
             }
         }
     }
-    let command = match comp.ecosystem.as_str() {
-        "npm" => format!("npm install {}@{}", comp.name, version),
-        "pypi" => format!("pip install '{}>={}'", comp.name, version),
-        "cargo" => format!("cargo update -p {} --precise {}", comp.name, version),
-        "go" => format!("go get {}@{}", comp.name, version),
-        _ => format!("Update {} to {}", comp.name, version),
-    };
+    // Command injection guard: the component name comes from scanner/SBOM
+    // data and is untrusted. Validate it before interpolating into a copyable
+    // package-manager command; if the name contains shell metacharacters,
+    // omit the command rather than emitting an injectable one.
+    let command = crate::version::build_package_manager_command(&comp.ecosystem, &comp.name, &version);
     // Tom#5 backend: the explicit pin verdict. `manifest_pins` lists every
     // exact pin of the component found in a range-based manifest of its
     // ecosystem (path + spec as written); `manifest_pins_old_version` is true
@@ -2244,7 +3036,27 @@ async fn finding_detail(State(st): State<AppState>, Path(id): Path<String>) -> A
     } else {
         None
     };
-    ok(json!({"finding": f, "events": events, "evidence": evidence, "cve": cve, "explanation": explain, "explain_parts": explain_parts, "suggested_fix": crate::findings::suggested_fix(&f), "ignore": ignore}))
+    // Structured remediation/verification contract: derive every field from
+    // data already stored in the database. Generic component metadata and
+    // explicitly labelled SBOM properties fill location/owner/management/
+    // reachability fields; unknown or ambiguous values remain null.
+    // Version flags use the STRICT derivation: a fix version that is not
+    // strict SemVer (e.g. "latest", trailing junk, non-numeric segments)
+    // yields null (unknown), never a false Some(true)/Some(false).
+    let (affects, satisfies) = crate::version::derive_version_flags_strict(f.component_version.as_deref(), &f.fix_versions);
+    f.affects_installed_version = affects;
+    f.installed_satisfies_fix = satisfies;
+    f.corroborated_by = crate::findings::derive_corroborated_by(&f);
+    crate::findings::apply_component_metadata(&st.db, &mut f);
+    if let Some(ref cve_row) = cve {
+        f.published = cve_row.published.clone();
+        f.cwes = cve_row.cwes.clone();
+    }
+    f.score_source = crate::findings::derive_score_source(&f, cve.as_ref());
+    f.cvss_vector = crate::findings::derive_cvss_vector(cve.as_ref());
+    f.component_context = crate::findings::build_component_context(&st.db, &f)?;
+    let suggested_fix = crate::findings::suggested_fix_with_db(&st.db, &f).map_err(bad)?;
+    ok(json!({"finding": f, "events": events, "evidence": evidence, "cve": cve, "explanation": explain, "explain_parts": explain_parts, "suggested_fix": suggested_fix, "ignore": ignore}))
 }
 
 async fn finding_update(State(st): State<AppState>, Path(id): Path<String>, Json(patch): Json<crate::findings::FindingPatch>) -> ApiResult {
@@ -2289,8 +3101,10 @@ async fn finding_verify(State(st): State<AppState>, Path(id): Path<String>) -> A
     }
     let pid = f.project_id.clone();
     log_verify_event(&st.db, &id, "verification_started", &format!("Verification rescan of project {pid} started (trigger: verify)"), &f);
-    // run a synchronous rescan (network on) and report the outcome
-    let res = crate::scan::run_scan(&st.db, &pid, &crate::scan::ScanRequest { trigger: "verify".into(), use_network: true }).await;
+    // Run a synchronous rescan under the same network policy as every other
+    // entry point and report the outcome.
+    let request = crate::scan::ScanRequest::for_entry_point(&st.db, "verify");
+    let res = crate::scan::run_scan(&st.db, &pid, &request).await;
     match res {
         Ok(run) => {
             let after = crate::findings::get_finding(&st.db, &id)?;
@@ -2340,9 +3154,14 @@ async fn finding_ai_advise(State(st): State<AppState>, Path(id): Path<String>, J
     if crate::findings::get_finding(&st.db, &id)?.is_none() { return Err(ApiError(StatusCode::NOT_FOUND, "finding not found".into())); }
     let pack = crate::aipack::finding_pack(&st.db, &id)?;
     let user_prompt = crate::advisor::build_user_prompt(b.prompt.as_deref(), b.text.as_deref());
-    let cfg = crate::advisor::ai_config_from_settings(&st.db).map_err(bad)?;
-    let answer = crate::advisor::advise(&cfg, &pack, &user_prompt).await.map_err(bad)?;
-    ok(json!({ "answer": answer, "sent_to": format!("{} @ {}", cfg.model, cfg.base_url) }))
+    let cfg = crate::advisor::ai_config_from_settings(&st.db).map_err(|e| bad_with_db(&st.db, e))?;
+    let allow_remote_http = crate::advisor::ai_remote_http_allowed(&st.db);
+    let answer = crate::advisor::advise_with_policy(&cfg, &pack, &user_prompt, allow_remote_http)
+        .await
+        .map_err(|e| bad_with_db(&st.db, e))?;
+    let answer = crate::advisor::redact_sensitive_with_settings(&st.db, &answer);
+    let sent_to = crate::advisor::sanitize_url_for_display(&cfg.base_url);
+    ok(json!({ "answer": answer, "sent_to": format!("{} @ {}", cfg.model, sent_to) }))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -2352,29 +3171,10 @@ struct AiTestBody { base_url: Option<String>, model: Option<String>, api_key: Op
 /// M-03: loopback hosts the connection test may probe over plain http while
 /// `ai_enabled` is false — the local model servers (Ollama, LM Studio, …).
 /// IPv6 hosts arrive bracketed ("[::1]") from the URL parser.
-fn is_loopback_host(host: &str) -> bool {
-    let h = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
-    matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1")
-}
-
-/// M-03 target gate for the connection test: https to any host, and plain
-/// http only on the loopback interface — unless the user has explicitly
-/// enabled the AI (`ai_enabled`), which also unlocks remote http targets.
-/// Every other scheme is refused. This keeps the pre-enable "Test connection"
-/// button working for local servers and https cloud endpoints while the test
-/// can no longer be pointed at arbitrary machines.
+/// Keep the route-level wrapper for compatibility with existing callers and
+/// tests; the actual policy is shared with Advise and the CLI.
 fn ai_test_target_allowed(db: &Db, base: &str) -> Result<(), String> {
-    let url = reqwest::Url::parse(base.trim()).map_err(|_| format!("Connection test refused: \"{base}\" is not a valid URL."))?;
-    match url.scheme() {
-        "https" => Ok(()),
-        "http" => {
-            let host = url.host_str().unwrap_or_default();
-            if is_loopback_host(host) { return Ok(()); }
-            if db.setting_bool("ai_enabled", false) { return Ok(()); }
-            Err("Connection test refused: plain http is only allowed for loopback hosts (127.0.0.1, localhost, ::1) unless the AI is enabled under Settings → AI. Use https for remote endpoints.".into())
-        }
-        other => Err(format!("Connection test refused: \"{other}\" is not a testable scheme — only http and https.")),
-    }
+    crate::advisor::target_allowed(base, crate::advisor::ai_remote_http_allowed(db))
 }
 
 /// Probe an AI endpoint for the Settings → AI "Test connection" button. Tests
@@ -2399,15 +3199,17 @@ async fn ai_test(State(st): State<AppState>, body: Option<Json<AiTestBody>>) -> 
     // M-03: only a key explicitly supplied for this test is sent as Bearer —
     // the stored `ai_api_key` is never forwarded anywhere from this endpoint.
     let key = b.api_key.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()).map(|s| s.to_string());
-    let res = crate::advisor::probe_endpoint(&base, key.as_deref()).await;
+    let allow_remote_http = crate::advisor::ai_remote_http_allowed(&st.db);
+    let res = crate::advisor::probe_endpoint_with_policy(&base, key.as_deref(), allow_remote_http).await;
     let model_known = if model.is_empty() { None } else { Some(res.models.iter().any(|m| m.as_str() == model)) };
+    let error = res.error.map(|error| crate::advisor::redact_sensitive_with_settings(&st.db, &error));
     ok(json!({
         "ok": res.ok,
         "models": res.models,
         "base_url": res.effective_base,
         "latency_ms": res.latency_ms as u64,
         "model_known": model_known,
-        "error": res.error,
+        "error": error,
     }))
 }
 
@@ -2743,6 +3545,9 @@ async fn source_update(State(st): State<AppState>, Path(id): Path<String>, Json(
 
 async fn sources_sync_all(State(st): State<AppState>) -> ApiResult {
     let eng = need_engine(&st)?;
+    if crate::sources::service_paused(&st.db).unwrap_or(true) {
+        return Err(ApiError(StatusCode::CONFLICT, "source sync is paused because the service is paused or its gate is unreadable".into()));
+    }
     let eng2 = eng.clone();
     tokio::spawn(async move {
         let ids: Vec<String> = crate::engine::list_sources(&eng2.db).map(|v| v.into_iter().filter(|s| s.enabled).map(|s| s.id).collect()).unwrap_or_default();
@@ -2756,6 +3561,9 @@ async fn source_sync(State(st): State<AppState>, Path(id): Path<String>) -> ApiR
     // Unknown source id → 404 instead of "started: true" followed by a logged error.
     if crate::engine::list_sources(&st.db)?.iter().all(|s| s.id != id) {
         return Err(ApiError(StatusCode::NOT_FOUND, format!("source {id} not found")));
+    }
+    if let Err(message) = crate::sources::source_gate(&st.db, &id) {
+        return Err(ApiError(StatusCode::CONFLICT, message));
     }
     // A sync that is already running must answer 409, not {"started": true}
     // while begin() silently rejects the request.
@@ -2866,7 +3674,7 @@ mod fix_route_tests {
     /// is a 404, never a panic or a 500.
     #[tokio::test]
     async fn fix_of_unknown_component_is_404() {
-        let app = router(test_state(None));
+        let app = test_router(test_state(None));
         let (code, body) = post_fix(app, "no-such-component", "{}").await;
         assert_eq!(code, StatusCode::NOT_FOUND);
         assert!(body["error"].as_str().unwrap_or_default().contains("component not found"), "{body}");
@@ -2877,7 +3685,7 @@ mod fix_route_tests {
     async fn fix_without_recorded_version_is_400() {
         let st = test_state(None);
         let (comp, _dir) = seed(&st.db, true, false);
-        let app = router(st);
+        let app = test_router(st);
         let (code, body) = post_fix(app, &comp, "{}").await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
         assert!(body["error"].as_str().unwrap_or_default().contains("No fix version is recorded"), "{body}");
@@ -2889,7 +3697,7 @@ mod fix_route_tests {
     async fn fix_with_missing_lockfile_reports_manual_cleanly() {
         let st = test_state(None);
         let (comp, dir) = seed(&st.db, false, true);
-        let app = router(st);
+        let app = test_router(st);
         let (code, body) = post_fix(app, &comp, "{}").await;
         assert_eq!(code, StatusCode::OK, "{body}");
         assert_eq!(body["manual"], json!(true));
@@ -2906,7 +3714,7 @@ mod fix_route_tests {
     async fn fix_twice_is_idempotent() {
         let st = test_state(None);
         let (comp, dir) = seed(&st.db, true, true);
-        let app = router(st);
+        let app = test_router(st);
         let (code1, body1) = post_fix(app.clone(), &comp, r#"{"apply":true}"#).await;
         assert_eq!(code1, StatusCode::OK, "{body1}");
         assert_eq!(body1["updated_files"].as_array().map(|a| a.len()), Some(1), "{body1}");
@@ -2928,7 +3736,7 @@ mod fix_route_tests {
         let (comp, dir) = seed(&st.db, true, true);
         let lockfile = dir.path().join("package-lock.json");
         let before = std::fs::read_to_string(&lockfile).unwrap();
-        let app = router(st);
+        let app = test_router(st);
         for body in ["{}", r#"{"apply":false}"#] {
             let (code, body) = post_fix(app.clone(), &comp, body).await;
             assert_eq!(code, StatusCode::OK, "{body}");
@@ -2960,7 +3768,7 @@ mod fix_route_tests {
             c.execute("INSERT INTO cves (id, severity, fix_versions, created_at, updated_at) VALUES ('CVE-2026-b9test','high','[\"4.17.21\",\"4.17.20\"]',?1,?1)", rusqlite::params![ts]).unwrap();
             c.execute("INSERT INTO findings (id, project_id, component_id, cve_id, vuln_id, engine, status, fix_versions, first_seen, last_seen, status_changed_at) VALUES ('f-b9-2', (SELECT project_id FROM components WHERE id = ?1), ?1, 'CVE-2026-b9test', 'GHSA-b9-2', 'test', 'open', '[\"4.17.20\"]', ?2, ?2, ?2)", rusqlite::params![comp, ts]).unwrap();
         }
-        let app = router(st);
+        let app = test_router(st);
         let (code, body) = post_fix(app, &comp, "{}").await;
         assert_eq!(code, StatusCode::OK, "{body}");
         assert_eq!(body["version"], json!("4.17.21"), "target must cover every finding, not the stale union-min 4.17.20: {body}");
@@ -2977,7 +3785,7 @@ mod fix_route_tests {
         let (comp, dir) = seed(&st.db, true, true); // lockfile @4.17.20, fix target 4.17.21
         // package.json pins lodash EXACTLY at the old installed version
         std::fs::write(dir.path().join("package.json"), r#"{"name":"app","dependencies":{"lodash":"4.17.20"}}"#).unwrap();
-        let app = router(st);
+        let app = test_router(st);
         let (code, body) = post_fix(app, &comp, "{}").await;
         assert_eq!(code, StatusCode::OK, "{body}");
         assert_eq!(body["manifest_pins_old_version"], json!(true), "package.json pins the old version: {body}");
@@ -2991,7 +3799,7 @@ mod fix_route_tests {
     async fn fix_preview_manifest_pin_false_for_range_or_fixed_pin() {
         let st = test_state(None);
         let (comp, dir) = seed(&st.db, true, true);
-        let app = router(st);
+        let app = test_router(st);
         // range spec — npm would resolve within it, not pinned
         std::fs::write(dir.path().join("package.json"), r#"{"name":"app","dependencies":{"lodash":"^4.17.20"}}"#).unwrap();
         let (code, body) = post_fix(app.clone(), &comp, "{}").await;
@@ -3033,7 +3841,7 @@ mod fix_route_tests {
         std::fs::write(dir.path().join("package-lock.json"), r#"{"name":"app","lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/lodash":{"version":"4.17.20"}}}"#).unwrap();
         std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
         let comp = seed_component_in(&st.db, dir.path(), "lodash", "4.17.20", Some("4.17.21"));
-        let app = router(st);
+        let app = test_router(st);
         let (code, body) = post_fix(app.clone(), &comp, "{}").await;
         assert_eq!(code, StatusCode::OK, "{body}");
         let skipped = body["skipped"].as_array().cloned().unwrap_or_default();
@@ -3054,7 +3862,7 @@ mod fix_route_tests {
         let st = test_state(None);
         let (comp, dir) = seed(&st.db, true, true);
         let lockfile = dir.path().join("package-lock.json");
-        let app = router(st);
+        let app = test_router(st);
         let (code, body) = post_fix(app, &comp, r#"{"apply":true}"#).await;
         assert_eq!(code, StatusCode::OK, "{body}");
         assert_eq!(body["applied"], json!(true));
@@ -3074,13 +3882,14 @@ mod fix_route_tests {
         let (comp, dir) = seed(&st.db, true, true);
         let lockfile = dir.path().join("package-lock.json");
         let before = std::fs::read_to_string(&lockfile).unwrap();
-        let app = router(st);
+        let app = test_router(st);
         for (payload, expect) in [
             (r#"{"version":"4.17.19","apply":true}"#, "downgrade"),
             (r#"{"version":"0.0.0-not-from-advisory","apply":true}"#, "downgrade"), // valid semver, but older than installed
             (r#"{"version":"not-a-version","apply":true}"#, "semantic version"),
             (r#"{"version":"latest","apply":true}"#, "semantic version"),
             (r#"{"version":"1.2.3; rm -rf /","apply":true}"#, "semantic version"),
+            (r#"{"version":" 4.17.21 ","apply":true}"#, "semantic version"),
         ] {
             let (code, body) = post_fix(app.clone(), &comp, payload).await;
             assert_eq!(code, StatusCode::BAD_REQUEST, "{payload} must be rejected: {body}");
@@ -3092,6 +3901,65 @@ mod fix_route_tests {
         let (code, body) = post_fix(app, &comp, r#"{"version":"4.17.21","apply":true}"#).await;
         assert_eq!(code, StatusCode::OK, "{body}");
         assert!(std::fs::read_to_string(&lockfile).unwrap().contains("4.17.21"));
+    }
+
+    #[tokio::test]
+    async fn fix_automatic_target_ignores_resolved_and_ignored_findings() {
+        let st = test_state(None);
+        let (comp, _dir) = seed(&st.db, true, true);
+        let ts = crate::db::now();
+        {
+            let c = st.db.lock();
+            for (id, status, fix) in [("resolved-high", "resolved", "9.9.9"), ("ignored-high", "ignored", "8.8.8")] {
+                c.execute(
+                    "INSERT INTO findings (id, project_id, component_id, vuln_id, engine, status, fix_versions, first_seen, last_seen, status_changed_at) VALUES (?1,(SELECT project_id FROM components WHERE id=?2),?2,?3,'test',?4,?5,?6,?6,?6)",
+                    rusqlite::params![id, comp, format!("GHSA-{id}"), status, fix, ts],
+                ).unwrap();
+            }
+        }
+        let app = test_router(st);
+        let (code, body) = post_fix(app, &comp, "{}").await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["version"], json!("4.17.21"), "closed findings must not raise or redirect the automatic target: {body}");
+    }
+
+    #[tokio::test]
+    async fn fix_active_finding_without_usable_fix_blocks_target() {
+        let st = test_state(None);
+        let (comp, _dir) = seed(&st.db, true, true);
+        let ts = crate::db::now();
+        {
+            let c = st.db.lock();
+            c.execute("UPDATE findings SET fix_versions='[]' WHERE component_id=?1", rusqlite::params![comp]).unwrap();
+            c.execute(
+                "INSERT INTO findings (id, project_id, component_id, vuln_id, engine, status, fix_versions, first_seen, last_seen, status_changed_at) VALUES ('resolved-fix',(SELECT project_id FROM components WHERE id=?1),?1,'GHSA-resolved-fix','test','resolved','[\"4.17.21\"]',?2,?2,?2)",
+                rusqlite::params![comp, ts],
+            ).unwrap();
+        }
+        let app = test_router(st);
+        let (code, body) = post_fix(app, &comp, "{}").await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "an active finding without a fix must not be silently dropped: {body}");
+        assert!(body["error"].as_str().unwrap_or_default().contains("No fix version is recorded"));
+    }
+
+    #[tokio::test]
+    async fn fix_rejects_external_multiline_and_option_targets_in_automatic_branch() {
+        let st = test_state(None);
+        let (comp, dir) = seed(&st.db, true, true);
+        let lockfile = dir.path().join("package-lock.json");
+        let before = std::fs::read_to_string(&lockfile).unwrap();
+        let malicious = vec!["4.17.21\ninjected==1", "--index-url=https://evil.example"];
+        {
+            let c = st.db.lock();
+            c.execute(
+                "UPDATE findings SET fix_versions = ?1 WHERE component_id = ?2",
+                rusqlite::params![serde_json::to_string(&malicious).unwrap(), comp.clone()],
+            ).unwrap();
+        }
+        let app = test_router(st);
+        let (code, body) = post_fix(app, &comp, r#"{"apply":true}"#).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "external targets must not be auto-applied: {body}");
+        assert_eq!(std::fs::read_to_string(&lockfile).unwrap(), before);
     }
 
     /// M-01 regression (audit repro): a project containing a symlink to a
@@ -3112,7 +3980,7 @@ mod fix_route_tests {
         // the component only reachable through the symlink, as the old walk
         // would have inventoried it
         let comp = seed_component_in(&st.db, dir.path(), "left-pad", "1.3.0", Some("1.3.1"));
-        let app = router(st);
+        let app = test_router(st);
         let (code, body) = post_fix(app, &comp, r#"{"apply":true}"#).await;
         assert_eq!(code, StatusCode::OK, "{body}");
         assert_eq!(body["updated_files"], json!([]), "the outside lockfile must not be rewritten: {body}");
@@ -3161,7 +4029,7 @@ mod sync_route_tests {
             )
             .unwrap();
         }
-        let app = router(st);
+        let app = test_router(st);
 
         // Unknown source id -> 404 instead of {"started": true} + logged error.
         let res = app.clone().oneshot(post_sync("does-not-exist")).await.unwrap();
@@ -3221,8 +4089,8 @@ mod ai_test_route_tests {
     }
 
     /// The target gate in isolation: https everywhere, plain http only on
-    /// loopback (127.0.0.1 / localhost / ::1) while `ai_enabled` is false;
-    /// with `ai_enabled` remote http is allowed too; other schemes never.
+    /// loopback (127.0.0.1 / localhost / ::1) without the separate
+    /// `ai_allow_remote_http` opt-in; other schemes are never allowed.
     #[test]
     fn ai_test_target_gate_allows_https_and_loopback_http_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -3237,8 +4105,12 @@ mod ai_test_route_tests {
         assert!(ai_test_target_allowed(&db, "ftp://host").is_err(), "non-http(s) schemes must be refused");
         assert!(ai_test_target_allowed(&db, "not a url at all").is_err(), "garbage must be refused");
         db.set_setting("ai_enabled", &json!(true)).unwrap();
-        assert!(ai_test_target_allowed(&db, "http://203.0.113.7:8080/v1").is_ok(), "ai_enabled unlocks remote http");
-        assert!(ai_test_target_allowed(&db, "ftp://host").is_err(), "ai_enabled must not unlock non-http(s) schemes");
+        assert!(ai_test_target_allowed(&db, "http://203.0.113.7:8080/v1").is_err(), "ai_enabled alone must not unlock remote http");
+        db.set_setting("ai_allow_remote_http", &json!(true)).unwrap();
+        assert!(ai_test_target_allowed(&db, "http://203.0.113.7:8080/v1").is_ok(), "the separate explicit opt-in unlocks remote http");
+        db.set_setting("ai_allow_remote_http", &json!("true")).unwrap();
+        assert!(ai_test_target_allowed(&db, "http://203.0.113.7:8080/v1").is_err(), "a string is not a security opt-in");
+        assert!(ai_test_target_allowed(&db, "ftp://host").is_err(), "remote HTTP opt-in must not unlock non-http(s) schemes");
     }
 
     /// A tiny one-shot HTTP listener that captures the Authorization header of
@@ -3278,7 +4150,7 @@ mod ai_test_route_tests {
         let st = test_state(None);
         st.db.set_setting("ai_api_key", &json!("stored-secret-9876")).unwrap();
         let (port, captured, server) = capture_listener();
-        let app = router(st);
+        let app = test_router(st);
         let (code, body) = post_ai_test(app, &format!(r#"{{"base_url":"http://127.0.0.1:{port}/v1","api_key":"body-supplied-key"}}"#)).await;
         assert_eq!(code, StatusCode::OK, "{body}");
         assert_eq!(body["ok"], json!(true), "the loopback http probe must be allowed without ai_enabled: {body}");
@@ -3289,13 +4161,14 @@ mod ai_test_route_tests {
         assert!(!auth.contains("stored-secret"), "the stored ai_api_key must never be sent: {auth}");
     }
 
-    /// M-03: without `ai_enabled` the test refuses non-loopback plain http
-    /// targets (and never probes them) — the audit's SSRF vector.
+    /// M-03: without the separate remote-HTTP opt-in the test refuses
+    /// non-loopback plain HTTP targets, even when `ai_enabled` is true.
     #[tokio::test]
-    async fn ai_test_refuses_remote_plain_http_without_ai_enabled() {
+    async fn ai_test_refuses_remote_plain_http_without_remote_http_opt_in() {
         let st = test_state(None);
+        st.db.set_setting("ai_enabled", &json!(true)).unwrap();
         st.db.set_setting("ai_api_key", &json!("stored-secret-9876")).unwrap();
-        let app = router(st);
+        let app = test_router(st);
         for target in ["http://203.0.113.7:8080/v1", "http://intranet.example/v1", "file:///etc/passwd"] {
             let (code, body) = post_ai_test(app.clone(), &format!(r#"{{"base_url":"{target}"}}"#)).await;
             assert_eq!(code, StatusCode::BAD_REQUEST, "{target} must be refused: {body}");
@@ -3307,15 +4180,16 @@ mod ai_test_route_tests {
         // gate must not have changed that.
     }
 
-    /// M-03: with `ai_enabled` a remote plain http target may be probed (the
-    /// user explicitly turned the AI on), and a stored key still never rides along.
+    /// M-03: with the separate explicit remote-HTTP opt-in a remote plain HTTP
+    /// target may be probed, and a stored key still never rides along.
     #[tokio::test]
-    async fn ai_test_allows_remote_http_when_ai_enabled_and_still_never_sends_stored_key() {
+    async fn ai_test_allows_remote_http_with_separate_opt_in_and_never_sends_stored_key() {
         let st = test_state(None);
         st.db.set_setting("ai_enabled", &json!(true)).unwrap();
+        st.db.set_setting("ai_allow_remote_http", &json!(true)).unwrap();
         st.db.set_setting("ai_api_key", &json!("stored-secret-9876")).unwrap();
         let (port, captured, server) = capture_listener();
-        let app = router(st);
+        let app = test_router(st);
         let (code, body) = post_ai_test(app, &format!(r#"{{"base_url":"http://127.0.0.1:{port}/v1","api_key":"typed-key"}}"#)).await;
         assert_eq!(code, StatusCode::OK, "{body}");
         assert_eq!(body["ok"], json!(true), "{body}");
@@ -3375,7 +4249,7 @@ mod contract_route_tests {
     /// path 404s must match the resource 404s.
     #[tokio::test]
     async fn unknown_api_path_returns_json_404() {
-        let app = router(test_state(None));
+        let app = test_router(test_state(None));
         let res = app.oneshot(get("/api/doesnotexist")).await.unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
         let body = body_json(res).await;
@@ -3385,7 +4259,7 @@ mod contract_route_tests {
     /// B15: a deep unknown path below a routed prefix behaves the same.
     #[tokio::test]
     async fn unknown_api_path_below_prefix_returns_json_404() {
-        let app = router(test_state(None));
+        let app = test_router(test_state(None));
         let res = app.oneshot(get("/api/feed/xyz/read/more")).await.unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
         let body = body_json(res).await;
@@ -3395,7 +4269,7 @@ mod contract_route_tests {
     /// Guard: resource 404s already used ApiError — the shared shape stays.
     #[tokio::test]
     async fn resource_404_unknown_project_keeps_json_shape() {
-        let app = router(test_state(None));
+        let app = test_router(test_state(None));
         let res = app.oneshot(get("/api/projects/does-not-exist")).await.unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
         let body = body_json(res).await;
@@ -3411,7 +4285,7 @@ mod contract_route_tests {
     async fn sbom_of_never_scanned_project_is_404() {
         let st = test_state(None);
         let p = new_project(&st.db, "Never scanned");
-        let app = router(st);
+        let app = test_router(st);
         let res = app.oneshot(get(&format!("/api/projects/{}/sbom", p.id))).await.unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND, "no recorded scan yet");
         let body = body_json(res).await;
@@ -3433,7 +4307,7 @@ mod contract_route_tests {
         }];
         crate::projects::store_inventory(&st.db, &p.id, Some("{\"bomFormat\":\"CycloneDX\",\"components\":[]}"), &comps, &[], Some("test")).unwrap();
         for fmt in ["", "?format=cyclonedx", "?format=spdx", "?format=raw"] {
-            let app = router(st.clone());
+            let app = test_router(st.clone());
             let res = app.oneshot(get(&format!("/api/projects/{}/sbom{fmt}", p.id))).await.unwrap();
             assert_eq!(res.status(), StatusCode::OK, "format {fmt:?} must still serve after a recorded scan");
         }
@@ -3495,7 +4369,7 @@ mod contract_route_tests {
     async fn scan_diff_buckets_new_resolved_changed_with_severity_counts() {
         let st = test_state(None);
         let (p, a, b) = seed_scan_diff(&st.db);
-        let app = router(st);
+        let app = test_router(st);
         let res = app.oneshot(get(&format!("/api/projects/{}/scan-diff?from={a}&to={b}", p.id))).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let body = body_json(res).await;
@@ -3538,7 +4412,7 @@ mod contract_route_tests {
     async fn scan_diff_accepts_timestamps_and_validates_input() {
         let st = test_state(None);
         let (p, a, _b) = seed_scan_diff(&st.db);
-        let app = router(st);
+        let app = test_router(st);
         // timestamp after run-b started → resolves to run-b
         let res = app.oneshot(get(&format!("/api/projects/{}/scan-diff?from={a}&to=2026-12-17T11:30:00Z", p.id))).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
@@ -3547,30 +4421,30 @@ mod contract_route_tests {
         // timestamp before any run → 400, not a silent empty diff
         let st2 = test_state(None);
         let (p2, _a2, _b2) = seed_scan_diff(&st2.db);
-        let app = router(st2);
+        let app = test_router(st2);
         let res = app.oneshot(get(&format!("/api/projects/{}/scan-diff?from=2026-01-01T00:00:00Z&to=2026-12-17T11:30:00Z", p2.id))).await.unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         assert!(body_json(res).await["error"].is_string());
         // garbage endpoint value
         let st3 = test_state(None);
         let (p3, a3, _b3) = seed_scan_diff(&st3.db);
-        let app = router(st3);
+        let app = test_router(st3);
         let res = app.oneshot(get(&format!("/api/projects/{}/scan-diff?from={a3}&to=nonsense", p3.id))).await.unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         // same run on both sides
         let st4 = test_state(None);
         let (p4, _a4, _b4) = seed_scan_diff(&st4.db);
-        let app = router(st4);
+        let app = test_router(st4);
         let res = app.oneshot(get(&format!("/api/projects/{}/scan-diff?from=run-b&to=run-b", p4.id))).await.unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         // missing parameter
         let st5 = test_state(None);
         let (p5, a5, _b5) = seed_scan_diff(&st5.db);
-        let app = router(st5);
+        let app = test_router(st5);
         let res = app.oneshot(get(&format!("/api/projects/{}/scan-diff?from={a5}", p5.id))).await.unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         // unknown project → 404
-        let app = router(test_state(None));
+        let app = test_router(test_state(None));
         let res = app.oneshot(get("/api/projects/does-not-exist/scan-diff?from=run-a&to=run-b")).await.unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
         assert_eq!(body_json(res).await["error"], json!("project not found"));
@@ -3583,14 +4457,14 @@ mod contract_route_tests {
     /// and keep the Allow header.
     #[tokio::test]
     async fn method_not_allowed_returns_json_body_and_allow_header() {
-        let app = router(test_state(None));
+        let app = test_router(test_state(None));
         let req = HttpRequest::builder().method(Method::PATCH).uri("/api/status").body(Body::empty()).unwrap();
         let res = app.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
         let body = body_json(res).await;
         assert_eq!(body["error"], json!("method not allowed"), "405 must carry the documented error body, got {body}");
         // A POST on the GET-only scan-diff route hits the same layer.
-        let app = router(test_state(None));
+        let app = test_router(test_state(None));
         let req = HttpRequest::builder().method(Method::POST).uri("/api/projects/p/scan-diff").body(Body::empty()).unwrap();
         let res = app.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
@@ -3632,7 +4506,7 @@ mod contract_route_tests {
     async fn trigger_query_is_recorded_in_scan_run() {
         let st = state_with_engine();
         let p = new_project(&st.db, "Trigger project");
-        let app = router(st.clone());
+        let app = test_router(st.clone());
         let res = app.oneshot(post(&format!("/api/projects/{}/scan?trigger=api-test", p.id))).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK, "scan must start");
         let t = wait_for_run_trigger(&st.db, &p.id).await;
@@ -3644,7 +4518,7 @@ mod contract_route_tests {
     async fn absent_trigger_defaults_to_manual() {
         let st = state_with_engine();
         let p = new_project(&st.db, "Default trigger project");
-        let app = router(st.clone());
+        let app = test_router(st.clone());
         let res = app.oneshot(post(&format!("/api/projects/{}/scan", p.id))).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let t = wait_for_run_trigger(&st.db, &p.id).await;
@@ -3656,7 +4530,7 @@ mod contract_route_tests {
     async fn oversized_trigger_is_400() {
         let st = state_with_engine();
         let p = new_project(&st.db, "Long trigger project");
-        let app = router(st);
+        let app = test_router(st);
         let long = "a".repeat(65);
         let res = app.oneshot(post(&format!("/api/projects/{}/scan?trigger={long}", p.id))).await.unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
@@ -3669,7 +4543,7 @@ mod contract_route_tests {
     async fn invalid_trigger_charset_is_400() {
         let st = state_with_engine();
         let p = new_project(&st.db, "Bad trigger project");
-        let app = router(st);
+        let app = test_router(st);
         let res = app.oneshot(post(&format!("/api/projects/{}/scan?trigger=no%20spaces", p.id))).await.unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         let body = body_json(res).await;

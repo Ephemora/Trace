@@ -1,8 +1,8 @@
 {
   "name": "ephemora-trace",
   "private": true,
-  "version": "0.1.0",
-  "description": "EPHEMORA TRACE — local-first vulnerability intelligence desktop app",
+  "version": "0.1.1-beta.1",
+  "description": "TRACE by Ephemora — local-first vulnerability intelligence desktop app",
   "license": "SEE LICENSE IN LICENSE.md",
   "author": "Michael Soppa",
   "type": "module",
@@ -16,14 +16,13 @@
     "test:e2e": "bash tests/e2e/run.sh"
   },
   "dependencies": {
-    "@sigma/node-border": "^3.0.0",
     "graphology": "^0.26.0",
     "graphology-layout": "^0.6.1",
     "graphology-layout-forceatlas2": "^0.10.1",
     "lucide-react": "^0.460.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "sigma": "^3.0.3"
+    "three": "^0.187.0"
   },
   "devDependencies": {
     "@tauri-apps/api": "^2.1.1",
@@ -32,6 +31,7 @@
     "@tauri-apps/plugin-opener": "^2.0.0",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
+    "@types/three": "^0.187.0",
     "@vitejs/plugin-react": "^4.3.4",
     "typescript": "^5.6.3",
     "vite": "^6.4.6",

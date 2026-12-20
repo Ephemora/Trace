@@ -83,7 +83,6 @@ pub async fn run_on_sbom(sbom_path: &str, auto_update: bool, timeout_secs: u64) 
     let envs = if auto_update { vec![] } else { vec![("GRYPE_DB_AUTO_UPDATE".to_string(), "false".to_string())] };
     let res = run_cmd(ENGINE_GRYPE, &args, timeout_secs, &envs).await?;
     if !res.success && !out.exists() {
-        let _ = std::fs::remove_dir_all(&dir);
         return Err(anyhow!("grype exited with {:?}: {}", res.code, res.stderr.trim()));
     }
     let text = std::fs::read_to_string(&out).unwrap_or_default();
@@ -150,6 +149,7 @@ pub fn parse(v: &Value) -> Vec<GrypeMatch> {
                 if let Some(m) = md.get("matcher").and_then(|m| m.as_str()) { parts.push(format!("matcher {m}")); }
                 if parts.is_empty() { None } else { Some(parts.join(" · ")) }
             },
+            component_metadata: super::metadata::scanner_entries(&a),
             kind: super::RawKind::Component,
         };
         out.push(GrypeMatch { raw, name, version, purl, package_type });
@@ -204,6 +204,7 @@ pub fn osv_to_raw(v: &Value, pkg: &Value) -> Option<RawFinding> {
         title: Some(if parsed.summary.is_empty() { parsed.id.clone() } else { parsed.summary.clone() }),
         urls: parsed.refs.iter().map(|r| r.url.clone()).collect(),
         matched_rule: Some(format!("vulnerable range for {}", pkg_name)),
+        component_metadata: super::metadata::scanner_entries(pkg),
         kind: super::RawKind::Component,
     })
 }
@@ -243,5 +244,25 @@ mod tests {
         // Unrelated / empty output is treated as "no download indicated"
         assert!(!db_check_needs_download(""));
         assert!(!db_check_needs_download("something unrelated happened"));
+    }
+
+    #[test]
+    fn scanner_metadata_is_explicit_and_advisory_ranges_stay_per_finding() {
+        let doc = serde_json::json!({
+            "matches": [{
+                "artifact": {
+                    "name": "demo", "version": "1.0.0", "purl": "pkg:npm/demo@1.0.0", "type": "npm",
+                    "install_path": "/opt/demo", "versionConstraint": "< 9.0"
+                },
+                "vulnerability": {"id": "CVE-2024-0001", "severity": "high", "fix": {"versions": ["1.0.1"]}},
+                "matchDetails": [{"found": {"versionConstraint": "< 2.0", "fix": {"state": "fixed", "suggestedVersion": "1.0.1"}}}]
+            }]
+        });
+        let matches = parse(&doc);
+        assert_eq!(matches.len(), 1);
+        let entries = &matches[0].raw.component_metadata;
+        assert!(entries.iter().any(|(key, value)| key == "install_path" && value == "/opt/demo"));
+        assert!(entries.iter().all(|(key, _)| crate::scanners::metadata::logical_field_for_key(key) != Some("affected_range")), "advisory constraints must not be component metadata");
+        assert!(matches[0].raw.matched_rule.as_deref().unwrap_or_default().contains("affected by < 2.0"));
     }
 }

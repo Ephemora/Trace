@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to EPHEMORA TRACE are documented in this file.
+All notable changes to TRACE by Ephemora are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
@@ -8,13 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- Scanner: per-project **exclude patterns** scope every scan of a project — directories/files (e.g. `examples`, `examples/**`, `*.spec.js`) are taken out of manifest discovery, standalone-SBOM ingestion, the Cargo direct-flag walk and the Syft catalog, so example apps and test fixtures no longer distort a project's findings. Set in the UI (Edit project), `PATCH /projects/{id}` or the CLI (`trace project add --exclude …`, `trace project exclude <id> --set/--clear`); max 64 patterns of 200 chars, normalized and validated. Components under a newly excluded path vanish on the next rescan; removing the patterns restores them.
+- Scanner: per-project **exclude patterns** scope every scan of a project — directories/files (e.g. `examples`, `examples/**`, `*.spec.js`) are taken out of manifest discovery, standalone-SBOM ingestion, the Cargo direct-flag walk and the Syft catalog, so example apps and test fixtures no longer distort a project's findings. Set in the UI (Edit project), `PATCH /api/projects/{id}` or the CLI (`trace project add --exclude …`, `trace project exclude <id> --set/--clear`); max 64 patterns of 200 chars, normalized and validated. Components under a newly excluded path vanish on the next rescan; removing the patterns restores them.
 - Scanner: standalone SBOM files in a project tree are ingested as inventory during local/git scans — CycloneDX (`*.cdx.json`) and SPDX (`*.spdx.json`) JSON up to 10 MB per file, content-validated (never trusted by extension), symlink-safe. Components merge into the inventory by ecosystem+name+version: existing lockfile components are kept (missing purl/license/cpe enriched), new ones are recorded with `direct=0` and `found_by` "CycloneDX SBOM"/"SPDX SBOM" and are vulnerability-matched like lockfile components via the generated SBOM (OSV-Scanner/Grype).
 - Findings record advisory aliases (JSON `aliases` column, filled from grype `relatedVulnerabilities` and OSV record aliases); CLI and UI show the canonical id (CVE preferred, otherwise GHSA/RUSTSEC) with the other ids secondary, and an `unknown` severity is presented as "Informational" (stored value unchanged).
 - Component licenses are recorded with the inventory and exported: npm lockfiles (`package-lock.json` v1/v2/v3 `license` fields) and Cargo.toml `license` declarations are stored alongside licenses reported by `syft`; CycloneDX exports carry the `licenses` entries and SPDX exports `licenseConcluded` (`NOASSERTION` when unknown) — a missing license is never invented.
 - Ignoring a project's advisory accepts optional `review_by` and `expires_at` dates (ISO `YYYY-MM-DD`; a malformed date or an expiry in the past is rejected with 400) and stores them with the ignore, so an accepted risk records when to review it and when it lapses.
 - **Scan diff** (`GET /api/projects/{id}/scan-diff?from=&to=`): what changed between two scans of one project — `new`, `resolved`, `changed` buckets with per-severity counts. `from`/`to` accept a scan-run id or a timestamp; presence per run is reconstructed from the `finding_events` audit trail, so resolve → reopen cycles stay visible even though the finding row only keeps the last state.
-- **VEX export rewritten as CycloneDX 1.5** (`project sbom --format vex`, `GET /projects/{id}/sbom?format=vex`): the old output was an OpenVEX-flavoured JSON-LD with an empty `justification` (a spec violation) that external tools could not consume. Vulnerability entries now map the remediation state honestly onto `analysis.state` (open → `exploitable`, resolved-but-unverified → `in_triage`, verified → `resolved`), carry ignore reasons as `analysis.detail`, recommendation from the known fix versions, and `affects` refs resolve against the document's components.
+- **VEX export rewritten as CycloneDX 1.5** (`project sbom --format vex`, `GET /api/projects/{id}/sbom?format=vex`): the old output was an OpenVEX-flavoured JSON-LD with an empty `justification` (a spec violation) that external tools could not consume. Vulnerability entries now map the remediation state honestly onto `analysis.state` (open → `exploitable`, resolved-but-unverified → `in_triage`, verified → `resolved`), carry ignore reasons as `analysis.detail`, recommendation from the known fix versions, and `affects` refs resolve against the document's components.
 - Every project-taking CLI command accepts the id prefix: `trace project scan|schedule|sbom|graph|remove|history` resolve exact id first, then the unique prefix; an ambiguous prefix fails naming the matches instead of silently picking one (that matters for `project remove`).
 - **Tamper-evident audit trail** (`GET /api/projects/{id}/audit-verify`): finding events are chained per finding with SHA-256 hashes (`prev_hash`/`hash`, nullable — legacy events stay untouched and verification accepts the legacy segment start), and events record their actor origin (`cli` vs `api`) instead of a blanket "user". `GET /api/findings/{id}` carries structured `ignore` info (`reason`, `review_by`, `expires_at`, `ignored_at`) or `null`.
 - Notifications: a `partial` scan (degraded engines) now sends a "Scan incomplete" warning notification naming the degraded engines — previously only healthy `ok` scans notified.
@@ -41,7 +41,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Scanner: a failing or unavailable external engine no longer counts as a clean scan — the run is recorded as **partial** with a condensed one-line error detail per engine and the CLI prints `warning: scan incomplete …`; a scanner that is merely not installed still doesn't count as an error.
 - HTTP API: requests to unknown paths answer with the documented JSON error body (`{"error": "unknown API path"}`) instead of an empty 404 response.
 - HTTP API: SBOM export for a project with no recorded scan returns a documented 404 (`{"error": "no scan recorded yet"}`) instead of a 200 with an empty CycloneDX/SPDX document.
-- HTTP API: `POST /projects/{id}/scan` accepts a `trigger` query parameter (1–64 characters of letters, digits, `.`, `_`, `-`; absent or empty → `manual`; anything else → 400) instead of always recording `manual`.
+- HTTP API: `POST /api/projects/{id}/scan` accepts a `trigger` query parameter (1–64 characters of letters, digits, `.`, `_`, `-`; absent or empty → `manual`; anything else → 400) instead of always recording `manual`.
 - Explanations: an ignored advisory is treated as the accepted risk it is — `trace vuln explain` names the ignore date and reason and recommends no action, instead of claiming that none of your components match.
 - Explanations: the recommended fix is the smallest applicable upgrade from the installed version, with any further fixed branches listed separately, instead of a sentence that contradicted its own recommendation.
 - Findings: a finding that was only marked resolved is no longer presented as verified — the explanation says it "has not been verified by a rescan yet" and the verification evidence section reads "not verified yet" until a rescan actually confirmed the fix.
@@ -49,7 +49,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Findings UI: the "Awaiting verification" button on the default view always shows the count of resolved-but-unverified findings (taken from the exposure summary) instead of only counting the rows already loaded under the default filters.
 - Audit trail: status changes are labelled truthfully — an in-progress or ignored finding moved back to open reads "Status set to open" or "Un-ignored by user (tracking resumed)"; only a real reopen of a resolved/verified finding still says "Reopened by user".
 - Audit trail: ignoring a project's advisory is recorded — one `ignored` event per matching finding with the reason and advisory id — so the event log shows why tracking stopped.
-- Fix previews (CLI `component fix`, API `POST /components/{id}/fix`): the suggested version is the smallest upgrade that covers all of the component's findings (previously the oldest single-advisory fix could leave other findings open), manual hints only name manifests of the component's own ecosystem (npm findings no longer suggest editing Cargo.toml), and "would edit" only lists project-owned lockfiles that still pin an older version.
+- Fix previews (CLI `component fix`, API `POST /api/components/{id}/fix`): the suggested version is the smallest upgrade that covers all of the component's findings (previously the oldest single-advisory fix could leave other findings open), manual hints only name manifests of the component's own ecosystem (npm findings no longer suggest editing Cargo.toml), and "would edit" only lists project-owned lockfiles that still pin an older version.
 - CLI: `finding list` validates `--status`/`--severity` (unknown values are a usage error listing the allowed values, exit 2) and `--severity critical,high` matches either severity as documented.
 - CLI: `feed list --since` validates its value (`24h`, `7d`, `30d`, `90d` or an ISO date — invalid values are a usage error, exit 2, normalized to UTC) and `feed sync` rejects unknown sources with exit 1 and the list of available sources, matching the documented exit codes.
 - CLI: `project history` takes the project id or a unique prefix as a positional argument like the finding commands (still accepts `--project`; both together are a usage error) and reports unknown ids with exit 1; `project exclude --set` accepts space-separated pattern lists again.
@@ -57,17 +57,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Release: prepare `0.1.1-beta.1` as a **beta prerelease** for the private start, including tag/channel guards; the release workflow is configured for macOS-only signing credentials and blocking codesign/notarization/stapling checks. No tag, release or public download is created by this working tree; the private distribution channel remains to be confirmed.
 - Dependencies (own release): vite 5.4.21 → 6.4.6 (fixes GHSA-p4f5-76q4-ffq7 / CVE-2026-140097 critical dev-server RCE plus 8 further vite/launch-editor advisories, and bundles esbuild ≥ 0.25 fixing GHSA-67mh-4wv8-2f99), rusqlite 0.32 → 0.41 (bundles libsqlite3-sys 0.39.1 with SQLite 3.54.1, fixing RUSTSEC-2026-0459 / CVE-2026-119375 uninitialized page-cache memory disclosure).
 
 ### Security
 
 - Manifest walk and lockfile fixes are now bounded to the project folder (audit M-01): the manifest walk never follows symbolic links, the project root is canonicalized before fixing, and every fix write re-verifies that the target resolves inside the canonical project folder — a symlinked or outside-project lockfile is reported as skipped and never read or written.
-- `POST /components/{id}/fix` gained a real preview/apply gate (audit M-02): without `apply: true` nothing is written and the response lists the files that would change, the command and manual hints (`dry_run: true`, `applied: false`); a client-supplied `version` must parse as a semantic version and be a real upgrade over the installed version (downgrades and free text are rejected with 400); without `version` the smallest recorded fix version that upgrades the installed one is used (CLI parity). The UI's "Prepare the update" is now a preview with an explicit Apply step.
-- `POST /ai/test` no longer forwards the stored `ai_api_key` (audit M-03): only an API key supplied in the request body is sent as Bearer, the target URL is restricted to https or plain-http loopback (127.0.0.1/localhost/::1) unless `ai_enabled` is set, and the probe client no longer follows redirects. The Settings → AI connection test now sends the currently entered key.
+- `POST /api/components/{id}/fix` gained a real preview/apply gate (audit M-02): without `apply: true` nothing is written and the response lists the files that would change, the command and manual hints (`dry_run: true`, `applied: false`); a client-supplied `version` must parse as a semantic version and be a real upgrade over the installed version (downgrades and free text are rejected with 400); without `version` the smallest recorded fix version that upgrades the installed one is used (CLI parity). The UI's "Prepare the update" is now a preview with an explicit Apply step.
+- `POST /api/ai/test` no longer forwards the stored `ai_api_key` (audit M-03): only an API key supplied in the request body is sent as Bearer, the target URL is restricted to https or plain-http loopback (127.0.0.1/localhost/::1) unless `ai_enabled` is set, and the probe client no longer follows redirects. The Settings → AI connection test now sends the currently entered key.
 
 ## [0.1.0] - 2026-12-17
 
-Initial public release.
+Initial private release.
 
 ### Fixed
 
@@ -97,5 +98,5 @@ Initial public release.
 - Read-only MCP server (`trace mcp`) over stdio.
 - Repository and release hygiene: FSL-1.1-ALv2 license, third-party notices, security policy, trademark policy, contribution guide, code of conduct, issue/PR templates, Dependabot, CI/release/security workflows and a version-sync check.
 
-[Unreleased]: https://github.com/Ephemora/trace/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/Ephemora/trace/releases/tag/v0.1.0
+[Unreleased]: https://github.com/Ephemora/Trace/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/Ephemora/Trace/releases/tag/v0.1.0

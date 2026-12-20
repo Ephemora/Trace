@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Braces, Download, FileCode2, FileJson, FileSpreadsheet, FileText, Globe, Printer, ShieldCheck, Table2 } from "lucide-react";
-import { api, downloadUrl, openApiUrl } from "../lib/api";
+import { api, downloadUrl } from "../lib/api";
 import { relativeTime } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useAsync, useStore } from "../lib/store";
@@ -22,6 +22,18 @@ const FORMATS = [
   { id: "csv", label: "CSV", icon: <Table2 size={16} />, descKey: "rep.fmt.csv", scopeAllowed: true },
 ] as const;
 
+/** Run exactly one authenticated download for a report action. */
+export async function runReport(scope: string, format: string, project?: string): Promise<"cancelled" | "browser" | "native"> {
+  const url = api.reportUrl(scope, format, project);
+  const ext = format === "csv" || format === "feed_csv" ? "csv" : format;
+  const filename = `ephemora-trace-${scope}.${ext}`;
+  // HTML/PDF must not also call openApiUrl: that would fetch and write the
+  // report a second time. The report buttons are download actions.
+  const result = await downloadUrl(url, filename);
+  if (result.status === "cancelled") return "cancelled";
+  return result.status === "browser" ? "browser" : "native";
+}
+
 export function ReportsPage() {
   const { t } = useI18n();
   const { toast, exposure } = useStore();
@@ -36,13 +48,13 @@ export function ReportsPage() {
     const key = scope + ":" + format;
     setBusy(key);
     try {
-      const url = api.reportUrl(scope, format, project || undefined);
-      const ext = format === "csv" || format === "feed_csv" ? "csv" : format;
-      // downloadUrl fetches with the session token, checks the status and throws on failure.
-      await downloadUrl(url, `ephemora-trace-${scope}.${ext}`);
-      if (format === "html" || format === "pdf") openApiUrl(url);
+      const result = await runReport(scope, format, project || undefined);
+      if (result === "cancelled") return;
+      const browserDownload = result === "browser";
       const fmtLabel = format === "feed_csv" ? "CSV" : (FORMATS.find((f) => f.id === format)?.label ?? format);
-      toast(t("rep.toastOk", { fmt: fmtLabel, scope: scopeLabel(scope) }), "ok");
+      const message = { fmt: fmtLabel, scope: scopeLabel(scope) };
+      if (browserDownload) toast(t("rep.toastStarted", message), "info");
+      else toast(t("rep.toastOk", message), "ok");
     } catch (e: any) { toast(e.message ?? t("rep.toastFail"), "error"); }
     finally { window.setTimeout(() => setBusy(null), 400); }
   };

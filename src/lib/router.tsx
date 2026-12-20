@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 
 export interface Route {
   path: string;               // "/feed", "/findings/:id"
@@ -7,9 +7,13 @@ export interface Route {
   href: string;
 }
 
-function parseHash(): Route {
+export function parseHash(): Route {
   const raw = window.location.hash.replace(/^#/, "") || "/";
-  const [pathPart, queryPart] = raw.split("?");
+  // Only the first question mark starts the query. Further question marks are
+  // valid query data (for example a search for "a?b") and must not be discarded.
+  const queryIndex = raw.indexOf("?");
+  const pathPart = queryIndex >= 0 ? raw.slice(0, queryIndex) : raw;
+  const queryPart = queryIndex >= 0 ? raw.slice(queryIndex + 1) : "";
   const path = pathPart.startsWith("/") ? pathPart : "/" + pathPart;
   const query: Record<string, string> = {};
   if (queryPart) for (const [k, v] of new URLSearchParams(queryPart)) query[k] = v;
@@ -48,8 +52,15 @@ export function matchRoute(path: string, template: string): Record<string, strin
   if (a.length !== b.length) return null;
   const params: Record<string, string> = {};
   for (let i = 0; i < b.length; i++) {
-    if (b[i].startsWith(":")) params[b[i].slice(1)] = decodeURIComponent(a[i]);
-    else if (b[i] !== a[i]) return null;
+    if (b[i].startsWith(":")) {
+      try {
+        params[b[i].slice(1)] = decodeURIComponent(a[i]);
+      } catch {
+        // A malformed hash is a local not-found route, never an app-crashing
+        // URIError. This includes invalid UTF-8 percent sequences.
+        return null;
+      }
+    } else if (b[i] !== a[i]) return null;
   }
   return params;
 }
@@ -64,14 +75,29 @@ export function buildQuery(q: Record<string, string | number | undefined | null 
   return s ? `?${s}` : "";
 }
 
+export type QueryPatch = Record<string, string | number | undefined | null | false>;
+
+/**
+ * Apply a query patch without losing unrelated parameters.
+ *
+ * `undefined`, `null`, empty strings and `false` are explicit removals. This is
+ * important for filter state: omitting a key from a patch must not be confused
+ * with resetting that key. Callers that want a complete replacement can pass
+ * `reset: true`; normal patches retain unrelated route state such as `tab`.
+ */
+export function applyQueryPatch(current: Record<string, string>, patch: QueryPatch, reset = false): Record<string, string> {
+  const next: Record<string, string> = reset ? {} : { ...current };
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === undefined || v === null || v === "" || v === false) delete next[k];
+    else next[k] = String(v);
+  }
+  return next;
+}
+
 export function useQueryState() {
   const r = useRoute();
-  const set = useCallback((patch: Record<string, string | number | undefined | null | false>, opts?: { replace?: boolean }) => {
-    const next = { ...r.query } as Record<string, string>;
-    for (const [k, v] of Object.entries(patch)) {
-      if (v === undefined || v === null || v === "" || v === false) delete next[k];
-      else next[k] = String(v);
-    }
+  const set = useCallback((patch: QueryPatch, opts?: { replace?: boolean; reset?: boolean }) => {
+    const next = applyQueryPatch(r.query, patch, opts?.reset);
     navigate(r.path + buildQuery(next), { replace: opts?.replace ?? true });
   }, [r.path, r.query]);
   return [r.query, set] as const;
@@ -85,4 +111,22 @@ export function Link({ to, children, className, title, onClick, style }: { to: s
   );
 }
 
-export function useHashParams() { return useMemo(() => parseHash(), []); }
+/** Add a validated, internal return-query to a detail link. */
+export function withReturn(to: string, query: Record<string, string>): string {
+  const clean = { ...query };
+  delete clean.return;
+  const returnQuery = buildQuery(clean);
+  if (!returnQuery) return to;
+  return `${to}${to.includes("?") ? "&" : "?"}return=${encodeURIComponent(returnQuery)}`;
+}
+
+/** Resolve a return-query without allowing external or fragment redirects. */
+export function returnTo(fallback: string, query: Record<string, string>): string {
+  const raw = query.return?.trim();
+  if (!raw) return fallback;
+  const returnQuery = raw.startsWith("?") ? raw : `?${raw}`;
+  if (!/^\?[^#]*$/.test(returnQuery) || returnQuery.includes("//")) return fallback;
+  return fallback + returnQuery;
+}
+
+export function useHashParams() { return useRoute(); }

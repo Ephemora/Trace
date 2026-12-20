@@ -6,7 +6,7 @@
  * rectangle-level non-overlap. This module guarantees it: candidates are walked
  * in priority order (importance desc) and a label is only kept if its screen
  * rectangle neither leaves the viewport nor intersects an already-placed
- * rectangle (sigma principle: fewest labels that still explain the picture,
+ * rectangle (fewest labels that still explain the picture,
  * biggest nodes first).
  */
 

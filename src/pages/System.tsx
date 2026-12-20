@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Activity, AlertTriangle, Check, CircleSlash, Clock, Cpu, Database, HardDrive, Play, Power, RefreshCw, ScrollText, Terminal, TimerReset, Wrench, X, Zap } from "lucide-react";
 import { api } from "../lib/api";
 import { bytes, cls, duration, relativeTime, shortDate, uptime } from "../lib/format";
@@ -6,38 +6,96 @@ import { useI18n, translate, type MessageKey } from "../lib/i18n";
 import { useAsync, useStore } from "../lib/store";
 import { renderSyncResult } from "../lib/syncResults";
 import { useQueryState } from "../lib/router";
+import { sourceDescription, toolRole } from "../lib/systemText";
 import type { EngineTimer, SourceStatus, ToolCapability } from "../lib/types";
-import { Banner, Button, ChartSpark, Chip, Empty, PageHead, SectionHead, Skeleton, Switch, Tabs } from "../components/ui";
+import { Banner, Button, ChartSpark, Chip, CopyButton, Empty, PageHead, SectionHead, Skeleton, Switch, Tabs } from "../components/ui";
+
+export const SYSTEM_TAB_VALUES = ["engine", "diagnostics", "sources", "tools", "log"] as const;
+export type SystemTab = typeof SYSTEM_TAB_VALUES[number];
+
+export function normalizeSystemTab(value?: string): SystemTab {
+  return SYSTEM_TAB_VALUES.find((tab) => tab === value) ?? "engine";
+}
 
 export function SystemPage({ tab: initial }: { tab?: string }) {
   const { t } = useI18n();
-  const [tab, setTab] = useState<"engine" | "sources" | "tools" | "log">((initial as any) ?? "engine");
-  useEffect(() => { if (initial) setTab(initial as any); }, [initial]);
-  // keep ?tab= in the URL so a tab click survives a refresh (deep-link parity)
+  // The URL is the source of truth. In particular, removing ?tab= must restore
+  // the default instead of leaving the previous tab mounted.
+  const tab = normalizeSystemTab(initial);
   const [, setQ] = useQueryState();
-  const onTab = (v: "engine" | "sources" | "tools" | "log") => { setTab(v); setQ({ tab: v === "engine" ? undefined : v }); };
-  const { boot, status, connected } = useStore();
+  const onTab = (v: SystemTab) => { setQ({ tab: v === "engine" ? undefined : v }); };
+  const { boot, status } = useStore();
   return (
     <div className="page">
       <PageHead title={t("nav.system")} sub={t("sys.sub")} />
-      <Tabs value={tab} onChange={onTab} tabs={[{ value: "engine", label: t("sys.tabEngine") }, { value: "sources", label: t("sys.tabSources"), count: status?.sources.length }, { value: "tools", label: t("sys.tabTools"), count: boot?.tools.length }, { value: "log", label: t("sys.tabLog") }]} />
-      {tab === "engine" ? <EngineTab /> : tab === "sources" ? <SourcesTab /> : tab === "tools" ? <ToolsTab /> : <LogTab />}
+      <Tabs value={tab} onChange={onTab} tabs={[{ value: "engine", label: t("sys.tabEngine") }, { value: "diagnostics", label: t("sys.tabDiagnostics") }, { value: "sources", label: t("sys.tabSources"), count: status?.sources.length }, { value: "tools", label: t("sys.tabTools"), count: boot?.tools.length }, { value: "log", label: t("sys.tabLog") }]} />
+      {tab === "engine" ? <EngineTab /> : tab === "diagnostics" ? <DiagnosticsTab /> : tab === "sources" ? <SourcesTab /> : tab === "tools" ? <ToolsTab /> : <LogTab />}
+    </div>
+  );
+}
+
+function DiagnosticsTab() {
+  const { t } = useI18n();
+  const { boot, connected, refreshBoot, refreshStatus } = useStore();
+  const { data: bootstrap, loading, error, reload } = useAsync(() => api.bootstrap(), [], { tick: false });
+  const { data: sources, error: sourcesError, reload: reloadSources } = useAsync(() => api.sources(), [], { tick: false });
+  const { data: tools, error: toolsError, reload: reloadTools } = useAsync(() => api.tools(), [], { tick: false });
+  const { data: log, error: logError, reload: reloadLog } = useAsync(() => api.log(50), [], { tick: false });
+  const sourceErrors = (sources ?? []).filter((s) => s.last_error);
+  const recentErrors = (log ?? []).filter((l) => l.level === "error");
+  const missingTools = (tools ?? []).filter((tool) => !tool.available);
+  const requestFailed = !!error || !!sourcesError || !!toolsError || !!logError;
+  const warnings = sourceErrors.length > 0 || recentErrors.length > 0 || missingTools.length > 0;
+  const reloadAll = () => { reload(); reloadSources(); reloadTools(); reloadLog(); void refreshBoot(); void refreshStatus(); };
+
+  if (loading && !bootstrap) return <Skeleton h={280} />;
+  return (
+    <div className="col gap-16">
+      <div className="row gap-12 wrap" style={{ alignItems: "center" }}>
+        <div className="grow">
+          <h2 style={{ margin: 0, fontSize: 18 }}>{t("sys.diagTitle")}</h2>
+          <div className="muted" style={{ fontSize: 12.5, marginTop: 4, maxWidth: 72 }}>{t("sys.diagBody")}</div>
+        </div>
+        <Chip tone={requestFailed ? "red" : warnings ? "amber" : "green"}>{requestFailed ? t("sys.diagStatusError") : warnings ? t("sys.diagStatusWarn") : t("sys.diagStatusOk")}</Chip>
+        <Button size="sm" icon={<RefreshCw />} onClick={reloadAll}>{t("sys.diagRefresh")}</Button>
+      </div>
+      {requestFailed ? <Banner tone="err" action={<Button size="sm" variant="ghost" onClick={reloadAll}>{t("ui.tryAgain")}</Button>}>{error ?? sourcesError ?? toolsError ?? logError ?? t("sys.diagRequestFailed")}</Banner> : null}
+      <div className="paper panel-pad">
+        <dl className="kv">
+          <dt>{t("sys.diagDatabase")}</dt><dd className="mono" style={{ wordBreak: "break-all" }}>{bootstrap?.db_path ?? boot?.db_path ?? "—"}</dd>
+          <dt>{t("sys.diagEngine")}</dt><dd>{connected ? t("sys.stateRunning") : t("side.engineOffline")}</dd>
+          <dt>{t("sys.diagVersion")}</dt><dd className="mono">{bootstrap?.version ?? boot?.version ?? "—"}</dd>
+        </dl>
+      </div>
+      <SectionHead title={t("sys.diagSources")} />
+      <div className="paper panel-pad">
+        {sourceErrors.length ? sourceErrors.map((s) => <div key={s.id} className="row gap-8 wrap" style={{ padding: "5px 0" }}><b>{s.name}</b><span className="red" style={{ fontSize: 12.5 }}>{s.last_error}</span></div>) : <div className="muted">{t("sys.diagNoSourceErrors")}</div>}
+      </div>
+      <SectionHead title={t("sys.diagTools")} />
+      <div className="paper panel-pad">
+        {missingTools.length ? <div className="muted">{t("sys.diagMissingTools", { names: missingTools.map((tool) => tool.engine).join(", ") })}</div> : <div className="muted">{t("sys.diagAllTools")}</div>}
+      </div>
+      <SectionHead title={t("sys.diagRecentErrors")} />
+      <div className="paper panel-pad">
+        {recentErrors.length ? recentErrors.slice(0, 8).map((entry) => <div key={entry.id} className="row gap-8 wrap" style={{ padding: "5px 0", fontSize: 12.5 }}><span className="mono faint">{entry.ts}</span><span>{entry.message}</span></div>) : <div className="muted">{t("sys.diagNoErrors")}</div>}
+      </div>
     </div>
   );
 }
 
 function EngineTab() {
   const { t } = useI18n();
-  const { boot, status, connected, refreshStatus } = useStore();
+  const { boot, status, connected, refreshStatus, toast } = useStore();
   const { data: tickData, reload } = useAsync(async () => ({ schedule: boot?.status?.timers ?? [] }), [boot?.status?.timers?.length]);
   const hist = (boot?.history ?? []);
   const [ticking, setTicking] = useState(false);
+  const [pausing, setPausing] = useState(false);
   const s = status;
   const stateLabel = !connected ? t("side.engineOffline") : s?.paused ? t("top.statusPaused") : t("sys.stateRunning");
   const stateTone = !connected ? "error" : s?.paused ? "amber" : "green";
 
-  const tick = async () => { setTicking(true); try { await api.tick(); refreshStatus(); } catch { /* ignore */ } finally { setTicking(false); } };
-  const togglePause = async () => { try { await api.settingsPatch({ service_paused: !s?.paused }); refreshStatus(); } catch { /* ignore */ } };
+  const tick = async () => { setTicking(true); try { await api.tick(); await refreshStatus(); } catch (e: any) { toast(e?.message ?? t("sys.actionFailed"), "error"); } finally { setTicking(false); } };
+  const togglePause = async () => { setPausing(true); try { await api.settingsPatch({ service_paused: !s?.paused }); await refreshStatus(); } catch (e: any) { toast(e?.message ?? t("sys.actionFailed"), "error"); } finally { setPausing(false); } };
 
   return (
     <div>
@@ -53,7 +111,7 @@ function EngineTab() {
         </div>
         <div className="grow" />
         <Button icon={<TimerReset />} busy={ticking} onClick={tick} title={t("sys.runDueTitle")}>{t("sys.runDue")}</Button>
-        <Button icon={s?.paused ? <Play /> : <Power />} variant={s?.paused ? "primary" : undefined} onClick={togglePause}>{s?.paused ? t("sys.resume") : t("sys.pause")}</Button>
+        <Button icon={s?.paused ? <Play /> : <Power />} variant={s?.paused ? "primary" : undefined} busy={pausing} disabled={!connected} onClick={togglePause}>{s?.paused ? t("sys.resume") : t("sys.pause")}</Button>
       </div>
 
       {connected && s?.paused ? <Banner tone="warn" icon={<AlertTriangle size={15} />}>{t("sys.pausedBanner", { n: s.pending_work })}</Banner> : null}
@@ -105,7 +163,7 @@ function EngineTab() {
           </div>
           <div className="box quiet">
             <div className="box-k"><Database size={13} />{t("sys.whereTitle")}</div>
-            <div className="mono" style={{ fontSize: 12, wordBreak: "break-all" }}>{typeof boot?.status === "object" ? "~/.ephemora-trace/trace.db" : "—"}</div>
+            <div className="mono" style={{ fontSize: 12, wordBreak: "break-all" }}>{boot?.db_path ?? (boot?.data_dir ? `${boot.data_dir}/trace.db` : "—")}</div>
             <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>{t("sys.whereDesc")}</div>
           </div>
         </div>
@@ -146,7 +204,7 @@ function SourcesTab() {
   const update = async (s: SourceStatus, patch: { enabled?: boolean; interval_minutes?: number }) => { try { await api.sourceUpdate(s.id, patch); reload(); refreshStatus(); } catch (e: any) { toast(e.message, "error"); } };
 
   if (loading && !data) return <div className="col gap-10">{[0, 1, 2, 3].map((i) => <Skeleton key={i} h={64} />)}</div>;
-  if (error && !data) return <div className="banner err">{error}</div>;
+  if (error) return <div className="banner err" role="alert">{error}<Button size="sm" variant="ghost" onClick={reload}>{t("ui.tryAgain")}</Button></div>;
   return (
     <div>
       <div className="row gap-8" style={{ marginBottom: 12 }}>
@@ -163,7 +221,7 @@ function SourcesTab() {
               <Switch checked={s.enabled} onChange={(v) => update(s, { enabled: v })} label={t("sys.enableAria", { name: s.name })} />
               <div className="grow" style={{ minWidth: 220 }}>
                 <div className="row gap-8"><span style={{ fontWeight: 600, fontSize: 14 }}>{s.name}</span><span className="mono faint" style={{ fontSize: 11 }}>{s.id}</span>{s.last_error ? <Chip tone="red">{t("feed.error")}</Chip> : s.last_run_at ? <Chip tone="green">{t("sys.chipOk")}</Chip> : <Chip outline>{t("feed.notSynced")}</Chip>}</div>
-                <div className="muted" style={{ fontSize: 12.5, marginTop: 2, lineHeight: 1.4 }}>{s.description}</div>
+                <div className="muted" style={{ fontSize: 12.5, marginTop: 2, lineHeight: 1.4 }}>{sourceDescription(t, s.id, s.description)}</div>
                 {s.last_error ? <div className="red" style={{ fontSize: 12, marginTop: 4 }}>{s.last_error}</div> : null}
               </div>
               <div className="right" style={{ fontSize: 12.5 }}>
@@ -187,10 +245,11 @@ function SourcesTab() {
 
 function ToolsTab() {
   const { t } = useI18n();
-  const { data, loading, reload } = useAsync(() => api.tools(), []);
+  const { data, loading, error, reload } = useAsync(() => api.tools(), []);
   const { toast } = useStore();
   const save = async (tool: ToolCapability, enabled: boolean) => { try { await api.settingsPatch({ [`${tool.engine}_enabled`]: enabled }); reload(); } catch (e: any) { toast(e.message, "error"); } };
   if (loading && !data) return <div className="col gap-10">{[0, 1, 2].map((i) => <Skeleton key={i} h={56} />)}</div>;
+  if (error) return <div className="banner err" role="alert">{error}<Button size="sm" variant="ghost" onClick={reload}>{t("ui.tryAgain")}</Button></div>;
   return (
     <div>
       <div className="banner info"><Wrench size={15} /><span>{t("sys.toolsBanner")}</span></div>
@@ -198,7 +257,7 @@ function ToolsTab() {
         {(data ?? []).map((tool) => (
           <div key={tool.engine} className="tool-row">
             <span className="mono" style={{ fontSize: 12.5, fontWeight: 500 }}>{tool.engine}</span>
-            <div><div style={{ fontSize: 13 }}>{tool.role}</div><div className="muted mono" style={{ fontSize: 11 }}>{tool.available ? `${tool.version ?? t("sys.installed")}${tool.path ? ` · ${tool.path}` : ""}` : t("sys.notInstalled")}</div></div>
+            <div><div style={{ fontSize: 13 }}>{toolRole(t, tool.engine, tool.role)}</div><div className="muted mono" style={{ fontSize: 11 }}>{tool.available ? `${tool.version ?? t("sys.installed")}${tool.path ? ` · ${tool.path}` : ""}` : t("sys.notInstalled")}</div></div>
             <div className="row gap-8">
               {tool.available ? <Chip tone="green"><Check size={11} />{t("sys.available")}</Chip> : <Chip outline>{t("sys.missing")}</Chip>}
               <Switch checked={tool.available && tool.enabled} disabled={!tool.available} onChange={(v) => save(tool, v)} label={t("sys.useAria", { engine: tool.engine })} />
@@ -218,10 +277,7 @@ function ToolsTab() {
 
 function CodeLineLocal({ command }: { command: string }) {
   const { t } = useI18n();
-  const [done, setDone] = useState(false);
-  return (
-    <div className="code-pair"><code className="cmd">{command}</code><button className="icon-btn" title={done ? t("ui.copied") : t("ui.copy")} aria-label={t("ui.copy")} onClick={async () => { try { await navigator.clipboard.writeText(command); setDone(true); setTimeout(() => setDone(false), 1500); } catch { /* noop */ } }}>{done ? <Check size={14} /> : <Terminal size={14} />}</button></div>
-  );
+  return <div className="code-pair"><code className="cmd">{command}</code><CopyButton text={command} label={t("ui.copyCommand")} /></div>;
 }
 
 function LogTab() {
@@ -230,7 +286,7 @@ function LogTab() {
   const [level, setLevel] = useState("");
   const rows = (data ?? []).filter((l) => !level || l.level === level);
   if (loading && !data) return <Skeleton h={300} />;
-  if (error && !data) return <div className="banner err" role="alert">{error}</div>;
+  if (error) return <div className="banner err" role="alert">{error}<Button size="sm" variant="ghost" onClick={reload}>{t("ui.tryAgain")}</Button></div>;
   return (
     <div>
       <div className="row gap-8" style={{ marginBottom: 10 }}>

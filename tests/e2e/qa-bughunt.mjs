@@ -434,5 +434,5 @@ try {
   console.log(`\nTOTAL: ${RESULTS.length} checks, ${RESULTS.filter((r) => r.status === 'ok').length} ok, ${fails.length} failed`);
   if (thrown) console.log('HARNESS ERROR:', thrown?.message ?? thrown);
   await browser.close();
-  process.exit(0);
+  process.exit(fails.length > 0 || thrown ? 1 : 0);
 }

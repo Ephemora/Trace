@@ -26,7 +26,11 @@ TOKEN = os.environ.get("EPHEMORA_API_TOKEN", "")
 
 def req(method, path, body=None, raw=False, timeout=30, headers=None):
     data = json.dumps(body).encode() if body is not None else None
-    h = {"Content-Type": "application/json"} if data else {}
+    # Identify the non-browser client explicitly. Production rejects requests
+    # that omit both browser metadata and a recognizable non-browser User-Agent.
+    h = {"User-Agent": "trace/e2e"}
+    if data:
+        h["Content-Type"] = "application/json"
     if TOKEN:
         h["X-Ephemora-Token"] = TOKEN
     if headers:
@@ -44,8 +48,14 @@ def req(method, path, body=None, raw=False, timeout=30, headers=None):
 
 
 def raw_status(path, headers=None):
-    """Status code of a request with exactly the given headers (no implicit token)."""
-    r = urllib.request.Request(BASE + path, method="GET", headers=headers or {})
+    """Status code of a request with explicit headers (no implicit token).
+
+    The explicit client identity keeps the origin gate's negative cases intact:
+    missing/wrong tokens still reach token validation, while a hostile Origin
+    still reaches the cross-origin rejection.
+    """
+    request_headers = {"User-Agent": "trace/e2e", **(headers or {})}
+    r = urllib.request.Request(BASE + path, method="GET", headers=request_headers)
     try:
         with urllib.request.urlopen(r, timeout=15) as resp:
             resp.read()
@@ -69,6 +79,191 @@ def check(name, cond, extra=""):
     else:
         fail.append(name)
         print(f" FAIL {name} {extra}")
+
+
+UNKNOWN_METADATA = {
+    "unknown", "noassertion", "notspecified", "unspecified", "null", "none",
+    "na", "n/a", "notavailable", "notreported",
+}
+
+
+def unknown_metadata(value):
+    """Whether a string is a conservative-unknown sentinel, not a fact."""
+    if not isinstance(value, str):
+        return False
+    normalized = "".join(
+        c for c in value.strip().lower() if not c.isspace() and c not in "_-"
+    )
+    return normalized in UNKNOWN_METADATA
+
+
+def structured_remediation_checks(findings, preferred_id=None):
+    """Read-only checks for the detail contract and its local AI handoff.
+
+    The fresh E2E fixture does not need an external scanner or a fabricated
+    Apple inventory. Positive metadata values, when present in a real database,
+    are checked for faithful handoff; absent values must remain null/empty.
+    """
+    if not findings:
+        print("  note: no open findings; structured detail checks skipped")
+        return
+
+    selected = next(
+        (f for f in findings if f.get("id") == preferred_id),
+        findings[0],
+    )
+    fid = selected.get("id")
+    if not fid:
+        check("structured remediation detail", False, "finding has no id")
+        return
+
+    s, detail = req("GET", f"/findings/{fid}")
+    finding = detail.get("finding") if isinstance(detail, dict) else None
+    check(
+        "structured remediation detail",
+        s == 200 and isinstance(finding, dict) and finding.get("id") == fid,
+        f"http={s}",
+    )
+    if s != 200 or not isinstance(finding, dict):
+        return
+
+    required = [
+        "aliases", "affected_range", "affects_installed_version",
+        "installed_satisfies_fix", "location", "owner", "managed_by",
+        "upgrade_blocked", "remediation_constraint", "usage_signal",
+        "corroborated_by", "published", "score_source", "cvss_vector",
+        "cwes", "component_context",
+    ]
+    missing = [key for key in required if key not in finding]
+    check("structured remediation fields present", not missing, str(missing))
+
+    nullable_strings = [
+        "affected_range", "location", "owner", "managed_by",
+        "remediation_constraint", "usage_signal", "published", "score_source",
+        "cvss_vector",
+    ]
+    check(
+        "structured nullable string types",
+        all(key in finding and (finding[key] is None or isinstance(finding[key], str)) for key in nullable_strings),
+    )
+    nullable_bools = ["affects_installed_version", "installed_satisfies_fix", "upgrade_blocked"]
+    check(
+        "structured nullable boolean types",
+        all(key in finding and (finding[key] is None or isinstance(finding[key], bool)) for key in nullable_bools),
+    )
+    check(
+        "structured list types",
+        all(isinstance(finding.get(key), list) and all(isinstance(v, str) for v in finding[key]) for key in ["aliases", "corroborated_by", "cwes"]),
+    )
+    check(
+        "legacy reachability is an optional nullable string",
+        "reachability" not in finding or finding["reachability"] is None or isinstance(finding["reachability"], str),
+    )
+
+    affects = finding.get("affects_installed_version")
+    satisfies = finding.get("installed_satisfies_fix")
+    flags_valid = (
+        affects is None and satisfies is None
+    ) or (
+        isinstance(affects, bool) and isinstance(satisfies, bool) and affects == (not satisfies)
+    )
+    check("version flags are complementary and nullable", flags_valid, f"affects={affects} satisfies={satisfies}")
+
+    # A list row is not silently enriched with detail-only facts.
+    detail_only = [
+        "affected_range", "affects_installed_version", "installed_satisfies_fix",
+        "location", "owner", "managed_by", "upgrade_blocked",
+        "remediation_constraint", "usage_signal", "published", "score_source",
+        "cvss_vector", "component_context",
+    ]
+    check(
+        "list keeps detail-only values empty",
+        all(selected.get(key) is None for key in detail_only),
+        "list row must not pretend to be a detail response",
+    )
+
+    if selected.get("status") in ("open", "in_progress") and selected.get("fix_state") == "fixed":
+        check(
+            "open finding remains open with fix_state=fixed",
+            finding.get("status") in ("open", "in_progress") and finding.get("fix_state") == "fixed",
+            f"status={finding.get('status')} fix_state={finding.get('fix_state')}",
+        )
+    else:
+        print("  note: selected finding does not exercise open + fix_state=fixed")
+
+    metadata_keys = nullable_strings + ["upgrade_blocked"]
+    check(
+        "unknown metadata is not exposed as a fact",
+        all(not unknown_metadata(finding.get(key)) for key in metadata_keys),
+    )
+
+    ctx = finding.get("component_context")
+    check("component context is object or null", ctx is None or isinstance(ctx, dict))
+    if isinstance(ctx, dict):
+        ctx_required = [
+            "component_id", "component_name", "installed_version",
+            "sibling_open_findings", "consolidated_min_fix", "usage_signal",
+            "reachability",
+        ]
+        check("component context fields present", all(key in ctx for key in ctx_required))
+        check(
+            "component context nullable string types",
+            all(key in ctx and (ctx[key] is None or isinstance(ctx[key], str)) for key in ["installed_version", "consolidated_min_fix", "usage_signal", "reachability"]),
+        )
+        siblings = ctx.get("sibling_open_findings")
+        siblings_valid = isinstance(siblings, list) and all(
+            isinstance(sibling, dict)
+            and sibling.get("id") != fid
+            and sibling.get("status") in ("open", "in_progress")
+            and isinstance(sibling.get("fix_versions"), list)
+            for sibling in siblings
+        )
+        check("component context siblings are open and distinct", siblings_valid)
+        check(
+            "component context usage mirrors detail",
+            ctx.get("usage_signal") == finding.get("usage_signal"),
+            f"nested={ctx.get('usage_signal')} detail={finding.get('usage_signal')}",
+        )
+        check(
+            "component context unknown signals stay null",
+            all(not unknown_metadata(ctx.get(key)) for key in ["usage_signal", "reachability", "consolidated_min_fix"]),
+        )
+
+    s, pack_body = req("GET", f"/findings/{fid}/aipack")
+    pack = pack_body.get("pack") if isinstance(pack_body, dict) else None
+    check("AI pack is a local readable handoff", s == 200 and isinstance(pack, str) and bool(pack), f"http={s}")
+    if not isinstance(pack, str):
+        return
+    pack_required = [
+        "## Finding", "## Component", "## Vulnerability", "reachability: unknown",
+        "Guardrails:", "do not execute commands",
+    ]
+    check("AI pack contains conservative read-only guardrails", all(part in pack for part in pack_required))
+
+    handoff_ok = True
+    for key in ["affected_range", "location", "owner", "managed_by", "remediation_constraint", "usage_signal", "score_source", "published", "cvss_vector"]:
+        value = finding.get(key)
+        if isinstance(value, str) and value.strip():
+            handoff_ok = handoff_ok and f"- {key}: {value}" in pack
+    if finding.get("aliases"):
+        handoff_ok = handoff_ok and "- aliases:" in pack
+    corroboration = finding.get("corroborated_by")
+    if corroboration:
+        valid_corroboration = isinstance(corroboration, list) and all(isinstance(v, str) for v in corroboration)
+        handoff_ok = handoff_ok and valid_corroboration
+        if valid_corroboration:
+            expected_corroboration = ", ".join(corroboration)
+            handoff_ok = handoff_ok and f"- corroborated_by: {expected_corroboration}" in pack
+    if finding.get("cwes"):
+        handoff_ok = handoff_ok and "- cwes:" in pack
+    if isinstance(affects, bool) and isinstance(satisfies, bool):
+        handoff_ok = handoff_ok and f"- affects_installed_version: {str(affects).lower()}" in pack
+        handoff_ok = handoff_ok and f"- installed_satisfies_fix: {str(satisfies).lower()}" in pack
+    if isinstance(ctx, dict):
+        handoff_ok = handoff_ok and "## Component Context" in pack and "- sibling_open_findings:" in pack
+        if ctx.get("consolidated_min_fix"):
+            handoff_ok = handoff_ok and "- consolidated_min_fix:" in pack
+    check("AI pack preserves recorded structured handoff fields", handoff_ok)
 
 
 print(f"== boot / core ({BASE}) ==")
@@ -171,6 +366,9 @@ if vite:
     check("finding priority patch", s == 200 and isinstance(r, dict) and r.get("priority") == "high")
     s, r = req("POST", f"/findings/{vite['id']}/comment", {"text": "Validated during local beta run."})
     check("finding comment", s == 200)
+
+structured_remediation_checks(fnd, vite["id"] if vite else None)
+
 s, ev = req("GET", "/remediation-events?limit=10")
 check("remediation events", s == 200 and isinstance(ev, list) and len(ev) > 0)
 
@@ -252,7 +450,10 @@ print("== sse ==")
 got = set()
 try:
     sse_url = BASE + "/events" + (f"?token={TOKEN}" if TOKEN else "")
-    r = urllib.request.urlopen(sse_url, timeout=10)
+    sse_request = urllib.request.Request(
+        sse_url, headers={"User-Agent": "trace/e2e"}
+    )
+    r = urllib.request.urlopen(sse_request, timeout=10)
 
     def reader():
         try:

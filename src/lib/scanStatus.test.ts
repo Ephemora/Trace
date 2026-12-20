@@ -115,8 +115,8 @@ describe("runChipTooltip", () => {
     expect(tip).toBeTruthy();
     expect(tip).toContain("trivy · " + translate("engSt.not-installed"));
     expect(tip).not.toContain("grype"); // the ok engine is not claimed as a gap
-    // The hint points at the actionable place (System → Scanners / trace doctor).
-    expect(tip).toContain("trace doctor");
+    // The hint points at the actionable in-app diagnostics surface.
+    expect(tip).toContain("Diagnostics");
   });
 
   it("an ok run whose only non-ok engines are skipped/disabled stays quiet (justified states)", () => {

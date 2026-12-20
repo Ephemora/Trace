@@ -4,7 +4,7 @@ use crate::db::{json_opt, json_vec, new_id, now, to_json, Db};
 use crate::util::bool_col;
 use crate::models::*;
 use anyhow::Result;
-use rusqlite::{params, Connection, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -357,7 +357,13 @@ pub struct FeedQuery {
     /// spellings are accepted.
     #[serde(alias = "affected")]
     pub affected_only: Option<bool>,
+    /// Exclude registry/version-update noise in SQL, before pagination and counts.
+    #[serde(alias = "hide_patches")]
+    pub hide_patch_updates: Option<bool>,
     pub cve_id: Option<String>,
+    /// Restrict feed items and their affected-asset projection to one project.
+    /// The project must have a non-ignored finding correlated to the feed item.
+    pub project_id: Option<String>,
     pub page: Option<i64>,
     pub per_page: Option<i64>,
     pub sort: Option<String>,
@@ -375,7 +381,8 @@ pub fn source_display_names(id: &str) -> Vec<String> {
         "cisa_kev" => vec!["CISA".into()],
         "epss" => vec!["EPSS".into()],
         "osv" => vec!["OSV".into()],
-        "github_advisories" => vec!["GitHub Advisories".into()],
+        // Canonical writer value plus the legacy display name used by older rows.
+        "github_advisories" => vec!["GitHub Advisories".into(), "GitHub".into()],
         "nvd_keyword" => vec!["Vendor Advisory".into()],
         "exploit_intel" => vec!["CISA VEX".into(), "Exploit Intelligence".into()],
         "patch_updates" => vec!["Patch Updates".into()],
@@ -393,6 +400,9 @@ fn query_where(q: &FeedQuery) -> (String, Vec<crate::db::SqlVal>) {
     if !types.is_empty() {
         w.push(format!("f.event_type IN ({})", vec!["?"; types.len()].join(",")));
         args.extend(types.into_iter().map(crate::db::SqlVal::S));
+    }
+    if q.hide_patch_updates == Some(true) {
+        w.push("f.event_type NOT IN ('patch', 'patch_update')".into());
     }
     let sources = multi(&q.source);
     if !sources.is_empty() {
@@ -435,10 +445,22 @@ fn query_where(q: &FeedQuery) -> (String, Vec<crate::db::SqlVal>) {
     if q.unread == Some(true) { w.push("f.read_at IS NULL".into()); }
     if q.affected_only == Some(true) { w.push("(SELECT COUNT(*) FROM findings fd WHERE (fd.cve_id = f.cve_id OR fd.vuln_id = f.cve_id OR fd.vuln_id = f.other_id) AND fd.status != 'ignored') > 0".into()); }
     if let Some(c) = q.cve_id.as_ref() { w.push("(f.cve_id = ? OR f.other_id = ?)".into()); args.push(crate::db::SqlVal::S(c.clone())); args.push(crate::db::SqlVal::S(c.clone())); }
+    if let Some(pid) = q.project_id.as_ref().filter(|p| !p.trim().is_empty()) {
+        // Match the same CVE/other-ID correlation used by items_for_vuln,
+        // but only for findings belonging to the requested project.
+        w.push("EXISTS (SELECT 1 FROM findings fp WHERE fp.project_id = ? AND fp.status != 'ignored' AND (fp.cve_id = f.cve_id OR fp.vuln_id = f.cve_id OR fp.cve_id = f.other_id OR fp.vuln_id = f.other_id))".into());
+        args.push(crate::db::SqlVal::S(pid.clone()));
+    }
     (if w.is_empty() { String::new() } else { format!("WHERE {}", w.join(" AND ")) }, args)
 }
 
 pub fn list_feed(db: &Db, q: &FeedQuery) -> Result<(Vec<FeedItem>, i64)> {
+    let project_id = q.project_id.as_deref().filter(|p| !p.trim().is_empty()).map(str::to_string);
+    if let Some(pid) = project_id.as_deref() {
+        if crate::projects::get_project(db, pid)?.is_none() {
+            return Err(anyhow::anyhow!("project not found: {pid}"));
+        }
+    }
     let c = db.lock();
     let (w, mut args) = query_where(q);
     let total: i64 = {
@@ -455,7 +477,8 @@ pub fn list_feed(db: &Db, q: &FeedQuery) -> Result<(Vec<FeedItem>, i64)> {
     let page = q.page.unwrap_or(1).max(1);
     let sql = format!("SELECT {FEED_COLS} FROM feed_items f {w} {order} LIMIT ? OFFSET ?");
     args.push(crate::db::SqlVal::I(per_page));
-    args.push(crate::db::SqlVal::I((page - 1) * per_page));
+    let offset = (page - 1).checked_mul(per_page).unwrap_or(i64::MAX);
+    args.push(crate::db::SqlVal::I(offset));
     let mut stmt = c.prepare(&sql)?;
     let mut items = stmt.query_map(rusqlite::params_from_iter(args.iter()), feed_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
     for it in &mut items {
@@ -474,20 +497,45 @@ pub fn list_feed(db: &Db, q: &FeedQuery) -> Result<(Vec<FeedItem>, i64)> {
             }
         }
     }
+    if let Some(pid) = project_id.as_deref() {
+        // Payloads are persisted JSON and may contain assets from other
+        // projects. Recompute and overwrite the projection for scoped reads;
+        // never expose the cached cross-project asset list.
+        for it in &mut items {
+            let correlation = it.cve_id.clone().or_else(|| it.other_id.clone());
+            let other_id = it.other_id.clone();
+            let assets = correlation
+                .as_deref()
+                .map(|v| items_for_vuln(&c, v, other_id.as_deref()))
+                .unwrap_or_default();
+            it.affected_assets = assets
+                .into_iter()
+                .filter(|a| a.project_id.as_deref() == Some(pid))
+                .collect();
+            let projected = serde_json::to_value(&it.affected_assets).unwrap_or(Value::Array(Vec::new()));
+            if let Some(payload) = it.payload.as_mut() {
+                if let Some(object) = payload.as_object_mut() {
+                    object.insert("affected_assets".into(), projected);
+                } else {
+                    *payload = serde_json::json!({ "affected_assets": projected });
+                }
+            }
+        }
+    }
     Ok((items, total))
 }
 
 pub fn get_feed_item(db: &Db, id: &str) -> Result<Option<FeedItem>> {
     let c = db.lock();
     let sql = format!("SELECT {FEED_COLS} FROM feed_items f WHERE f.id = ?1");
-    let item = c.query_row(&sql, params![id], feed_from_row).ok();
+    let item = c.query_row(&sql, params![id], feed_from_row).optional()?;
     Ok(item)
 }
 
-pub fn mark_feed_item_read(db: &Db, id: &str) -> Result<()> {
+pub fn mark_feed_item_read(db: &Db, id: &str) -> Result<bool> {
     let c = db.lock();
-    c.execute("UPDATE feed_items SET read_at = COALESCE(read_at, ?2) WHERE id = ?1", params![id, now()])?;
-    Ok(())
+    let updated = c.execute("UPDATE feed_items SET read_at = COALESCE(read_at, ?2) WHERE id = ?1", params![id, now()])?;
+    Ok(updated > 0)
 }
 
 pub fn mark_all_feed_read(db: &Db, filter_cve: Option<&str>) -> Result<usize> {
@@ -500,10 +548,10 @@ pub fn mark_all_feed_read(db: &Db, filter_cve: Option<&str>) -> Result<usize> {
     Ok(n)
 }
 
-pub fn delete_feed_item(db: &Db, id: &str) -> Result<()> {
+pub fn delete_feed_item(db: &Db, id: &str) -> Result<bool> {
     let c = db.lock();
-    c.execute("DELETE FROM feed_items WHERE id = ?1", params![id])?;
-    Ok(())
+    let deleted = c.execute("DELETE FROM feed_items WHERE id = ?1", params![id])?;
+    Ok(deleted > 0)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -579,28 +627,134 @@ pub fn list_notifications(db: &Db, unread_only: bool, limit: i64) -> Result<Vec<
     Ok(rows)
 }
 
-pub fn mark_notification_read(db: &Db, id: i64) -> Result<()> {
+/// Unread notifications strictly newer than a durable high-water mark.
+/// Returned oldest-first so a desktop shell can show each item once and persist
+/// the last successfully handled id without replaying history after restart.
+pub fn list_notifications_after(db: &Db, after_id: i64, limit: i64) -> Result<Vec<Notification>> {
     let c = db.lock();
-    c.execute("UPDATE notifications SET read_at = ?2 WHERE id = ?1 AND read_at IS NULL", params![id, now()])?;
+    const COLS: &str = "id, kind, title, body, link, severity, cve_id, created_at, read_at, project_id, project_name, engine, vuln_id, counts, ok";
+    let rows = c
+        .prepare(&format!("SELECT {COLS} FROM notifications WHERE read_at IS NULL AND id > ?1 ORDER BY id ASC LIMIT ?2"))?
+        .query_map(params![after_id, limit], |r| {
+            Ok(Notification {
+                id: r.get(0)?, kind: r.get(1)?, title: r.get(2)?, body: r.get(3)?, link: r.get(4)?, severity: r.get(5)?,
+                cve_id: r.get(6)?, created_at: r.get(7)?, read_at: r.get(8)?,
+                project_id: r.get(9)?, project_name: r.get(10)?, engine: r.get(11)?, vuln_id: r.get(12)?,
+                counts: json_opt(r.get(13)?), ok: r.get::<_, Option<i64>>(14)?.map(|v| v != 0),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub const NOTIFICATION_HIGH_WATER_SETTING: &str = "native_notification_high_water_mark";
+
+fn notification_from_row(r: &Row) -> rusqlite::Result<Notification> {
+    Ok(Notification {
+        id: r.get(0)?, kind: r.get(1)?, title: r.get(2)?, body: r.get(3)?, link: r.get(4)?, severity: r.get(5)?,
+        cve_id: r.get(6)?, created_at: r.get(7)?, read_at: r.get(8)?,
+        project_id: r.get(9)?, project_name: r.get(10)?, engine: r.get(11)?, vuln_id: r.get(12)?,
+        counts: json_opt(r.get(13)?), ok: r.get::<_, Option<i64>>(14)?.map(|v| v != 0),
+    })
+}
+
+fn read_cursor_tx(tx: &rusqlite::Transaction<'_>) -> Result<Option<i64>> {
+    let raw: Option<String> = tx.query_row(
+        "SELECT value FROM settings WHERE key = ?1",
+        params![NOTIFICATION_HIGH_WATER_SETTING],
+        |r| r.get(0),
+    ).optional()?;
+    let Some(raw) = raw else { return Ok(None) };
+    let value: Value = serde_json::from_str(&raw)?;
+    let id = value.as_i64().or_else(|| value.as_str().and_then(|s| s.parse::<i64>().ok()))
+        .ok_or_else(|| anyhow::anyhow!("invalid notification high-water mark"))?;
+    if id < 0 { return Err(anyhow::anyhow!("invalid notification high-water mark")); }
+    Ok(Some(id))
+}
+
+fn write_cursor_tx(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<()> {
+    if id < 0 { return Err(anyhow::anyhow!("cannot persist a negative notification cursor")); }
+    tx.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![NOTIFICATION_HIGH_WATER_SETTING, id.to_string()],
+    )?;
     Ok(())
 }
 
-pub fn mark_notification_unread(db: &Db, id: i64) -> Result<()> {
+/// Checked durable cursor access for native/front-end integrations. A missing
+/// cursor is zero, never `MAX(id)`, so existing unread history is not absorbed.
+pub fn notification_high_water_mark(db: &Db) -> Result<i64> {
     let c = db.lock();
-    c.execute("UPDATE notifications SET read_at = NULL WHERE id = ?1", params![id])?;
-    Ok(())
+    let raw: Option<String> = c.query_row(
+        "SELECT value FROM settings WHERE key = ?1",
+        params![NOTIFICATION_HIGH_WATER_SETTING],
+        |r| r.get(0),
+    ).optional()?;
+    let Some(raw) = raw else { return Ok(0) };
+    let value: Value = serde_json::from_str(&raw)?;
+    let id = value.as_i64().or_else(|| value.as_str().and_then(|s| s.parse::<i64>().ok()))
+        .ok_or_else(|| anyhow::anyhow!("invalid notification high-water mark"))?;
+    if id < 0 { return Err(anyhow::anyhow!("invalid notification high-water mark")); }
+    Ok(id)
 }
 
-pub fn mark_all_notifications_read(db: &Db) -> Result<()> {
-    let c = db.lock();
-    c.execute("UPDATE notifications SET read_at = ?1 WHERE read_at IS NULL", params![now()])?;
-    Ok(())
+/// Deliver pending notifications oldest-first with a durable, multi-instance-
+/// safe high-water mark. Each item gets its own Immediate transaction; the
+/// callback runs before commit, so a DB or callback error leaves that item and
+/// all later items pending. The callback must not call back into the same DB.
+pub fn dispatch_notifications<F>(db: &Db, max_items: usize, mut show: F) -> Result<usize>
+where
+    F: FnMut(&Notification) -> Result<(), String>,
+{
+    const COLS: &str = "id, kind, title, body, link, severity, cve_id, created_at, read_at, project_id, project_name, engine, vuln_id, counts, ok";
+    let mut shown = 0;
+    for _ in 0..max_items.min(100) {
+        let mut connection = db.lock();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = read_cursor_tx(&tx)?;
+        let cursor = existing.unwrap_or(0);
+        if existing.is_none() { write_cursor_tx(&tx, cursor)?; }
+        let notification = tx.query_row(
+            &format!("SELECT {COLS} FROM notifications WHERE id > ?1 ORDER BY id ASC LIMIT 1"),
+            params![cursor],
+            notification_from_row,
+        ).optional()?;
+        let Some(notification) = notification else {
+            tx.commit()?;
+            break;
+        };
+        if notification.read_at.is_none() {
+            show(&notification).map_err(|e| anyhow::anyhow!("native notification {} failed: {e}", notification.id))?;
+        }
+        write_cursor_tx(&tx, notification.id)?;
+        tx.commit()?;
+        if notification.read_at.is_none() { shown += 1; }
+    }
+    Ok(shown)
 }
 
-pub fn delete_notification(db: &Db, id: i64) -> Result<()> {
+pub fn mark_notification_read(db: &Db, id: i64) -> Result<bool> {
     let c = db.lock();
-    c.execute("DELETE FROM notifications WHERE id = ?1", params![id])?;
-    Ok(())
+    let updated = c.execute("UPDATE notifications SET read_at = COALESCE(read_at, ?2) WHERE id = ?1", params![id, now()])?;
+    Ok(updated > 0)
+}
+
+pub fn mark_notification_unread(db: &Db, id: i64) -> Result<bool> {
+    let c = db.lock();
+    let updated = c.execute("UPDATE notifications SET read_at = NULL WHERE id = ?1", params![id])?;
+    Ok(updated > 0)
+}
+
+pub fn mark_all_notifications_read(db: &Db) -> Result<usize> {
+    let c = db.lock();
+    let updated = c.execute("UPDATE notifications SET read_at = ?1 WHERE read_at IS NULL", params![now()])?;
+    Ok(updated)
+}
+
+pub fn delete_notification(db: &Db, id: i64) -> Result<bool> {
+    let c = db.lock();
+    let deleted = c.execute("DELETE FROM notifications WHERE id = ?1", params![id])?;
+    Ok(deleted > 0)
 }
 
 /// Structured context emitted alongside the legacy notification text. The
@@ -725,6 +879,83 @@ mod tests {
         assert_eq!(n.cve_id.as_deref(), Some("CVE-2026-1"));
         assert_eq!(n.counts.as_ref().unwrap()["findings"], 2);
         assert_eq!(n.ok, Some(false));
+    }
+
+    #[test]
+    fn patch_hiding_is_applied_before_feed_pagination_and_counts() {
+        let (_dir, db) = test_db();
+        ingest_batch(&db, &[
+            item("patch", "CVE-PATCH", Some("high"), None),
+            item("new_cve", "CVE-NEW", Some("high"), None),
+        ], "high").unwrap();
+        let query = FeedQuery { hide_patch_updates: Some(true), page: Some(1), per_page: Some(1), ..Default::default() };
+        let (items, total) = list_feed(&db, &query).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].event_type, "new_cve");
+        let (_, total_second_page) = list_feed(&db, &FeedQuery { page: Some(2), ..query }).unwrap();
+        assert_eq!(total_second_page, 1);
+        let (empty, _) = list_feed(&db, &FeedQuery { page: Some(i64::MAX), per_page: Some(200), ..Default::default() }).unwrap();
+        assert!(empty.is_empty(), "extreme page values must not overflow the offset");
+    }
+
+    #[test]
+    fn notifications_after_uses_a_strict_persistent_cursor() {
+        let (_dir, db) = test_db();
+        let first = push_notification(&db, NotifyKind::Scan, "first", "one", None, None, None).unwrap();
+        let second = push_notification(&db, NotifyKind::Scan, "second", "two", None, None, None).unwrap();
+        let third = push_notification(&db, NotifyKind::Scan, "third", "three", None, None, None).unwrap();
+        mark_notification_read(&db, second).unwrap();
+
+        let visible = list_notifications_after(&db, 0, 10).unwrap();
+        assert_eq!(visible.iter().map(|n| n.id).collect::<Vec<_>>(), vec![first, third]);
+        let newer = list_notifications_after(&db, first, 10).unwrap();
+        assert_eq!(newer.iter().map(|n| n.id).collect::<Vec<_>>(), vec![third]);
+        assert!(list_notifications_after(&db, third, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn dispatch_notifications_preserves_cursor_on_show_failure() {
+        let (_dir, db) = test_db();
+        let first = push_notification(&db, NotifyKind::Scan, "first", "one", None, None, None).unwrap();
+        let second = push_notification(&db, NotifyKind::Scan, "second", "two", None, None, None).unwrap();
+        let mut attempts = Vec::new();
+        let error = dispatch_notifications(&db, 10, |n| {
+            attempts.push(n.id);
+            if n.id == second { Err("simulated OS failure".into()) } else { Ok(()) }
+        }).unwrap_err();
+        assert!(error.to_string().contains("simulated OS failure"));
+        assert_eq!(attempts, vec![first, second]);
+        assert_eq!(notification_high_water_mark(&db).unwrap(), first);
+
+        let mut retried = Vec::new();
+        dispatch_notifications(&db, 10, |n| {
+            retried.push(n.id);
+            Ok(())
+        }).unwrap();
+        assert_eq!(retried, vec![second]);
+        assert_eq!(notification_high_water_mark(&db).unwrap(), second);
+    }
+
+    #[test]
+    fn dispatch_notifications_serializes_two_db_instances() {
+        let (dir, first_db) = test_db();
+        let first = push_notification(&first_db, NotifyKind::Scan, "first", "one", None, None, None).unwrap();
+        let second = push_notification(&first_db, NotifyKind::Scan, "second", "two", None, None, None).unwrap();
+        let second_db = Db::open(&dir.path().join("trace.db")).unwrap();
+        let mut seen = Vec::new();
+        dispatch_notifications(&first_db, 1, |n| { seen.push(n.id); Ok(()) }).unwrap();
+        dispatch_notifications(&second_db, 1, |n| { seen.push(n.id); Ok(()) }).unwrap();
+        assert_eq!(seen, vec![first, second]);
+        assert_eq!(notification_high_water_mark(&second_db).unwrap(), second);
+    }
+
+    #[test]
+    fn malformed_notification_cursor_is_an_error_not_zero() {
+        let (_dir, db) = test_db();
+        db.set_setting(NOTIFICATION_HIGH_WATER_SETTING, &Value::String("not-a-number".into())).unwrap();
+        assert!(notification_high_water_mark(&db).is_err());
+        assert!(dispatch_notifications(&db, 1, |_| Ok(())).is_err());
     }
 
     #[test]
@@ -942,6 +1173,7 @@ mod tests {
             mk("epss", "EPSS", "e1"),
             mk("advisory", "OSV", "o1"),
             mk("advisory", "GitHub Advisories", "g1"),
+            mk("advisory", "GitHub", "g0"), // legacy writer value remains visible
             mk("vendor_advisory", "Vendor Advisory", "v1"),
             mk("exploit", "CISA VEX", "x1"),
             mk("exploit", "Exploit Intelligence", "x2"),
@@ -958,7 +1190,7 @@ mod tests {
         expect("cisa_kev", 1);
         expect("epss", 1);
         expect("osv", 1);
-        expect("github_advisories", 1);
+        expect("github_advisories", 2);
         expect("nvd_keyword", 1);
         expect("exploit_intel", 2); // fans out to both stored names
         expect("patch_updates", 1);
@@ -973,5 +1205,15 @@ mod tests {
             let (_, total) = list_feed(&db, &q).unwrap();
             assert_eq!(total, 2, "comma-separated ids must union their mapped names");
         }
+    }
+
+    #[test]
+    fn missing_feed_and_notification_writes_report_false() {
+        let (_dir, db) = test_db();
+        assert!(!mark_feed_item_read(&db, "missing-feed").unwrap());
+        assert!(!delete_feed_item(&db, "missing-feed").unwrap());
+        assert!(!mark_notification_read(&db, i64::MAX).unwrap());
+        assert!(!mark_notification_unread(&db, i64::MAX).unwrap());
+        assert!(!delete_notification(&db, i64::MAX).unwrap());
     }
 }

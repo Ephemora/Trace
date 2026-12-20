@@ -169,6 +169,22 @@ a:hover { text-decoration-color: var(--red); color: var(--red-ink); }
 .nav-item .nav-count { margin-left: auto; font-family: var(--font-mono); font-size: 11px; color: var(--ink-3); }
 .nav-item .nav-count.alert { color: var(--on-red); background: var(--red); border-radius: 9px; padding: 0 6px; line-height: 16px; font-weight: 500; }
 .nav-item .nav-count.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--red); padding: 0; overflow: hidden; text-indent: 20px; line-height: 7px; }
+.nav-primary-list { display: flex; flex-direction: column; gap: 2px; }
+.nav-primary-row { display: flex; align-items: center; gap: 2px; min-width: 0; }
+.nav-primary-row .nav-item { flex: 1; min-width: 0; }
+.nav-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nav-action { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; flex: none; border: 1px solid transparent; border-radius: var(--radius); color: var(--ink-3); }
+.nav-action:hover, .nav-action.active { color: var(--ink); background: var(--surface); border-color: var(--rule); }
+.nav-action .nav-ic { width: 15px; height: 15px; }
+.nav-advanced { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--rule); }
+.nav-advanced summary { display: flex; align-items: center; gap: 10px; height: 31px; padding: 0 10px; border-radius: var(--radius); color: var(--ink-2); cursor: pointer; list-style: none; font-size: 13px; }
+.nav-advanced summary::-webkit-details-marker { display: none; }
+.nav-advanced summary:hover { background: var(--paper-3); color: var(--ink); }
+.nav-advanced summary .nav-ic { width: 16px; height: 16px; flex: none; }
+.nav-chevron { margin-left: auto; width: 14px; height: 14px; transition: transform .15s var(--ease); }
+.nav-advanced[open] .nav-chevron { transform: rotate(180deg); }
+.nav-advanced-items { padding: 4px 0 0 8px; }
+.nav-advanced-items .nav-item { height: 29px; font-size: 12.5px; }
 .side-foot { padding: 10px 14px 0; border-top: 1px solid var(--rule); margin-top: 8px; }
 .engine-line { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--ink-3); width: 100%; background: none; border: 0; padding: 4px 0; cursor: pointer; text-align: left; }
 .engine-line:hover { color: var(--ink); }
@@ -367,6 +383,9 @@ a:hover { text-decoration-color: var(--red); color: var(--red-ink); }
 .panel-head h3 { margin: 0; font-size: 13px; font-weight: 650; }
 .panel-head .ph-act { margin-left: auto; display: flex; gap: 6px; align-items: center; }
 .paper { background: var(--surface); border: 1px solid var(--rule); border-radius: 4px; }
+/* Wide data tables scroll inside their paper instead of being clipped by
+   legacy inline `overflow: hidden` wrappers. */
+.paper:has(.tbl) { overflow-x: auto !important; }
 .rule { height: 1px; background: var(--rule); border: 0; margin: 0; }
 .dashed { border-top: 1px dashed var(--rule-2); }
 
@@ -387,6 +406,8 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .tbl.compact td { padding: 6px 10px; }
 .tbl.compact th { padding: 6px 10px; }
 .tbl .t-title { font-weight: 550; line-height: 1.35; color: var(--ink); }
+.row-link { color: inherit; text-decoration: none; }
+.row-link:hover { color: var(--red-ink); }
 .tbl .t-sub { font-size: 12px; color: var(--ink-3); margin-top: 1px; line-height: 1.35; }
 
 /* ---------- KPI strip (ledger) ---------- */
@@ -410,7 +431,7 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .stat-strip .s .v small { font-size: 12px; color: var(--ink-muted); font-weight: 500; margin-left: 3px; letter-spacing: 0; }
 
 /* ---------- Feed rows ---------- */
-.feed-row { display: flex; gap: 14px; padding: 13px 14px 13px 12px; border-bottom: 1px solid var(--rule); position: relative; cursor: pointer; background: transparent; }
+.feed-row { display: flex; gap: 14px; padding: 13px 14px 13px 12px; border-bottom: 1px solid var(--rule); position: relative; cursor: pointer; background: transparent; color: inherit; text-decoration: none; }
 .feed-row:hover { background: var(--paper-2); }
 .feed-row.unread { background: color-mix(in srgb, var(--red-wash) 30%, var(--surface)); }
 .feed-row.unread:hover { background: color-mix(in srgb, var(--red-wash) 55%, var(--paper-2)); }
@@ -599,23 +620,39 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .graph-wrap { position: relative; background: var(--surface); border: 1px solid var(--rule); border-radius: 4px; overflow: hidden; }
 .graph-wrap > svg { display: block; width: 100%; height: 560px; cursor: grab; user-select: none; }
 .graph-wrap > svg:active { cursor: grabbing; }
+.graph-wrap.is-fullscreen,
+.graph-wrap:fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  border: 0;
+  border-radius: 0;
+}
+.graph-fullscreen-button { position: absolute; right: 12px; bottom: 10px; z-index: 7; white-space: nowrap; }
+.graph-wrap .graph-legend { max-width: calc(100% - 170px); }
 .graph-legend svg { display: inline-block; width: 10px; height: 10px; flex: none; }
 .graph-legend { position: absolute; left: 12px; bottom: 10px; display: flex; gap: 12px; font-size: 11.5px; color: var(--ink-3); background: color-mix(in srgb, var(--surface) 88%, transparent); padding: 4px 8px; border-radius: 3px; flex-wrap: wrap; max-width: calc(100% - 24px); }
 .graph-legend span { display: inline-flex; align-items: center; gap: 5px; }
 .graph-legend i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
 .graph-tip { position: absolute; pointer-events: none; background: var(--ink); color: var(--paper); padding: 6px 9px; border-radius: 3px; font-size: 12px; max-width: 280px; z-index: 3; line-height: 1.35; box-shadow: var(--shadow-float); }
 
-/* ---------- Graph view (sigma.js) ---------- */
+/* ---------- Graph view (Three.js) ---------- */
+.graph3d-stage { position: absolute; inset: 0; cursor: grab; }
+.graph3d-stage:active { cursor: grabbing; }
+.graph3d-stage > canvas { position: absolute; inset: 0; }
 /* Label layer sits above the WebGL stage, never intercepts the pointer. */
 .graph-wrap .gv-labels { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
 .gv-filters { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .gv-flabel { font-size: 12px; color: var(--ink-3); font-weight: 550; margin-right: 2px; }
 .gv-chip { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px; border: 1px solid var(--rule-2); border-radius: 12px; background: var(--surface); color: var(--ink-3); font-size: 12px; font-weight: 500; cursor: pointer; flex: none; }
-.gv-chip:hover { color: var(--ink); border-color: var(--ink-4); }
+.gv-chip:hover { color: var(--ink); border-color: var(--ink-3); }
 .gv-chip.on { background: var(--ink); border-color: var(--ink); color: var(--paper); }
-.gv-chip .n { font-family: var(--font-mono); font-size: 10px; opacity: 0.75; }
-.gv-chip.sev-critical.on { background: var(--red); border-color: var(--red); color: #fff; }
-.gv-chip.sev-high.on { background: var(--red); border-color: var(--red); color: #fff; }
+.gv-chip .n { font-family: var(--font-mono); font-size: 10px; }
+.gv-chip.sev-critical.on { background: var(--red); border-color: var(--red); color: var(--on-red); }
+.gv-chip.sev-high.on { background: var(--red); border-color: var(--red); color: var(--on-red); }
 .gv-empty { position: absolute; inset: 0; display: grid; place-items: center; background: color-mix(in srgb, var(--surface) 55%, transparent); z-index: 4; }
 .gv-empty .empty { background: var(--surface); border: 1px solid var(--rule); border-radius: 4px; padding: 18px 26px; }
 .gv-panel .gv-hop.on { background: var(--ink); color: var(--paper); }
@@ -669,6 +706,8 @@ code.cmd { font-family: var(--font-mono); font-size: 12px; background: var(--pap
 .wl-split { grid-template-columns: minmax(0, 1fr) minmax(320px, 380px); }
 .wl-row { display: flex; align-items: center; gap: 12px; padding: 12px 15px; border-bottom: 1px solid var(--rule); cursor: pointer; background: none; border-left: 0; border-right: 0; border-top: 0; text-align: left; width: 100%; }
 .wl-row:hover { background: var(--paper-2); }
+.wl-select { display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0; padding: 0; border: 0; background: none; color: inherit; text-align: left; cursor: pointer; }
+.wl-select:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; border-radius: 2px; }
 .wl-row:last-child { border-bottom: 0; }
 .wl-row.on { background: var(--paper-2); box-shadow: inset 3px 0 0 var(--red); }
 
@@ -706,12 +745,19 @@ code.cmd { font-family: var(--font-mono); font-size: 12px; background: var(--pap
 }
 @media (max-width: 860px) {
   .app { grid-template-columns: 64px 1fr; }
-  /* Nur die Text-Spans ausblenden — NICHT .nav-ic: der Icon-Wrapper ist selbst ein
-     <span>; mit ".nav-item span" verschwanden im Rail-Modus alle Icons und die
-     Navigation war eine Spalte leerer Boxen (Schmal-Fenster-Pass). */
-  .nav-item > span:not(.nav-ic) { display: none; }
+  /* Rail mode visually hides labels without display:none: the accessible name
+     remains available to screen readers and the links keep their meaning. */
+  .nav-item > span.nav-text, .nav-advanced summary > span.nav-text {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+  }
   .brand-name, .nav-group, .side-foot .engine-line span, .side-version, .brand .brand-beta { display: none; }
   .nav-item { justify-content: center; padding: 0; }
+  .nav-primary-row { flex-direction: column; gap: 2px; }
+  .nav-primary-row .nav-item { width: 100%; }
+  .nav-advanced summary { justify-content: center; padding: 0; }
+  .nav-advanced-items { padding: 4px 0 0; }
+  .nav-chevron { display: none; }
   .nav-item .nav-count { position: absolute; top: 2px; right: 6px; }
   .brand { margin: 0 auto; }
   .page { padding: 20px 18px 60px; }

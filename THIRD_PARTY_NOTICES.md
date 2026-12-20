@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-EPHEMORA TRACE (the application, CLI and bundled assets) is licensed under the Functional Source License, Version 1.1, ALv2 Future License (see [LICENSE.md](LICENSE.md)). This file lists the third-party components bundled with or compiled into EPHEMORA TRACE and their licenses. It was generated on 2026-12-17.
+TRACE by Ephemora (the application, CLI and bundled assets) is licensed under the Functional Source License, Version 1.1, ALv2 Future License (see [LICENSE.md](LICENSE.md)). This file lists the third-party components bundled with or compiled into TRACE by Ephemora and their licenses. It was generated on 2026-12-17.
 
 This is an inventory of bundled components, not legal advice. Full license texts for Rust crates and npm packages ship with their source distributions (crates.io / npm) and are also present in `~/.cargo/registry/src/` and `node_modules/` after a local build.
 
@@ -46,7 +46,7 @@ The remaining devDependencies (`typescript`, `vite`, `@vitejs/plugin-react`, `@t
 
 ## Rust crates
 
-EPHEMORA TRACE links **529 third-party Rust crates** into the engine, CLI and desktop shell (workspace members `ephemora-core` and `ephemora-trace` are first-party and excluded). The list covers every crate reachable from the workspace in `Cargo.lock` and `cargo metadata` across all supported targets (macOS, Windows, Linux); platform-specific crates are only linked on their respective targets (`sqlite-wasm-rs` and `rsqlite-vfs` are only built for wasm32 targets and are not linked on desktop platforms).
+TRACE by Ephemora links **529 third-party Rust crates** into the engine, CLI and desktop shell (workspace members `ephemora-core` and `ephemora-trace` are first-party and excluded). The list covers every crate reachable from the workspace in `Cargo.lock` and `cargo metadata` across all supported targets (macOS, Windows, Linux); platform-specific crates are only linked on their respective targets (`sqlite-wasm-rs` and `rsqlite-vfs` are only built for wasm32 targets and are not linked on desktop platforms).
 
 ### License summary
 
@@ -88,9 +88,9 @@ EPHEMORA TRACE links **529 third-party Rust crates** into the engine, CLI and de
 
 ### Notes on specific licenses
 
-- **MIT / Apache-2.0 dual licensing:** most crates offer a choice (`MIT OR Apache-2.0`, `Apache-2.0 OR MIT`, `MIT/Apache-2.0`, etc.). EPHEMORA TRACE uses them under either of the offered permissive licenses.
-- **MPL-2.0 (5 crates):** `cssparser`, `cssparser-macros`, `dtoa-short`, `option-ext`, `selectors`. These are unmodified file-level weak copyleft dependencies (transitively via Tauri/GTK/WebKit bindings); their source is available from crates.io. No source files of EPHEMORA TRACE are derived from them.
-- **Alternative copyleft options:** `r-efi` (two versions) is offered as `MIT OR Apache-2.0 OR LGPL-2.1-or-later`; EPHEMORA TRACE uses it under MIT or Apache-2.0, not LGPL. No crate in the dependency tree is GPL/AGPL-only or otherwise copyleft-only.
+- **MIT / Apache-2.0 dual licensing:** most crates offer a choice (`MIT OR Apache-2.0`, `Apache-2.0 OR MIT`, `MIT/Apache-2.0`, etc.). TRACE by Ephemora uses them under either of the offered permissive licenses.
+- **MPL-2.0 (5 crates):** `cssparser`, `cssparser-macros`, `dtoa-short`, `option-ext`, `selectors`. These are unmodified file-level weak copyleft dependencies (transitively via Tauri/GTK/WebKit bindings); their source is available from crates.io. No source files of TRACE by Ephemora are derived from them.
+- **Alternative copyleft options:** `r-efi` (two versions) is offered as `MIT OR Apache-2.0 OR LGPL-2.1-or-later`; TRACE by Ephemora uses it under MIT or Apache-2.0, not LGPL. No crate in the dependency tree is GPL/AGPL-only or otherwise copyleft-only.
 - **Other licenses:** `webpki-roots` is `CDLA-Permissive-2.0` (permissive data license); `ryu` is `Apache-2.0 OR BSL-1.0`; `dunce` is `CC0-1.0 OR MIT-0 OR Apache-2.0`; `Unicode-3.0` covers Unicode data tables; `Zlib`, `BSD-3-Clause`, `ISC`, `0BSD` and `Unlicense` appear in permissive expressions.
 - **SQLite:** `rusqlite` (`bundled` feature) compiles SQLite through `libsqlite3-sys` (MIT). SQLite itself is in the public domain. The bundled `libsqlite3-sys` 0.39.1 resolves RUSTSEC-2026-0459 (CVE-2026-119375 in the bundled C SQLite, patched in `libsqlite3-sys` 0.39.0 and later).
 

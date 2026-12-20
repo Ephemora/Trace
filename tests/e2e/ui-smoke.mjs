@@ -24,7 +24,7 @@ const base = `${uiRoot}/#`;
 const apiRoot = (process.env.EPHEMORA_API_URL || 'http://127.0.0.1:47820').replace(/\/+$/, '').replace(/\/api$/, '');
 const api = `${apiRoot}/api`;
 const TOKEN = process.env.EPHEMORA_API_TOKEN || '';
-const ah = TOKEN ? { 'X-Ephemora-Token': TOKEN } : {};
+const ah = { 'User-Agent': 'trace/e2e', ...(TOKEN ? { 'X-Ephemora-Token': TOKEN } : {}) };
 const get = async p => (await fetch(api + p, { headers: ah })).json();
 const SHOTS = path.join(process.env.TMPDIR || '/tmp', 'ephemora-e2e-shots');
 fs.mkdirSync(SHOTS, { recursive: true });
@@ -38,12 +38,14 @@ const fid = fnd[0]?.id;
 const feed = await get('/feed?per_page=1');
 const itemId = feed.items?.[0]?.id;
 const cves = await get('/cves/search?q=vite');
-const cid = cves[0]?.id ?? 'CVE-2026-11270';
+const cid = cves[0]?.id ?? null;
+const searchTerm = (proj[0]?.name || fnd[0]?.component_name || cves[0]?.id || '').trim() || null;
 const tasks = await get('/tasks');
 const tid = tasks[0]?.id;
 const routes = [
   ['overview', '/'], ['exposure', '/exposure'], ['feed', '/feed'], ['feed-item', itemId ? `/feed?item=${itemId}` : '/feed'],
-  ['watchlists', '/watchlists'], ['cves-search', '/cves?q=vite'], ['cve-detail', `/cves/${encodeURIComponent(cid)}`],
+  ['watchlists', '/watchlists'], ['cves-search', '/cves?q=vite'],
+  ...(cid ? [['cve-detail', `/cves/${encodeURIComponent(cid)}`]] : []),
   ['assets', '/assets'], ['project', `/assets/${pid}`], ['project-components', `/assets/${pid}?tab=components`],
   ['project-graph', `/assets/${pid}?tab=graph`], ['project-scans', `/assets/${pid}?tab=scans`], ['project-sbom', `/assets/${pid}?tab=sbom`],
   ['findings', '/findings'], ['finding-detail', fid ? `/findings/${fid}` : '/findings'],
@@ -51,6 +53,7 @@ const routes = [
   ['task-detail', tid ? `/remediation/tasks/${tid}` : '/remediation'],
   ['reports', '/reports'], ['system', '/system'], ['settings', '/settings'],
 ];
+if (!cid) console.log('cve-detail: skipped (no CVE search result in fixture)');
 const browser = await chromium.launch();
 const ctx = await browser.newContext({ viewport: { width: 1440, height: 980 }, deviceScaleFactor: 2 });
 if (TOKEN) await ctx.addInitScript(t => { try { sessionStorage.setItem('ephemora.apiToken', t); } catch {} }, TOKEN);
@@ -59,10 +62,19 @@ if (TOKEN) await ctx.addInitScript(t => { try { sessionStorage.setItem('ephemora
 await ctx.addInitScript(() => { try { localStorage.setItem('ephemora.onboarding', 'done'); } catch {} });
 const page = await ctx.newPage();
 const errs = [];
+const apiEvents = [];
+const redactUrl = raw => raw.replace(/([?&][^=]*(?:token|key|secret|auth)[^=]*=)[^&]*/gi, '$1<redacted>');
 page.on('pageerror', e => errs.push('PAGEERROR ' + e.message));
 page.on('console', m => { if (m.type() === 'error') errs.push('CONSOLE ' + m.text()); });
-page.on('response', r => { if (r.status() >= 400 && r.url().includes('/api/')) errs.push(`HTTP ${r.status()} ${r.url()}`); });
+page.on('request', r => { if (r.url().includes('/api/')) apiEvents.push(`REQ ${r.method()} ${redactUrl(r.url())}`); });
+page.on('requestfailed', r => { if (r.url().includes('/api/')) apiEvents.push(`FAILED ${redactUrl(r.url())} ${r.failure()?.errorText ?? ''}`); });
+page.on('response', r => {
+  if (!r.url().includes('/api/')) return;
+  apiEvents.push(`RES ${r.status()} ${redactUrl(r.url())}`);
+  if (r.status() >= 400) errs.push(`HTTP ${r.status()} ${redactUrl(r.url())}`);
+});
 let failures = 0;
+let handoffChecks = 0;
 for (const [name, route] of routes) {
   const before = errs.length;
   await page.goto(base + route, { waitUntil: 'networkidle', timeout: 30000 }).catch(e => { errs.push(`GOTO ${name}: ${e.message}`); });
@@ -76,6 +88,33 @@ for (const [name, route] of routes) {
   if (name === 'overview' || name === 'exposure' || name === 'feed' || name === 'reports' || name === 'system') {
     await page.screenshot({ path: shot(name) });
   }
+}
+
+// Graph fullscreen control: native Fullscreen API or the in-app fallback must
+// both enter and leave the graph's fullscreen state.
+await page.goto(base + `/assets/${pid}?tab=graph`, { waitUntil: 'domcontentloaded' });
+const fullscreenButton = page.locator('.graph-fullscreen-button');
+await fullscreenButton.waitFor({ state: 'visible', timeout: 30000 }).catch(() => {});
+const fullscreenAvailable = await fullscreenButton.count() > 0;
+console.log('graph fullscreen button:', fullscreenAvailable ? 'ok' : 'FAIL');
+if (!fullscreenAvailable) failures++;
+if (fullscreenAvailable) {
+  await fullscreenButton.click();
+  await page.waitForTimeout(500);
+  const fullscreenOn = await page.evaluate(() => {
+    const el = document.querySelector('.graph-wrap');
+    return !!el && (el.classList.contains('is-fullscreen') || document.fullscreenElement === el);
+  });
+  console.log('graph fullscreen on:', fullscreenOn ? 'ok' : 'FAIL');
+  if (!fullscreenOn) failures++;
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(500);
+  const fullscreenOff = await page.evaluate(() => {
+    const el = document.querySelector('.graph-wrap');
+    return !!el && !el.classList.contains('is-fullscreen') && document.fullscreenElement !== el;
+  });
+  console.log('graph fullscreen off:', fullscreenOff ? 'ok' : 'FAIL');
+  if (!fullscreenOff) failures++;
 }
 
 // interactions on overview
@@ -95,12 +134,27 @@ console.log('theme toggle:', a0, '->', a1, '-> dark?', tDark, '->', a3, themeOk 
 if (!themeOk) failures++;
 // global search
 const search = page.locator('input[placeholder*="Search"]').first();
-await search.click(); await search.fill('log4j'); await page.waitForTimeout(800);
-const sug = await page.evaluate(() => document.querySelectorAll('[role="option"], .combo-item, .search-item').length);
-await page.screenshot({ path: shot('search') });
-console.log('global search suggestions:', sug, sug > 0 ? 'ok' : 'FAIL');
-if (!sug) failures++;
-await page.keyboard.press('Escape');
+if (searchTerm) {
+  const searchApiStart = apiEvents.length;
+  await search.click(); await search.fill(searchTerm);
+  await page.waitForFunction(() => {
+    const nodes = [...document.querySelectorAll('#sb-pop [role="option"]')];
+    return nodes.some((node) => {
+      const rect = node.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    });
+  }, null, { timeout: 15000 }).catch(() => {});
+  const sug = await page.evaluate(() => document.querySelectorAll('#sb-pop [role="option"]').length);
+  await page.screenshot({ path: shot('search') });
+  console.log('global search suggestions:', sug, sug > 0 ? 'ok' : 'FAIL');
+  if (!sug) {
+    failures++;
+    console.log('global search API trace:\n' + apiEvents.slice(searchApiStart).join('\n'));
+  }
+  await page.keyboard.press('Escape');
+} else {
+  console.log('global search suggestions: skipped (no searchable fixture data)');
+}
 // notifications popover
 const bell = page.locator('button[aria-label*="otification"], button[title*="otification"]').first();
 if (await bell.count()) { await bell.click(); await page.waitForTimeout(600); const pop = await page.evaluate(() => !!document.querySelector('.popover, .notif-pop, [data-popover]')); console.log('notifications popover:', pop ? 'ok' : 'FAIL'); if (!pop) failures++; await page.keyboard.press('Escape'); }
@@ -113,6 +167,110 @@ else { console.log('feed drawer opens: skipped (no feed items in database)'); }
 await page.goto(base + '/assets', { waitUntil: 'networkidle' }); await page.waitForTimeout(800);
 const addBtn = page.getByRole('button', { name: /Add project|Add asset/i }).first();
 if (await addBtn.count()) { await addBtn.click(); await page.waitForTimeout(700); const modal = await page.evaluate(() => !!document.querySelector('.modal, [role="dialog"]')); console.log('add project modal:', modal ? 'ok' : 'FAIL'); if (!modal) failures++; await page.screenshot({ path: shot('add-project') }); }
-console.log(`\nUI smoke: ${routes.length + 4} checks, failures=${failures}, console errors=${errs.length}`);
+// Structured handoff/metadata regression: use a local, synthetic API response
+// so this check does not need an external scanner, an AI provider or Apple
+// inventory facts. The real finding supplies the surrounding detail shape.
+async function structuredHandoffSmoke() {
+  if (!fid) {
+    console.log('structured handoff: skipped (no finding in database)');
+    return;
+  }
+  const original = await get(`/findings/${fid}`);
+  if (!original?.finding) {
+    handoffChecks++;
+    failures++;
+    console.log('structured handoff detail: FAIL (detail unavailable)');
+    return;
+  }
+  const mockDetail = JSON.parse(JSON.stringify(original));
+  const finding = mockDetail.finding;
+  Object.assign(finding, {
+    status: 'open',
+    fix_state: 'fixed',
+    component_version: '1.0.0',
+    fix_versions: ['1.0.1'],
+    affected_range: '< 1.0.1',
+    affects_installed_version: true,
+    installed_satisfies_fix: false,
+    location: '/opt/example/lib',
+    owner: 'example-owner',
+    managed_by: 'example-manager',
+    upgrade_blocked: true,
+    remediation_constraint: 'example constraint',
+    usage_signal: 'example-usage-signal',
+    aliases: ['GHSA-EXAMPLE'],
+    corroborated_by: ['example-scanner'],
+  });
+  // Nested reachability is the current contract and must win over the
+  // top-level legacy fallback. The second pass below removes the nested value
+  // to verify that the legacy fallback still works for older backends.
+  finding.reachability = 'example-legacy-reachability';
+  finding.component_context = {
+    component_id: finding.component_id,
+    component_name: finding.component_name,
+    installed_version: '1.0.0',
+    sibling_open_findings: [{
+      id: 'sibling-example',
+      vuln_id: 'CVE-EXAMPLE-SIBLING',
+      cve_id: 'CVE-EXAMPLE-SIBLING',
+      severity: 'high',
+      status: 'open',
+      fix_versions: ['1.0.2'],
+    }],
+    consolidated_min_fix: '1.0.2',
+    usage_signal: 'example-usage-signal',
+    reachability: 'example-reachability-signal',
+  };
+
+  const pattern = `**/api/findings/${fid}`;
+  await page.route(pattern, async route => {
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(mockDetail) });
+  });
+  try {
+    await page.goto(base + `/findings/${fid}`, { waitUntil: 'networkidle', timeout: 30000 });
+    await page.waitForTimeout(700);
+    const text = await page.locator('body').innerText();
+    const expected = [
+      '< 1.0.1', '/opt/example/lib', 'example-manager', 'example constraint',
+      'example-usage-signal', '1.0.2', 'CVE-EXAMPLE-SIBLING', 'GHSA-EXAMPLE',
+      'example-scanner',
+    ];
+    const missing = expected.filter(value => !text.includes(value));
+    handoffChecks++;
+    const metadataOk = missing.length === 0;
+    console.log(`structured handoff metadata: ${metadataOk ? 'ok' : 'FAIL'}${missing.length ? ` missing=${missing.join(', ')}` : ''}`);
+    if (!metadataOk) failures++;
+
+    handoffChecks++;
+    const nestedReachabilityOk = text.includes('example-reachability-signal') && !text.includes('example-legacy-reachability');
+    console.log(`structured handoff nested reachability precedence: ${nestedReachabilityOk ? 'ok' : 'FAIL'}`);
+    if (!nestedReachabilityOk) failures++;
+
+    handoffChecks++;
+    const copyVisible = await page.getByRole('button', { name: /Copy for AI/i }).count() > 0;
+    console.log(`structured handoff Copy for AI action: ${copyVisible ? 'ok' : 'FAIL'}`);
+    if (!copyVisible) failures++;
+
+    // Legacy fallback: nested is absent/null, so the documented top-level
+    // value must become visible instead of being discarded.
+    finding.component_context.reachability = null;
+    await page.reload({ waitUntil: 'networkidle', timeout: 30000 });
+    await page.waitForTimeout(700);
+    const legacyText = await page.locator('body').innerText();
+    handoffChecks++;
+    const legacyFallbackOk = legacyText.includes('example-legacy-reachability');
+    console.log(`structured handoff legacy reachability fallback: ${legacyFallbackOk ? 'ok' : 'FAIL'}`);
+    if (!legacyFallbackOk) failures++;
+  } catch (error) {
+    handoffChecks += 4;
+    failures += 4;
+    console.log(`structured handoff: FAIL (${error.message})`);
+  } finally {
+    await page.unroute(pattern);
+  }
+}
+await structuredHandoffSmoke();
+
+console.log(`\nUI smoke: ${routes.length + 4 + handoffChecks} checks, failures=${failures}, console errors=${errs.length}`);
 await browser.close();
 process.exit(failures ? 1 : 0);

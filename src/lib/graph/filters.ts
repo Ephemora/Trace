@@ -111,17 +111,24 @@ export function parseFilters(q: Record<string, string>): GraphFilterState {
   };
 }
 
-/** Serialize to minimal query keys (absent = default, keeps URLs clean). */
+/**
+ * Serialize every graph key, using `undefined` for defaults.
+ *
+ * `useQueryState` merges patches with the current URL. Minimal serializers used
+ * to leave stale values behind (for example `gv=all` after switching back to
+ * "Affected only"). Explicit removals keep the URL and the parsed state equal
+ * while unrelated keys such as the project `tab` remain untouched.
+ */
 export function filtersToQuery(f: GraphFilterState): Record<string, string | undefined> {
-  const out: Record<string, string | undefined> = {};
-  if (f.view === "all") out.gv = "all";
-  if (f.severities.length) out.gsev = f.severities.join(",");
-  if (f.kev) out.gkev = "1";
-  if (f.fix) out.gfix = "1";
-  if (f.outdated) out.gout = "1";
-  if (f.dep !== "all") out.gdep = f.dep;
-  if (f.ecos.length) out.geco = f.ecos.join(",");
-  return out;
+  return {
+    gv: f.view === "all" ? "all" : undefined,
+    gsev: f.severities.length ? f.severities.join(",") : undefined,
+    gkev: f.kev ? "1" : undefined,
+    gfix: f.fix ? "1" : undefined,
+    gout: f.outdated ? "1" : undefined,
+    gdep: f.dep !== "all" ? f.dep : undefined,
+    geco: f.ecos.length ? f.ecos.join(",") : undefined,
+  };
 }
 
 export function filtersEqual(a: GraphFilterState, b: GraphFilterState): boolean {

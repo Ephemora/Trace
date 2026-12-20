@@ -1,7 +1,7 @@
 /**
- * Theme-resolved graph colors. Sigma renders via WebGL and cannot read CSS
- * variables, so every color is resolved from the document's computed style
- * once per mount / theme change and passed around as concrete strings.
+ * Theme-resolved graph colors. The WebGL renderer cannot read CSS variables,
+ * so every color is resolved from the document's computed style once per mount
+ * / theme change and passed around as concrete strings.
  */
 
 export interface GraphColors {
@@ -42,7 +42,7 @@ export function resolveGraphColors(): GraphColors {
   };
 }
 
-/** "#rrggbb" → "rgba(r, g, b, a)" (sigma edges need concrete alpha colors). */
+/** "#rrggbb" → "rgba(r, g, b, a)" for translucent graph edges. */
 export function withAlpha(hex: string, alpha: number): string {
   const m = /^#([0-9a-f]{6})$/i.exec(hex.trim());
   if (!m) return hex;

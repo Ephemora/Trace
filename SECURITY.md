@@ -1,18 +1,16 @@
 # Security Policy
 
-EPHEMORA TRACE is a security tool, so we appreciate responsible disclosure and ask that you give us a chance to fix issues before they become public.
+TRACE by Ephemora is a security tool, so we appreciate responsible disclosure and ask that you give us a chance to fix issues before they become public.
 
 ## Reporting a vulnerability
 
 **Do not report security vulnerabilities in public GitHub issues, discussions or pull requests.** Public reports can expose users before a fix is available.
 
-Report vulnerabilities privately through GitHub's **Private Vulnerability Reporting**:
+Report vulnerabilities privately to the maintainer. **The private reporting channel is to be confirmed for the private start**; do not use public GitHub issues, discussions or pull requests as an alternative.
 
-1. Open the repository's **Security** tab on GitHub (`https://github.com/Ephemora/trace/security`).
-2. Choose **Report a vulnerability**.
-3. Include the affected version, reproduction steps, impact and any relevant logs — without real user data, API keys or database files.
+Include the affected version, reproduction steps, impact and any relevant logs — without real user data, API keys or database files.
 
-> **Maintainers:** Private Vulnerability Reporting must be enabled once in the repository settings (**Settings → Security → Private vulnerability reporting**); until then GitHub will not offer the private report form.
+> **Maintainers:** confirm the private reporting channel before publishing it. If GitHub Private Vulnerability Reporting is selected, enable it once in the repository settings (**Settings → Security → Private vulnerability reporting**); until then GitHub will not offer the private report form.
 
 ## Disclosure window
 
@@ -24,4 +22,4 @@ The threat model, network egress, local data storage and safety boundaries are d
 
 Only test against your own installation and data. Do not access other users' systems or data, and do not run denial-of-service or resource-exhaustion tests against public infrastructure.
 
-Supported versions: security fixes target the latest release (`0.1.x`).
+Supported versions: security fixes target the current beta/prerelease line (`0.1.1-beta.1`); no stable release is implied.

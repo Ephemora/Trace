@@ -57,6 +57,9 @@ pub fn http_client() -> Result<reqwest::Client> {
         .user_agent(format!("EphemoraTrace/{} (+local-first vulnerability intelligence)", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(60))
         .connect_timeout(Duration::from_secs(15))
+        // Feed/NVD clients carry optional credentials. Never follow a redirect
+        // to another host (or scheme) with those credentials attached.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("build http client")
 }

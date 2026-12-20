@@ -8,6 +8,46 @@ import { navigate } from "../lib/router";
 import type { AssetHit, Cve, Explanation, FeedItem } from "../lib/types";
 import { AssetTag, Button, Chip, CodeLine, CopyButton, EcoChip, KevTag, Score, SeverityBadge, Skeleton } from "./ui";
 
+/** Return a trimmed HTTP(S) URL suitable for a native anchor, or null. */
+export function safeExternalHref(url: string): string | null {
+  const value = url.trim();
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Normal clicks go through openExternal's validation. Native middle-click and
+ * context-menu activation only receive an already validated HTTP(S) href;
+ * unsafe targets stay inert instead of becoming executable link destinations.
+ */
+export function SafeExternalLink({ url, children, className, style }: {
+  url: string;
+  children: React.ReactNode;
+  className?: string;
+  style?: React.CSSProperties;
+}) {
+  const href = safeExternalHref(url);
+  const target = href ?? url.trim();
+  return (
+    <a
+      href={href ?? "#"}
+      target={href ? "_blank" : undefined}
+      rel={href ? "noopener noreferrer" : undefined}
+      className={className}
+      style={style}
+      onClick={(event) => { event.preventDefault(); openExternal(target); }}
+      onAuxClick={(event) => { if (!href) event.preventDefault(); }}
+      onContextMenu={(event) => { if (!href) event.preventDefault(); }}
+    >
+      {children}
+    </a>
+  );
+}
+
 export function CveTitle({ cve, id }: { cve?: Cve | null; id?: string }) {
   if (!cve) return <span className="mono">{id}</span>;
   return <span>{cve.title || cve.summary || cve.id}</span>;
@@ -185,7 +225,7 @@ export function CveSections({ cve, bare }: { cve: Cve; bare?: boolean }) {
               <div style={{ fontSize: 13.5, fontWeight: 550, marginTop: 4 }}>{a.title}</div>
               {a.package_ranges.length ? <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-3)", marginTop: 4 }}>{a.package_ranges.slice(0, 4).join("  ·  ")}</div> : null}
               {a.body ? <p className="prose" style={{ margin: "6px 0 0" }}>{trunc(a.body, 500)}</p> : null}
-              {a.url ? <a href={a.url} onClick={(e) => { e.preventDefault(); openExternal(a.url!); }} style={{ fontSize: 12.5 }}>{t("cd.readAdvisory")} <ExternalLink size={11} style={{ verticalAlign: -1 }} /></a> : null}
+              {a.url ? <SafeExternalLink url={a.url} style={{ fontSize: 12.5 }}>{t("cd.readAdvisory")} <ExternalLink size={11} style={{ verticalAlign: -1 }} /></SafeExternalLink> : null}
             </div>
           ))}
         </div>
@@ -197,7 +237,7 @@ export function CveSections({ cve, bare }: { cve: Cve; bare?: boolean }) {
           <div className="col gap-4">
             {refs.map((r, i) => (
               <div key={i} className="row" style={{ alignItems: "baseline", gap: 8 }}>
-                <a href={r.url} onClick={(e) => { e.preventDefault(); openExternal(r.url); }} style={{ fontSize: 12.5, wordBreak: "break-all" }} className="grow">{r.url}</a>
+                <SafeExternalLink url={r.url} style={{ fontSize: 12.5, wordBreak: "break-all" }} className="grow">{r.url}</SafeExternalLink>
                 {r.tags.filter((t) => !/mailto/i.test(t)).slice(0, 2).map((t) => <Chip key={t} outline>{t}</Chip>)}
               </div>
             ))}
@@ -238,7 +278,7 @@ export function FeedPostBox({ item, sourceUrl }: { item: FeedItem; sourceUrl?: s
       <div className="prose" style={{ whiteSpace: "pre-wrap", color: "var(--ink)", fontSize: 14, lineHeight: 1.55 }}>{item.summary || item.title}</div>
       {link ? (
         <div className="row" style={{ marginTop: 10, gap: 6 }}>
-          <a href={link} onClick={(e) => { e.preventDefault(); openExternal(link); }} style={{ fontSize: 12.5, wordBreak: "break-all" }} className="grow">{link}</a>
+          <SafeExternalLink url={link} style={{ fontSize: 12.5, wordBreak: "break-all" }} className="grow">{link}</SafeExternalLink>
           <Button size="xs" variant="ghost" icon={<ExternalLink />} onClick={() => openExternal(link)}>{t("cd.openOriginal")}</Button>
           <CopyButton text={link} label={t("cd.copyLink")} />
         </div>

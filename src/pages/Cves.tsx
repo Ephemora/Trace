@@ -3,7 +3,7 @@ import { ArrowLeft, ArrowRight, BookOpen, Check, Copy, ExternalLink, Search } fr
 import { api, openExternal } from "../lib/api";
 import { absTime, cls, pct, relativeTime, shortDate, trunc } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import { Link, navigate, useQueryState, useRoute } from "../lib/router";
+import { Link, navigate, returnTo, useQueryState, useRoute, withReturn } from "../lib/router";
 import { useAsync, useStore } from "../lib/store";
 import type { Cve } from "../lib/types";
 import { AssetHitsBox, CveSections, ExplainBox, RiskStrip, Timeline } from "../components/CveDossier";
@@ -47,7 +47,7 @@ export function CvesPage() {
           <div className="muted" style={{ fontSize: 12.5, marginBottom: 8 }}>{t("cves.results", { n: data!.length, s: data!.length === 1 ? "" : "s" })}</div>
           <div className="paper">
             {data!.map((c) => (
-              <button key={c.id} className="row top" style={{ width: "100%", gap: 14, padding: "12px 14px", border: 0, borderBottom: "1px solid var(--rule)", background: "none", textAlign: "left", cursor: "pointer" }} onClick={() => navigate(`/cves/${encodeURIComponent(c.id)}`)}>
+              <button key={c.id} className="row top" style={{ width: "100%", gap: 14, padding: "12px 14px", border: 0, borderBottom: "1px solid var(--rule)", background: "none", textAlign: "left", cursor: "pointer" }} onClick={() => navigate(withReturn(`/cves/${encodeURIComponent(c.id)}`, q))}>
                 <div style={{ width: 86, flex: "none" }} className="row gap-6"><SeverityBadge severity={c.severity} short /></div>
                 <div className="grow">
                   <div className="row gap-8 wrap" style={{ marginBottom: 3 }}>
@@ -61,7 +61,7 @@ export function CvesPage() {
                   <div className="row gap-8 wrap" style={{ marginTop: 6 }}>
                     <Score score={c.cvss31_score} />
                     {c.epss_score != null ? <span className="chip mono outline">EPSS {pct(c.epss_score, 1)}</span> : null}
-                    {c.fix_versions[0] ? <Chip mono tone="green" title={t("cves.fixVersion")}>fix {c.fix_versions.slice(0, 2).join(", ")}</Chip> : null}
+                    {c.fix_versions[0] ? <Chip mono tone="green" title={t("cves.fixVersion")}>{t("cd.fixChip", { v: c.fix_versions.slice(0, 2).join(", ") })}</Chip> : null}
                     <span className="faint" style={{ fontSize: 11.5 }}>{t("cves.published", { date: shortDate(c.published) })}</span>
                   </div>
                 </div>
@@ -77,6 +77,7 @@ export function CvesPage() {
 
 export function CvePage({ id }: { id: string }) {
   const { t } = useI18n();
+  const route = useRoute();
   const { toast } = useStore();
   const [copied, setCopied] = useState(false);
   const { data: cve, loading, error, reload } = useAsync(() => api.cve(id), [id]);
@@ -84,9 +85,9 @@ export function CvePage({ id }: { id: string }) {
   useEffect(() => { document.querySelector(".content")?.scrollTo(0, 0); }, [id]);
 
   if (loading && !cve) return <PageLoading />;
-  if (error && !cve) return (
+  if (error) return (
     <div className="page">
-      <button className="back-link" onClick={() => navigate("/cves")}><ArrowLeft size={13} />{t("nav.vulnerabilities")}</button>
+      <button className="back-link" onClick={() => navigate(returnTo("/cves", route.query))}><ArrowLeft size={13} />{t("nav.vulnerabilities")}</button>
       <div className="paper"><Empty icon={<BookOpen />} title={t("cves.notInStore", { id })} actions={<><Link to="/feed" className="btn sm">{t("cves.syncFeed")}</Link><Button size="sm" variant="ghost" onClick={reload}>{t("ui.tryAgain")}</Button></>}>{t("cves.notInStoreBody")}</Empty></div>
     </div>
   );
@@ -96,7 +97,7 @@ export function CvePage({ id }: { id: string }) {
   return (
     <div className="page">
       <div className="crumbs">
-        <button onClick={() => navigate("/cves")}>{t("nav.vulnerabilities")}</button><span>/</span><span className="mono">{cve.id}</span>
+        <button onClick={() => navigate(returnTo("/cves", route.query))}>{t("nav.vulnerabilities")}</button><span>/</span><span className="mono">{cve.id}</span>
       </div>
       <div className="dossier-head">
         <div className="dossier-id">

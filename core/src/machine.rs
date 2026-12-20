@@ -740,7 +740,6 @@ async fn collect_winget() -> SourceResult {
         ToolOutput::Missing(e) => skipped(SRC, format!("winget not found ({e})")),
         ToolOutput::Failed(e) => skipped(SRC, format!("winget export failed: {e}")),
     };
-    let _ = std::fs::remove_dir_all(&dir);
     result
 }
 

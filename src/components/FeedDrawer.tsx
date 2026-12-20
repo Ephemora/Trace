@@ -1,15 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, ExternalLink, EyeOff, X } from "lucide-react";
 import { api, openExternal } from "../lib/api";
-import { cls, dayStamp, EVENT_LABEL, pct, relativeTime, shortDate } from "../lib/format";
+import { cls, dayStamp, eventLabel, pct, relativeTime, shortDate } from "../lib/format";
 import { Link, navigate } from "../lib/router";
 import { useI18n } from "../lib/i18n";
 import { useAsync, useStore } from "../lib/store";
+import { useDialogFocus } from "../lib/dialogStack";
 import type { Cve, FeedItem } from "../lib/types";
 import { AssetHitsBox, CveSections, ExplainBox, FeedPostBox, FeedTags, FixBox, QuickFix, RiskStrip, Timeline } from "./CveDossier";
-import { Button, Chip, CopyButton, ErrorState, Skeleton } from "./ui";
+import { Button, Chip, ConfirmDialog, CopyButton, ErrorState, Skeleton } from "./ui";
 
-function buildXPost(item: FeedItem, cve: Cve | null): string {
+function buildXPost(item: FeedItem, cve: Cve | null, formatFix: (versions: string) => string): string {
   const sev = (cve?.severity ?? item.severity ?? "unknown").toUpperCase();
   const id = item.cve_id ?? item.other_id ?? "";
   const title = (cve?.title || item.title || "").replace(/\s+/g, " ").trim();
@@ -21,7 +22,7 @@ function buildXPost(item: FeedItem, cve: Cve | null): string {
   if (cve?.kev) bits.push("CISA KEV");
   if (bits.length) lines.push(bits.join(" · "));
   const fixes = (cve?.fix_versions ?? []).filter((v) => v && v !== "*");
-  if (fixes.length) lines.push(`Fix: ${fixes.slice(0, 3).join(", ")}`);
+  if (fixes.length) lines.push(formatFix(fixes.slice(0, 3).join(", ")));
   const link = item.original_link ?? item.source_url;
   if (link) lines.push(link);
   let out = lines.join("\n\n");
@@ -32,73 +33,70 @@ function buildXPost(item: FeedItem, cve: Cve | null): string {
 export function FeedDrawer({ id, onClose }: { id: string; onClose: () => void }) {
   const { toast, bump } = useStore();
   const { t } = useI18n();
-  const { data, loading, error, reload, setData } = useAsync(() => api.feedItem(id), [id]);
+  const { data, loading, error, reload, setData } = useAsync((signal) => api.feedItem(id, signal), [id]);
   const [explain, setExplain] = useState<any>(null);
   const [post, setPost] = useState(false);
   const [markingRead, setMarkingRead] = useState(false);
+  const [confirmRemove, setConfirmRemove] = useState(false);
   const item = data?.item;
+  const dataRef = useRef(data);
+  dataRef.current = data;
+  const readGeneration = useRef(0);
   const drawerRef = useRef<HTMLDivElement>(null);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-
-  // Ravi#1: modal focus management (same pattern as the Modal primitive in ui.tsx):
-  // - on open, remember the trigger (document.activeElement) and move focus INTO the
-  //   dialog (tabIndex={-1} container) instead of dropping it on <body>;
-  // - on unmount, hand focus back to the trigger when it is still on the page.
-  useEffect(() => {
-    const prev = document.activeElement as HTMLElement | null;
-    drawerRef.current?.focus();
-    return () => { if (prev?.isConnected) prev.focus(); };
-  }, []);
+  useDialogFocus(drawerRef, onClose);
 
   useEffect(() => {
-    setExplain(null); setPost(false);
-    if (item && !item.read_at) {
-      setMarkingRead(true);
-      api.feedRead(id).then(() => { setData(data ? { ...data, item: { ...data.item, read_at: new Date().toISOString() } } : data); }).catch(() => {}).finally(() => setMarkingRead(false));
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, data?.item?.read_at]);
-
-  // Ravi#1: Esc keeps closing the drawer; Tab/Shift+Tab cycle inside the dialog so
-  // the 50 tab stops of the covered background are unreachable (Onboarding ~:540 pattern).
-  useEffect(() => {
-    const on = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { e.stopPropagation(); onCloseRef.current(); return; }
-      if (e.key !== "Tab") return;
-      const dlg = drawerRef.current;
-      if (!dlg) return;
-      const els = Array.from(dlg.querySelectorAll<HTMLElement>("a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])"));
-      if (!els.length) return;
-      const first = els[0];
-      const last = els[els.length - 1];
-      const active = document.activeElement as HTMLElement | null;
-      const inside = !!active && dlg.contains(active);
-      if (e.shiftKey && (active === first || !inside)) { e.preventDefault(); last.focus(); }
-      else if (!e.shiftKey && (active === last || !inside)) { e.preventDefault(); first.focus(); }
+    const generation = ++readGeneration.current;
+    const ac = new AbortController();
+    setExplain(null); setPost(false); setConfirmRemove(false); setMarkingRead(false);
+    const current = dataRef.current;
+    if (!current?.item || current.item.read_at || current.item.id !== id) return () => {
+      ac.abort();
+      if (generation === readGeneration.current) readGeneration.current += 1;
     };
-    window.addEventListener("keydown", on, true);
-    return () => window.removeEventListener("keydown", on, true);
-  }, []);
+    const readId = current.item.id;
+    setMarkingRead(true);
+    api.feedRead(readId, ac.signal).then(() => {
+      if (generation !== readGeneration.current) return;
+      const latest = dataRef.current;
+      if (latest?.item.id !== readId) return;
+      setData({ ...latest, item: { ...latest.item, read_at: new Date().toISOString() } });
+      bump();
+    }).catch(() => {}).finally(() => {
+      if (generation === readGeneration.current) setMarkingRead(false);
+    });
+    return () => {
+      ac.abort();
+      if (generation === readGeneration.current) readGeneration.current += 1;
+    };
+    // The item id and read state deliberately delimit one automatic-read generation.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id, data?.item?.id, data?.item?.read_at]);
 
   const cveId = item?.cve_id ?? (item?.other_id && (item.other_id.startsWith("CVE-") || item.other_id.startsWith("GHSA-") || item.other_id.startsWith("PYSEC-") || item.other_id.startsWith("RUSTSEC-") || item.other_id.startsWith("GO-")) ? item.other_id : null);
-  const { data: cve } = useAsync(async () => {
+  const { data: cve } = useAsync(async (signal) => {
     if (!cveId) return null;
-    try { return await api.cve(cveId); } catch { return null; }
+    try { return await api.cve(cveId, signal); } catch { return null; }
   }, [cveId], { tick: true });
-  const { data: ex } = useAsync(async () => {
+  const { data: ex } = useAsync(async (signal) => {
     const v = item?.cve_id ?? cveId;
     if (!v) return null;
-    try { return await api.cveExplain(v); } catch { return null; }
+    try { return await api.cveExplain(v, signal); } catch { return null; }
   }, [item?.cve_id, cveId], { tick: true });
 
-  const postText = useMemo(() => (item ? buildXPost(item, cve ?? null) : ""), [item, cve]);
+  const postText = useMemo(() => (item ? buildXPost(item, cve ?? null, (versions) => t("cd.fixChip", { v: versions })) : ""), [item, cve, t]);
 
   const toggleRead = async () => {
-    if (!item) return;
+    const current = dataRef.current;
+    if (!current?.item || current.item.id !== id) return;
+    const readId = current.item.id;
+    const generation = readGeneration.current;
     try {
-      if (item.read_at) { /* no unread endpoint for feed items */ } else { await api.feedRead(item.id); }
-      setData(data ? { ...data, item: { ...data.item, read_at: item.read_at ? item.read_at : new Date().toISOString() } } : data);
+      if (!current.item.read_at) await api.feedRead(readId);
+      if (generation !== readGeneration.current || dataRef.current?.item.id !== readId) return;
+      const latest = dataRef.current;
+      if (!latest || latest.item.id !== readId) return;
+      setData({ ...latest, item: { ...latest.item, read_at: latest.item.read_at ?? new Date().toISOString() } });
       bump();
     } catch (e: any) { toast(e.message ?? t("fdr.toastFailed"), "error"); }
   };
@@ -109,14 +107,15 @@ export function FeedDrawer({ id, onClose }: { id: string; onClose: () => void })
 
   const headId = item?.cve_id ?? item?.other_id ?? "";
   return (
+    <>
     <div ref={drawerRef} tabIndex={-1} className="drawer" role="dialog" aria-modal="true" aria-label={t("fdr.ariaDialog")} style={{ outline: "none" }}>
       <div className="drawer-head">
-        <Chip mono outline>{EVENT_LABEL[item?.event_type ?? ""] ?? item?.event_type ?? t("fdr.event")}</Chip>
+        <Chip mono outline>{item?.event_type ? eventLabel(item.event_type) : t("fdr.event")}</Chip>
         {headId ? <span className="mono" style={{ fontSize: 12.5, fontWeight: 500 }}>{headId}</span> : null}
         {item ? <span className="muted" style={{ fontSize: 12.5 }}>{item.source} · {dayStamp(item.detected_at)}</span> : null}
         <div className="grow" />
         {item ? (
-          <button className="icon-btn" title={item.read_at ? t("fdr.read") : t("fdr.markRead")} onClick={toggleRead} aria-label={t("fdr.markRead")} disabled={!!item.read_at} style={item.read_at ? { opacity: 0.4, cursor: "default" } : undefined}><Check /></button>
+          <button className="icon-btn" title={item.read_at ? t("fdr.read") : t("fdr.markRead")} onClick={toggleRead} aria-label={item.read_at ? t("fdr.read") : t("fdr.markRead")} disabled={!!item.read_at || markingRead} style={item.read_at ? { opacity: 0.4, cursor: "default" } : undefined}><Check /></button>
         ) : null}
         <button className="icon-btn" title={t("ui.close")} onClick={onClose} aria-label={t("ui.close")}><X /></button>
       </div>
@@ -196,10 +195,20 @@ export function FeedDrawer({ id, onClose }: { id: string; onClose: () => void })
           <Button size="sm" icon={<Copy />} onClick={() => setPost(!post)}>{post ? t("fdr.hidePost") : t("fdr.postReady")}</Button>
           {item.original_link || item.source_url ? <Button size="sm" variant="ghost" icon={<ExternalLink />} onClick={() => openExternal(item.original_link ?? item.source_url!)}>{t("fdr.original")}</Button> : null}
           <div className="grow" />
-          <Button size="sm" variant="ghost" icon={<EyeOff />} onClick={remove} title={t("fdr.dismissTitle")}>{t("fdr.dismiss")}</Button>
+          <Button size="sm" variant="ghost" icon={<EyeOff />} onClick={() => setConfirmRemove(true)} title={t("fdr.dismissTitle")}>{t("fdr.dismiss")}</Button>
         </div>
       ) : null}
     </div>
+      {confirmRemove ? (
+        <ConfirmDialog
+          title={t("fdr.dismiss")}
+          body={t("fdr.dismissTitle")}
+          confirmLabel={t("fdr.dismiss")}
+          onConfirm={() => { setConfirmRemove(false); void remove(); }}
+          onClose={() => setConfirmRemove(false)}
+        />
+      ) : null}
+    </>
   );
 }
 

@@ -9,6 +9,7 @@ use crate::sources::{sync_source, SyncOutcome};
 use crate::util::bool_col;
 use anyhow::Result;
 use chrono::{Duration, Utc};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -49,6 +50,7 @@ pub struct Engine {
     backoff: Arc<Mutex<HashMap<String, i64>>>,
     started_at: String,
     pid: u32,
+    instance_id: String,
     t0: Option<(u64, u64)>,
 }
 
@@ -92,6 +94,7 @@ impl Engine {
             backoff: Arc::new(Mutex::new(HashMap::new())),
             started_at: crate::db::now(),
             pid: std::process::id(),
+            instance_id: crate::db::new_id(),
             t0: cpu_times(),
         })
     }
@@ -99,6 +102,8 @@ impl Engine {
     pub fn emit(&self, event: &str) {
         let _ = self.events.send(event.to_string());
     }
+
+    pub fn instance_id(&self) -> &str { &self.instance_id }
 
     pub async fn begin(&self, key: &str) -> bool {
         let mut m = self.running.lock().await;
@@ -193,6 +198,9 @@ impl Engine {
     /// Run a source sync right now (manual trigger or timer). Returns None when
     /// the source is already running or disabled.
     pub async fn run_source(&self, id: &str, manual: bool) -> Option<SyncOutcome> {
+        if let Err(message) = crate::sources::source_gate(&self.db, id) {
+            return Some(crate::sources::source_gate_outcome(id, message));
+        }
         let key = format!("source:{id}");
         if !self.begin(&key).await {
             return None;
@@ -209,6 +217,9 @@ impl Engine {
     /// called `begin` and is responsible for `end`). Used by the API handler so
     /// a rejected sync can answer 409 instead of a lying `{"started": true}`.
     pub async fn run_source_locked(&self, id: &str) -> Option<SyncOutcome> {
+        if let Err(message) = crate::sources::source_gate(&self.db, id) {
+            return Some(crate::sources::source_gate_outcome(id, message));
+        }
         let since = crate::db::now();
         let outcome = sync_source(&self.db, &self.client, id).await;
         let interval = crate::sources::source_interval_minutes(&self.db, id);
@@ -244,11 +255,13 @@ impl Engine {
     pub async fn run_scan_now(&self, project_id: &str, trigger: &str, emit: Option<Box<dyn Fn(&str) + Send + Sync>>) -> Result<ScanRun> {
         let key = format!("scan:{project_id}");
         if !self.begin(&key).await {
-            self.end(&key).await;
+            // Do not clear the other scan's in-flight flag: this begin was
+            // rejected, so this caller owns no task state.
             return Err(anyhow::anyhow!("A scan for this project is already running"));
         }
         if let Some(f) = &emit { f(&format!("scan-started:{project_id}")); }
-        let res = crate::scan::run_scan(&self.db, project_id, &crate::scan::ScanRequest { trigger: trigger.to_string(), use_network: true }).await;
+        let request = crate::scan::ScanRequest::for_entry_point(&self.db, trigger);
+        let res = crate::scan::run_scan_with_owner_and_start(&self.db, project_id, &request, &self.instance_id, self.pid, &self.started_at).await;
         self.db.timer_finish(&key, Some(if res.is_ok() { "ok" } else { "failed" }), res.as_ref().err().map(|e| e.to_string()).as_deref(), 0);
         self.end(&key).await;
         self.refresh_status();
@@ -280,7 +293,7 @@ impl Engine {
     }
 
     pub async fn tick(&self) {
-        if self.db.setting_bool("service_paused", false) {
+        if crate::sources::service_paused(&self.db).unwrap_or(true) {
             return;
         }
         // Sources
@@ -338,7 +351,10 @@ impl Engine {
             }
         }
         // Hourly: outdated components
-        if self.db.timer_due("outdated", 720).is_some() && self.db.setting_bool("outdated_check_enabled", true) {
+        if self.db.timer_due("outdated", 720).is_some()
+            && self.db.setting_bool_strict("outdated_check_enabled", false)
+            && crate::sources::source_gate(&self.db, "patch_updates").is_ok()
+        {
             if self.begin("outdated").await {
                 let t0 = std::time::Instant::now();
                 let res = crate::scanners::check_latest_versions(&self.db, 60).await;
@@ -369,7 +385,7 @@ impl Engine {
     pub async fn check_now(&self) -> CheckNowResult {
         let t0 = std::time::Instant::now();
         let mut res = CheckNowResult::default();
-        if self.db.setting_bool("service_paused", false) {
+        if crate::sources::service_paused(&self.db).unwrap_or(true) {
             res.paused = true;
             return res;
         }
@@ -428,21 +444,99 @@ impl Engine {
         res
     }
 
+    fn acquire_background_lease(&self) -> Result<Option<BackgroundLease>> {
+        const KEY: &str = "engine_background_lease";
+        self.db.tx(|tx| {
+            let existing: Option<String> = tx.query_row("SELECT value FROM settings WHERE key = ?1", rusqlite::params![KEY], |r| r.get(0)).optional()?;
+            if let Some(raw) = existing {
+                let value: serde_json::Value = serde_json::from_str(&raw).map_err(|_| anyhow::anyhow!("invalid background engine lease"))?;
+                let owner = value.get("owner").and_then(|v| v.as_str());
+                let pid = value.get("pid").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok());
+                let (Some(_owner), Some(pid)) = (owner, pid) else {
+                    return Err(anyhow::anyhow!("invalid background engine lease"));
+                };
+                if pid_alive(pid) { return Ok(None); }
+            }
+            let lease = serde_json::json!({"owner": self.instance_id, "pid": self.pid, "started_at": crate::db::now()});
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![KEY, lease.to_string()],
+            )?;
+            Ok(Some(BackgroundLease { db: self.db.clone(), owner: self.instance_id.clone() }))
+        })
+    }
+
+    /// Fail only runs whose owner is demonstrably gone. A live PID (including
+    /// another Engine in this process) is never touched. A self-PID row is not
+    /// blindly preserved: if its owner is not this Engine and no in-process
+    /// scan registration exists, the PID may have been reused after a restart.
+    /// Legacy/malformed rows without a usable owner are left for inspection.
+    fn cleanup_stale_scans(&self) -> Result<usize> {
+        let rows: Vec<(String, Option<String>, Option<i64>)> = {
+            let c = self.db.lock();
+            let mut statement = c.prepare("SELECT id, owner_id, owner_pid FROM scan_runs WHERE status = 'running'")?;
+            let rows = statement.query_map([], |r| Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+            )))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        let mut cleaned = 0;
+        for (run_id, owner_id, owner_pid) in rows {
+            let stale = match (owner_id.as_deref(), owner_pid) {
+                (Some(owner), Some(pid)) if owner == self.instance_id.as_str() && pid == i64::from(self.pid) => false,
+                (Some(_), Some(pid)) if pid == i64::from(self.pid) => {
+                    // Another live Engine in this process registers its runs.
+                    // An unregistered row with the same PID is stale/PID-reuse
+                    // evidence, not proof of a live owner.
+                    !crate::scanners::scan_is_registered(&run_id)
+                }
+                (Some(_), Some(pid)) if pid > 0 => match u32::try_from(pid) {
+                    Ok(pid) => !pid_alive(pid),
+                    Err(_) => false,
+                },
+                _ => false,
+            };
+            if !stale { continue; }
+            let updated = self.db.tx(|tx| {
+                let updated = tx.execute(
+                    "UPDATE scan_runs SET status = 'failed', error = 'Interrupted by engine restart', finished_at = ?2 WHERE id = ?1 AND status = 'running' AND owner_pid IS ?3 AND owner_id IS ?4",
+                    rusqlite::params![run_id, crate::db::now(), owner_pid, owner_id],
+                )?;
+                if updated > 0 {
+                    tx.execute("DELETE FROM scan_leases WHERE run_id = ?1", rusqlite::params![run_id])?;
+                    tx.execute("DELETE FROM scan_progress WHERE run_id = ?1", rusqlite::params![run_id])?;
+                }
+                Ok(updated)
+            })?;
+            cleaned += updated;
+        }
+        Ok(cleaned)
+    }
+
     /// The background loop. The first sync runs right away.
     pub fn run_loop(self) {
-        // Restore "installed_at" for backfill computation
+        let lease = match self.acquire_background_lease() {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return, // another live engine owns this database
+            Err(e) => {
+                eprintln!("Background engine lease failed: {e:#}");
+                return;
+            }
+        };
+        if let Err(e) = self.cleanup_stale_scans() {
+            eprintln!("Stale scan cleanup failed: {e:#}");
+            return;
+        }
+        // Restore "installed_at" for backfill computation only after the lease
+        // has been acquired; a second engine must not mutate shared state.
         if self.db.get_setting("installed_at").is_none() {
             let _ = self.db.set_setting("installed_at", &serde_json::json!(crate::db::now()));
         }
-        // Any scan left "running" from a previous process is stale.
-        {
-            let c = self.db.lock();
-            let _ = c.execute("UPDATE scan_runs SET status = 'failed', error = 'Interrupted by engine restart', finished_at = ?1 WHERE status = 'running'", rusqlite::params![crate::db::now()]);
-            // …and their live progress rows are gone as well.
-            let _ = c.execute("DELETE FROM scan_progress", []);
-        }
         let eng = self.clone();
         tokio::spawn(async move {
+            let _lease = lease;
             loop {
                 eng.tick().await;
                 eng.refresh_status();
@@ -559,6 +653,106 @@ impl Engine {
     }
 }
 
+struct BackgroundLease { db: Arc<Db>, owner: String }
+
+impl Drop for BackgroundLease {
+    fn drop(&mut self) {
+        const KEY: &str = "engine_background_lease";
+        let c = self.db.lock();
+        let current: Option<String> = c.query_row("SELECT value FROM settings WHERE key = ?1", rusqlite::params![KEY], |r| r.get(0)).optional().ok().flatten();
+        let owned = current.and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|value| value.get("owner").and_then(|v| v.as_str()).map(str::to_string))
+            .map(|owner| owner == self.owner)
+            .unwrap_or(false);
+        if owned { let _ = c.execute("DELETE FROM settings WHERE key = ?1", rusqlite::params![KEY]); }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn csv_field(line: &str, wanted: usize) -> Option<String> {
+    let mut fields = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                field.push('"');
+                chars.next();
+            }
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                fields.push(field);
+                field = String::new();
+            }
+            _ => field.push(ch),
+        }
+    }
+    fields.push(field);
+    fields.get(wanted).cloned()
+}
+
+#[cfg(any(windows, test))]
+fn tasklist_csv_has_pid(output: &str, pid: u32) -> bool {
+    output.lines().any(|line| {
+        // tasklist CSV columns are Image Name, PID, Session Name, ... .
+        csv_field(line, 1).and_then(|value| value.trim().parse::<u32>().ok()) == Some(pid)
+    })
+}
+
+#[cfg(unix)]
+pub(crate) fn pid_alive(pid: u32) -> bool {
+    if pid == 0 { return false; }
+    if pid == std::process::id() { return true; }
+    let output = std::process::Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .stdin(std::process::Stdio::null())
+        .output();
+    match output {
+        Ok(output) if output.status.success() => true,
+        Ok(output) => {
+            // kill(1) uses a failing status for both ESRCH and EPERM. Only a
+            // definite missing-process result is stale; permission/unknown
+            // outcomes remain conservative and are not cleaned.
+            let error = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+            !(error.contains("no such process")
+                || error.contains("not found")
+                || error.contains("illegal process id")
+                || error.contains("invalid process id"))
+        }
+        Err(_) => true, // fail closed: an unknown liveness result is not stale
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn pid_alive(pid: u32) -> bool {
+    if pid == 0 { return false; }
+    if pid == std::process::id() { return true; }
+    let filter = format!("PID eq {pid}");
+    let output = std::process::Command::new("tasklist")
+        .args(["/FI", filter.as_str(), "/FO", "CSV", "/NH"])
+        .stdin(std::process::Stdio::null())
+        .output();
+    match output {
+        Ok(output) if output.status.success() => {
+            tasklist_csv_has_pid(&String::from_utf8_lossy(&output.stdout), pid)
+        }
+        // A missing tasklist or an unreadable response is not proof that the
+        // owner died. Keep the lease/scan rather than deleting a live owner.
+        _ => true,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn pid_alive(_pid: u32) -> bool {
+    // No portable standard-library process-liveness API exists on this
+    // target. Conservatively preserve the owner (fail closed against data
+    // loss); a native integration must provide a real liveness check before
+    // enabling stale cleanup on such a platform.
+    true
+}
+
 fn next_scan(db: &Db) -> Option<(String, String)> {
     let c = db.lock();
     c.query_row("SELECT p.name, s.next_run_at FROM scan_schedules s JOIN projects p ON p.id = s.project_id WHERE s.enabled = 1 AND s.next_run_at IS NOT NULL ORDER BY s.next_run_at LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).ok()
@@ -607,6 +801,7 @@ pub fn list_sources(db: &Db) -> Result<Vec<SourceStatus>> {
                 OR LOWER(f.source) LIKE LOWER(s.name) || '%'
                 OR (s.id = 'nvd' AND LOWER(f.source) = 'nvd')
                 OR (s.id = 'nvd_keyword' AND LOWER(f.source) = 'vendor advisory')
+                OR (s.id = 'github_advisories' AND LOWER(f.source) IN ('github', 'github advisories'))
                 OR (s.id = 'patch_updates' AND LOWER(f.source) = 'patch updates')
                 OR (s.id = 'exploit_intel' AND (LOWER(f.source) LIKE 'exploit%' OR LOWER(f.event_type) IN ('kev_added', 'exploit_intel')))
             ), s.last_result, s.last_result_status, s.last_result_ok, s.last_result_counts, s.last_result_duration_ms, s.last_result_finished_at FROM sources s ORDER BY s.rowid")?
@@ -847,6 +1042,22 @@ mod tests {
         assert_eq!(persisted["unread_feed"], 1);
     }
 
+    #[tokio::test]
+    async fn run_scan_now_paused_git_scan_fails_before_network() {
+        let (_dir, eng) = engine();
+        let p = crate::projects::create_project(&eng.db, &crate::projects::NewProject {
+            name: "paused git".into(),
+            source_type: "git".into(),
+            source_uri: Some("not-a-url".into()),
+            ..Default::default()
+        }).unwrap();
+        eng.db.set_setting("service_paused", &serde_json::json!(true)).unwrap();
+        let err = eng.run_scan_now(&p.id, "cli", None).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Network access is disabled"), "paused entry point must use the network policy: {msg}");
+        assert!(!msg.contains("git clone"), "the Git process must not be reached: {msg}");
+    }
+
     #[test]
     fn begin_end_tracks_active_tasks_once() {
         let (_dir, eng) = engine();
@@ -922,5 +1133,86 @@ mod tests {
         assert!(eng.status().next_scan.is_some(), "real bool true opens the gate");
         eng.db.set_setting("auto_scans", &serde_json::json!(false)).unwrap();
         assert!(eng.status().next_scan.is_none());
+    }
+
+    #[test]
+    fn background_lease_excludes_a_second_engine_and_releases() {
+        let (_dir, first) = engine();
+        let second = Engine::new(first.db.clone()).unwrap();
+        let lease = first.acquire_background_lease().unwrap().expect("first engine must acquire the lease");
+        assert!(second.acquire_background_lease().unwrap().is_none(), "a live second engine must not take over");
+        drop(lease);
+        assert!(second.acquire_background_lease().unwrap().is_some(), "lease must be reusable after release");
+    }
+
+    #[test]
+    fn stale_cleanup_preserves_live_owner_and_scopes_progress_deletion() {
+        let (_dir, eng) = engine();
+        let ts = now();
+        let active_project = new_id();
+        let stale_project = new_id();
+        {
+            let c = eng.db.lock();
+            for project in [&active_project, &stale_project] {
+                c.execute("INSERT INTO projects (id, name, created_at, updated_at) VALUES (?1, 'owner test', ?2, ?2)", params![project, ts]).unwrap();
+            }
+            c.execute(
+                "INSERT INTO scan_runs (id, project_id, status, trigger, started_at, owner_id, owner_pid) VALUES ('active-run', ?1, 'running', 'test', ?2, 'engine-a', ?3)",
+                params![active_project, ts, eng.pid as i64],
+            ).unwrap();
+            c.execute(
+                "INSERT INTO scan_runs (id, project_id, status, trigger, started_at, owner_id, owner_pid) VALUES ('stale-run', ?1, 'running', 'test', ?2, 'dead-engine', ?3)",
+                params![stale_project, ts, i64::from(u32::MAX)],
+            ).unwrap();
+            c.execute("INSERT INTO scan_progress (project_id, run_id, step) VALUES (?1, 'active-run', 'active')", params![active_project]).unwrap();
+            c.execute("INSERT INTO scan_progress (project_id, run_id, step) VALUES (?1, 'stale-run', 'stale')", params![stale_project]).unwrap();
+        }
+        // The other owner is live in this process because its run is
+        // registered; an unregistered self-PID row is handled separately below.
+        let active_registration = crate::scanners::register_scan("active-run");
+        assert_eq!(eng.cleanup_stale_scans().unwrap(), 1);
+        let c = eng.db.lock();
+        let active_status: String = c.query_row("SELECT status FROM scan_runs WHERE id = 'active-run'", [], |r| r.get(0)).unwrap();
+        let stale_status: String = c.query_row("SELECT status FROM scan_runs WHERE id = 'stale-run'", [], |r| r.get(0)).unwrap();
+        assert_eq!(active_status, "running");
+        assert_eq!(stale_status, "failed");
+        assert!(c.query_row("SELECT 1 FROM scan_progress WHERE run_id = 'active-run'", [], |_| Ok(())).optional().unwrap().is_some());
+        assert!(c.query_row("SELECT 1 FROM scan_progress WHERE run_id = 'stale-run'", [], |_| Ok(())).optional().unwrap().is_none());
+        drop(c);
+        drop(active_registration);
+    }
+
+    #[test]
+    fn stale_cleanup_distinguishes_self_pid_reuse_from_a_registered_owner() {
+        let (_dir, eng) = engine();
+        let ts = now();
+        let project = new_id();
+        {
+            let c = eng.db.lock();
+            c.execute("INSERT INTO projects (id, name, created_at, updated_at) VALUES (?1, 'pid reuse', ?2, ?2)", params![project, ts]).unwrap();
+            for (run_id, owner) in [("reused-run", "old-engine"), ("registered-run", "other-engine")] {
+                c.execute(
+                    "INSERT INTO scan_runs (id, project_id, status, trigger, started_at, owner_id, owner_pid) VALUES (?1, ?2, 'running', 'test', ?3, ?4, ?5)",
+                    params![run_id, project, ts, owner, eng.pid as i64],
+                ).unwrap();
+            }
+        }
+        let registration = crate::scanners::register_scan("registered-run");
+        assert_eq!(eng.cleanup_stale_scans().unwrap(), 1, "only the unregistered self-PID row is stale");
+        let c = eng.db.lock();
+        let reused: String = c.query_row("SELECT status FROM scan_runs WHERE id = 'reused-run'", [], |r| r.get(0)).unwrap();
+        let registered: String = c.query_row("SELECT status FROM scan_runs WHERE id = 'registered-run'", [], |r| r.get(0)).unwrap();
+        assert_eq!(reused, "failed");
+        assert_eq!(registered, "running");
+        drop(c);
+        drop(registration);
+    }
+
+    #[test]
+    fn windows_tasklist_parser_requires_an_exact_pid() {
+        assert!(tasklist_csv_has_pid("\"trace.exe\",\"123\",\"Console\",\"1\",\"10,000 K\"", 123));
+        assert!(tasklist_csv_has_pid("\"trace, special.exe\",\"123\",\"Console\",\"1\",\"10,000 K\"", 123));
+        assert!(!tasklist_csv_has_pid("\"trace.exe\",\"1234\",\"Console\",\"1\",\"10,000 K\"", 123));
+        assert!(!tasklist_csv_has_pid("INFO: No tasks are running", 123));
     }
 }

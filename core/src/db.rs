@@ -2,7 +2,7 @@
 //! engine simple and predictable; all work critical for consistency happens
 //! inside SQL transactions.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -113,7 +113,10 @@ CREATE TABLE IF NOT EXISTS components (
   latest_version TEXT,
   latest_check_at TEXT,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  -- Optional generic JSON metadata for a component. NULL means unknown;
+  -- recognized remediation fields are read by findings.rs, never invented.
+  metadata TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_comp_uniq ON components(project_id, COALESCE(purl, ''), name, COALESCE(version, ''));
 CREATE INDEX IF NOT EXISTS idx_comp_project ON components(project_id);
@@ -214,9 +217,23 @@ CREATE TABLE IF NOT EXISTS scan_runs (
   reopened INTEGER NOT NULL DEFAULT 0,
   error TEXT,
   started_at TEXT NOT NULL,
-  finished_at TEXT, duration_ms INTEGER
+  finished_at TEXT, duration_ms INTEGER,
+  owner_id TEXT,
+  owner_pid INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_runs_project ON scan_runs(project_id);
+
+-- One authoritative admission lease per project. The run row remains the audit
+-- record; this table is the cross-process exclusion and fencing mechanism.
+CREATE TABLE IF NOT EXISTS scan_leases (
+  project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+  run_id TEXT NOT NULL UNIQUE REFERENCES scan_runs(id) ON DELETE CASCADE,
+  owner_id TEXT NOT NULL,
+  owner_pid INTEGER NOT NULL,
+  owner_started_at TEXT NOT NULL,
+  heartbeat_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS sboms (
   project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
@@ -389,6 +406,9 @@ pub fn to_json<T: serde::Serialize>(v: &T) -> String {
 
 pub struct Db {
     conn: Mutex<Connection>,
+    /// Canonical location of the opened database, exposed through bootstrap for
+    /// the UI instead of reconstructing a hard-coded path in the frontend.
+    path: PathBuf,
     /// Broadcast hub for SSE engine events ("feed", "status", … and the
     /// scan-progress kind "scan"). `Engine` clones this sender so progress
     /// written during a scan (which only holds `&Db`) reaches the same
@@ -424,77 +444,54 @@ impl Drop for DbGuard<'_> {
     }
 }
 
-/// Forward migrations for databases created by older app versions.
-/// `SCHEMA` only contains `CREATE TABLE IF NOT EXISTS`, so columns added later
-/// need an explicit, idempotent `ALTER TABLE` here. Adding a column with a
-/// `DEFAULT` keeps older app versions working against the upgraded database:
-/// their named-column queries and inserts are unaffected by the extra column.
-fn migrate(c: &Connection) {
-    let has_column = |table: &str, column: &str| -> bool {
-        let mut stmt = match c.prepare(&format!("PRAGMA table_info({table})")) {
-            Ok(s) => s,
-            Err(_) => return false,
-        };
-        stmt.query_map([], |r| r.get::<_, String>(1)).map(|rows| {
-            rows.filter_map(Result::ok).any(|name| name == column)
-        }).unwrap_or(false)
-    };
-    // WP3: per-finding advisory aliases (JSON array of other identifiers the
-    // engines report for the same advisory, e.g. GHSA/CVE/RUSTSEC ids).
-    if !has_column("findings", "aliases") {
-        if let Err(e) = c.execute("ALTER TABLE findings ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]'", []) {
-            // A concurrent process may have added the column between the check
-            // and the ALTER; "duplicate column name" then means the migration
-            // already ran, which is fine.
-            if !e.to_string().contains("duplicate column name") {
-                let _ = c.execute("INSERT INTO engine_log (ts, level, message) VALUES (?1, ?2, ?3)", params![now(), "error", &format!("migration aliases column failed: {e}")]);
-            }
+const SCHEMA_VERSION: i32 = 2;
+const MIGRATION_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  version INTEGER PRIMARY KEY,
+  applied_at TEXT NOT NULL
+);
+"#;
+
+fn has_column(c: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = c.prepare(&format!("PRAGMA table_info({table})"))
+        .with_context(|| format!("cannot inspect table {table}"))?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for name in rows {
+        if name?.eq_ignore_ascii_case(column) { return Ok(true); }
+    }
+    Ok(false)
+}
+
+fn add_column_if_missing(c: &Connection, table: &str, column: &str, definition: &str) -> Result<()> {
+    if has_column(c, table, column)? { return Ok(()); }
+    let sql = format!("ALTER TABLE {table} ADD COLUMN {column} {definition}");
+    match c.execute(&sql, []) {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            // Another opener may have completed the same additive migration.
+            // Accept that case only after verifying the column actually exists.
+            if has_column(c, table, column)? { return Ok(()); }
+            Err(error).with_context(|| format!("migration {table}.{column} failed"))
         }
     }
-    // WP4: per-project scan exclude patterns (JSON array of strings, see
-    // `crate::exclude`). Empty array = scan everything (previous behaviour).
-    if !has_column("projects", "exclude_patterns") {
-        if let Err(e) = c.execute("ALTER TABLE projects ADD COLUMN exclude_patterns TEXT NOT NULL DEFAULT '[]'", []) {
-            if !e.to_string().contains("duplicate column name") {
-                let _ = c.execute("INSERT INTO engine_log (ts, level, message) VALUES (?1, ?2, ?3)", params![now(), "error", &format!("migration projects.exclude_patterns column failed: {e}")]);
-            }
-        }
-    }
-    // P2.17 + Diana#7: ignore governance — optional review/expiry dates and
-    // the structured CycloneDX `justification` on the ignore decision (per
-    // project+vuln). Nullable TEXT, no default: NULL means "not set".
-    // Expiry is stored and surfaced for review only — there is no
-    // auto-un-ignore at expiry (enforcement is explicitly out of scope).
-    for (table, column) in [("ignored_vulns", "review_by"), ("ignored_vulns", "expires_at"), ("ignored_vulns", "justification")] {
-        if !has_column(table, column) {
-            if let Err(e) = c.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"), []) {
-                if !e.to_string().contains("duplicate column name") {
-                    let _ = c.execute("INSERT INTO engine_log (ts, level, message) VALUES (?1, ?2, ?3)", params![now(), "error", &format!("migration ignored_vulns.{column} column failed: {e}")]);
-                }
-            }
-        }
+}
+
+/// Additive forward migrations. Every statement is idempotent; errors are never
+/// swallowed because a partially upgraded database must not be opened.
+fn apply_migrations(c: &Connection) -> Result<()> {
+    add_column_if_missing(c, "findings", "aliases", "TEXT NOT NULL DEFAULT '[]'")?;
+    add_column_if_missing(c, "projects", "exclude_patterns", "TEXT NOT NULL DEFAULT '[]'")?;
+
+    for (table, column) in [
+        ("ignored_vulns", "review_by"),
+        ("ignored_vulns", "expires_at"),
+        ("ignored_vulns", "justification"),
+        ("finding_events", "prev_hash"),
+        ("finding_events", "hash"),
+    ] {
+        add_column_if_missing(c, table, column, "TEXT")?;
     }
 
-    // P1.7: tamper-evident audit chain on finding_events — nullable TEXT
-    // columns for the previous chained row's hash and the row's own hash.
-    // NULL means "outside the chain": the legacy prefix written before P1.7
-    // and engine events written directly by scan.rs. The chain starts at the
-    // first hashed event of a finding (`prev_hash` = `""`); existing rows are
-    // never rewritten (see findings::verify_event_chain).
-    for (table, column) in [("finding_events", "prev_hash"), ("finding_events", "hash")] {
-        if !has_column(table, column) {
-            if let Err(e) = c.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"), []) {
-                if !e.to_string().contains("duplicate column name") {
-                    let _ = c.execute("INSERT INTO engine_log (ts, level, message) VALUES (?1, ?2, ?3)", params![now(), "error", &format!("migration {table}.{column} column failed: {e}")]);
-                }
-            }
-        }
-    }
-
-    // Structured notification and source-sync results. All columns are
-    // nullable: rows written by older builds remain valid and simply have no
-    // structured counterpart yet. `CREATE TABLE IF NOT EXISTS` cannot add these
-    // columns to an existing table, so every one needs this forward migration.
     for (table, column, kind) in [
         ("notifications", "project_id", "TEXT"),
         ("notifications", "project_name", "TEXT"),
@@ -514,53 +511,95 @@ fn migrate(c: &Connection) {
         ("engine_timers", "counts", "TEXT"),
         ("engine_timers", "duration_ms", "INTEGER"),
         ("engine_timers", "finished_at", "TEXT"),
+        ("scan_runs", "owner_id", "TEXT"),
+        ("scan_runs", "owner_pid", "INTEGER"),
     ] {
-        if !has_column(table, column) {
-            if let Err(e) = c.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"), []) {
-                if !e.to_string().contains("duplicate column name") {
-                    let _ = c.execute("INSERT INTO engine_log (ts, level, message) VALUES (?1, ?2, ?3)", params![now(), "error", &format!("migration {table}.{column} column failed: {e}")]);
-                }
-            }
-        }
+        add_column_if_missing(c, table, column, kind)?;
     }
 
-    // S16: license storage on components (TEXT, SPDX expression or license id
-    // as reported by the inventory source; NULL = unknown). The column has been
-    // part of SCHEMA since the first commit, so this migration is defensive
-    // only: it covers a components table created by a build that predates the
-    // column (or a hand-copied database), where CREATE TABLE IF NOT EXISTS
-    // would silently keep the old table shape. No DEFAULT: an absent license
-    // must stay distinguishable from an empty string.
-    if !has_column("components", "license") {
-        if let Err(e) = c.execute("ALTER TABLE components ADD COLUMN license TEXT", []) {
-            if !e.to_string().contains("duplicate column name") {
-                let _ = c.execute("INSERT INTO engine_log (ts, level, message) VALUES (?1, ?2, ?3)", params![now(), "error", &format!("migration components.license column failed: {e}")]);
-            }
-        }
+    add_column_if_missing(c, "components", "license", "TEXT")?;
+    add_column_if_missing(c, "components", "metadata", "TEXT")?;
+    Ok(())
+}
+
+/// Initialize and upgrade the schema in one immediate transaction. The version
+/// is committed only after every schema statement and additive migration works.
+fn migrate(c: &mut Connection) -> Result<()> {
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .context("cannot begin schema migration")?;
+    let version: i32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))
+        .context("cannot read database schema version")?;
+    if version > SCHEMA_VERSION {
+        anyhow::bail!("database schema version {version} is newer than supported version {SCHEMA_VERSION}");
     }
+
+    tx.execute_batch(SCHEMA).context("cannot initialize database schema")?;
+    tx.execute_batch(MIGRATION_SCHEMA).context("cannot initialize migration registry")?;
+    apply_migrations(&tx).context("database migration failed")?;
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+        params![SCHEMA_VERSION, now()],
+    ).context("cannot record database schema version")?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .context("cannot set database schema version")?;
+    tx.commit().context("cannot commit schema migration")?;
+    Ok(())
+}
+
+const SECRET_SETTING_KEYS: &[&str] = &["api_token", "ai_api_key", "nvd_api_key", "github_token"];
+
+fn is_secret_setting_key(key: &str) -> bool {
+    SECRET_SETTING_KEYS.contains(&key)
 }
 
 impl Db {
+    /// Actual database filename, including custom `--db`/`EPHEMORA_DB` paths.
+    pub fn path(&self) -> &Path { &self.path }
+
     pub fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-            restrict_dir_permissions(parent);
+        // Reject SQLite URI filenames before creating any parent directories.
+        crate::paths::validate_database_path(path)?;
+        let dedicated_data_dir = std::env::var_os(crate::paths::DB_ENV).is_none()
+            && path.parent().map(|p| p.to_path_buf() == crate::paths::data_dir()).unwrap_or(false);
+        if dedicated_data_dir {
+            crate::paths::ensure_data_dir()?;
         }
-        let conn = Connection::open(path)?;
-        restrict_file_permissions(path);
+        // A writable DB needs a real, current-user-owned parent without
+        // group/other write permission. Existing custom parent modes are kept.
+        crate::paths::ensure_database_parent(path)?;
+        // SQLite follows symlinks while opening the main DB and its WAL/SHM
+        // sidecars. Reject them before SQLite can touch a link target. Open the
+        // canonical parent path so trusted system aliases do not trip NOFOLLOW.
+        ensure_database_files_not_symlink(path)?;
+        let open_path = crate::paths::canonical_database_path(path)?;
+        ensure_database_files_not_symlink(&open_path)?;
+        let conn = Connection::open_with_flags(
+            &open_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        restrict_file_permissions(&open_path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(15))?;
         let (events, _) = tokio::sync::broadcast::channel(128);
-        let db = Db { conn: Mutex::new(conn), events };
-        db.conn.lock().execute_batch(SCHEMA)?;
-        migrate(&db.conn.lock());
+        let db = Db { conn: Mutex::new(conn), path: path.to_path_buf(), events };
+        {
+            let mut conn = db.conn.lock();
+            migrate(&mut conn)?;
+        }
         // WAL/SHM sidecar files hold the same data as the main database.
-        restrict_file_permissions(&db_sidecar(path, "-wal"));
-        restrict_file_permissions(&db_sidecar(path, "-shm"));
+        restrict_file_permissions(&db_sidecar(&open_path, "-wal"))?;
+        restrict_file_permissions(&db_sidecar(&open_path, "-shm"))?;
         db.backfill_severity()?;
         db.seed()?;
+        // Persist the same derived location used by the cache and CLI. The
+        // read-only MCP opener deliberately does not execute this write path.
+        let data_dir = crate::paths::data_dir().to_string_lossy().to_string();
+        db.set_setting("data_dir", &Value::String(data_dir))?;
         Ok(db)
     }
 
@@ -568,12 +607,33 @@ impl Db {
         let conn = Connection::open_in_memory()?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let (events, _) = tokio::sync::broadcast::channel(128);
-        let db = Db { conn: Mutex::new(conn), events };
-        db.conn.lock().execute_batch(SCHEMA)?;
-        migrate(&db.conn.lock());
+        let db = Db { conn: Mutex::new(conn), path: PathBuf::from(":memory:"), events };
+        {
+            let mut conn = db.conn.lock();
+            migrate(&mut conn)?;
+        }
         db.backfill_severity()?;
         db.seed()?;
         Ok(db)
+    }
+
+    /// Open an existing database without schema migration, seed data, WAL
+    /// changes or permission changes. MCP uses this path so its read-only
+    /// contract also covers initialization.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        crate::paths::validate_database_path(path)?;
+        ensure_database_files_not_symlink(path)?;
+        let open_path = crate::paths::canonical_database_path(path)?;
+        ensure_database_files_not_symlink(&open_path)?;
+        let conn = Connection::open_with_flags(
+            &open_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(15))?;
+        let (events, _) = tokio::sync::broadcast::channel(128);
+        Ok(Db { conn: Mutex::new(conn), path: path.to_path_buf(), events })
     }
 
     /// Idempotent one-shot backfill: records with an unset severity but a known
@@ -658,9 +718,12 @@ impl Db {
             ("patch_updates", "Patch & version updates", "New fix versions for vulnerable components in your projects (registry metadata).", "https://registry.npmjs.org/", 720),
         ];
         for (id, name, desc, url, interval) in defaults {
+            // Package-name/version lookups are metadata egress. They are
+            // opt-in for new installations; public catalogue feeds stay on.
+            let enabled = i64::from(!matches!(id, "osv" | "patch_updates"));
             c.execute(
-                "INSERT OR IGNORE INTO sources (id, name, description, url, interval_minutes) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![id, name, desc, url, interval],
+                "INSERT OR IGNORE INTO sources (id, name, description, url, enabled, interval_minutes) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, name, desc, url, enabled, interval],
             )?;
         }
         let defaults_settings: Vec<(&str, Value)> = vec![
@@ -677,7 +740,7 @@ impl Db {
             ("osv_offline", Value::Bool(false)),
             ("scanner_timeout_seconds", Value::from(900)),
             ("engines", serde_json::json!({"syft": true, "osv": true, "grype": true, "trivy": true})),
-            ("outdated_check_enabled", Value::Bool(true)),
+            ("outdated_check_enabled", Value::Bool(false)),
             ("service_paused", Value::Bool(false)),
         ];
         for (k, v) in defaults_settings {
@@ -686,16 +749,91 @@ impl Db {
         Ok(())
     }
 
-    pub fn get_setting(&self, key: &str) -> Option<Value> {
+    pub(crate) fn get_setting_raw(&self, key: &str) -> Option<String> {
         let c = self.lock();
         c.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get::<_, String>(0))
             .optional()
             .ok()
             .flatten()
-            .and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Option<Value> {
+        if let Some(raw) = self.get_setting_raw(key) {
+            let value: Value = serde_json::from_str(&raw).ok()?;
+            // Legacy/corrupt non-string secrets are unavailable, never usable
+            // credentials and never passed through as a display value.
+            if is_secret_setting_key(key) && !value.is_string() { return None; }
+            return Some(value);
+        }
+        // UI/legacy aliases are derived from the canonical engines object
+        // when no alias row exists (for example after a canonical PATCH).
+        if let Some(engine) = crate::settings::engine_for_setting(key) {
+            return self.get_setting("engines").and_then(|value| value.get(engine).cloned());
+        }
+        None
     }
 
     pub fn set_setting(&self, key: &str, value: &Value) -> Result<()> {
+        if is_secret_setting_key(key) {
+            if value.is_null() {
+                let c = self.lock();
+                c.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+                return Ok(());
+            }
+            if !value.is_string() {
+                return Err(anyhow::anyhow!("secret setting {key} must be a JSON string or null"));
+            }
+        }
+        if key == "data_dir" {
+            let canonical = crate::paths::data_dir().to_string_lossy().to_string();
+            if value.as_str() != Some(canonical.as_str()) {
+                return Err(anyhow::anyhow!("data_dir is derived from EPHEMORA_DATA_DIR and cannot be changed independently of the cache location"));
+            }
+        }
+        // Accept the UI's <engine>_enabled keys without creating a second,
+        // contradictory source of truth. Both representations are written in
+        // one transaction for backwards-compatible settings read-back.
+        if let Some(engine) = crate::settings::engine_for_setting(key) {
+            let enabled = value.as_bool().ok_or_else(|| {
+                anyhow::anyhow!("scanner setting {key} must be a JSON boolean")
+            })?;
+            let mut c = self.lock();
+            let tx = c.transaction()?;
+            let raw: Option<String> = tx
+                .query_row("SELECT value FROM settings WHERE key = 'engines'", [], |r| r.get(0))
+                .optional()?;
+            let mut engines = parse_engines_map(raw)?;
+            engines.insert(engine.to_string(), Value::Bool(enabled));
+            let canonical = Value::Object(engines);
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('engines', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![canonical.to_string()],
+            )?;
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value.to_string()],
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
+
+        if key == "engines" {
+            crate::settings::validate_engines_value(value).map_err(|e| anyhow::anyhow!(e))?;
+            let mut c = self.lock();
+            let tx = c.transaction()?;
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('engines', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![value.to_string()],
+            )?;
+            // A canonical write is newer than every legacy alias. Remove the
+            // aliases atomically so they cannot mask this value on read.
+            for alias in crate::settings::setting_aliases() {
+                tx.execute("DELETE FROM settings WHERE key = ?1", params![alias])?;
+            }
+            tx.commit()?;
+            return Ok(());
+        }
+
         let c = self.lock();
         c.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -818,7 +956,25 @@ impl Db {
         Ok(())
     }
 
+    /// Redact credentials before an error can reach engine_log or a source's
+    /// persisted last_error. The caller can also use this for non-log errors.
+    pub fn redact_sensitive(&self, message: &str) -> String {
+        let mut secrets: Vec<String> = Vec::new();
+        for key in SECRET_SETTING_KEYS {
+            if let Some(value) = self.get_setting(key).and_then(|v| v.as_str().map(str::to_string)) {
+                if !value.is_empty() { secrets.push(value); }
+            }
+        }
+        for key in ["GITHUB_TOKEN", "EPHEMORA_API_TOKEN"] {
+            if let Ok(value) = std::env::var(key) {
+                if !value.is_empty() { secrets.push(value); }
+            }
+        }
+        redact_log_text(message, &secrets)
+    }
+
     pub fn log(&self, level: &str, message: &str) {
+        let message = self.redact_sensitive(message);
         let c = self.lock();
         let _ = c.execute("INSERT INTO engine_log (ts, level, message) VALUES (?1, ?2, ?3)", params![now(), level, message]);
         // keep the log bounded
@@ -930,6 +1086,30 @@ impl Db {
     }
 }
 
+fn redact_log_text(message: &str, secrets: &[String]) -> String {
+    let mut out = message.to_string();
+    for secret in secrets {
+        if !secret.is_empty() { out = out.replace(secret, "***"); }
+    }
+    for (pattern, replacement) in [
+        (r"(?i)(bearer\s+)[^\s]+", "${1}***"),
+        (r"(?i)(token|api_key|apikey|access_token|authorization)=([^&\s]+)", "${1}=***"),
+        (r"(?i)(https?://)[^/\s:@]+:[^/\s@]+@", "${1}***@"),
+    ] {
+        if let Ok(regex) = regex::Regex::new(pattern) {
+            out = regex.replace_all(&out, replacement).into_owned();
+        }
+    }
+    out.replace('\n', " ").replace('\r', " ")
+}
+
+fn parse_engines_map(raw: Option<String>) -> Result<serde_json::Map<String, Value>> {
+    let Some(raw) = raw else { return Ok(serde_json::Map::new()) };
+    let value: Value = serde_json::from_str(&raw)?;
+    crate::settings::validate_engines_value(&value).map_err(|e| anyhow::anyhow!(e))?;
+    Ok(value.as_object().cloned().unwrap_or_default())
+}
+
 /// Path of a SQLite sidecar file ("-wal" / "-shm") for a database path.
 fn db_sidecar(path: &Path, suffix: &str) -> PathBuf {
     let mut s = path.as_os_str().to_os_string();
@@ -937,28 +1117,49 @@ fn db_sidecar(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Restrict a data directory to its owner (0700, Unix only). The database
-/// directory holds the SQLite file (findings, notes and credential settings),
-/// so a umask-derived 0755 must not leak it to other local users.
+fn ensure_not_symlink(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing to use a symbolic link as a SQLite file or sidecar: {}", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn ensure_database_files_not_symlink(path: &Path) -> std::io::Result<()> {
+    ensure_not_symlink(path)?;
+    ensure_not_symlink(&db_sidecar(path, "-wal"))?;
+    ensure_not_symlink(&db_sidecar(path, "-shm"))
+}
+
+/// Restrict an existing database file (and its WAL/SHM sidecars) to the owner
+/// (0600). Missing sidecars are normal before SQLite creates them; symlinks
+/// and all other permission errors are returned instead of being ignored.
 #[cfg(unix)]
-fn restrict_dir_permissions(path: &Path) {
+fn restrict_file_permissions(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    ensure_not_symlink(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_symlink() => {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(_) => return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("SQLite file changed to a symbolic link: {}", path.display()),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn restrict_dir_permissions(_path: &Path) {}
-
-/// Restrict a database file (and its WAL/SHM sidecars) to the owner (0600).
-/// Best effort: exotic filesystems may reject chmod — the app still runs.
-#[cfg(unix)]
-fn restrict_file_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+fn restrict_file_permissions(path: &Path) -> std::io::Result<()> {
+    ensure_not_symlink(path)
 }
-
-#[cfg(not(unix))]
-fn restrict_file_permissions(_path: &Path) {}
 
 pub fn table_exists(c: &Connection, name: &str) -> bool {
     c.query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1", params![name], |r| r.get::<_, i64>(0))
@@ -978,7 +1179,8 @@ pub fn upsert_scan_progress(db: &Db, project_id: &str, run_id: &str, step: &str,
     let c = db.lock();
     let _ = c.execute(
         "INSERT INTO scan_progress (project_id, run_id, step, detail, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(project_id) DO UPDATE SET run_id = excluded.run_id, step = excluded.step, detail = excluded.detail, updated_at = excluded.updated_at",
+         ON CONFLICT(project_id) DO UPDATE SET run_id = excluded.run_id, step = excluded.step, detail = excluded.detail, updated_at = excluded.updated_at
+         WHERE scan_progress.run_id = excluded.run_id OR scan_progress.run_id IS NULL",
         params![project_id, run_id, step, detail, now()],
     );
 }
@@ -987,6 +1189,13 @@ pub fn upsert_scan_progress(db: &Db, project_id: &str, run_id: &str, step: &str,
 pub fn delete_scan_progress(db: &Db, project_id: &str) {
     let c = db.lock();
     let _ = c.execute("DELETE FROM scan_progress WHERE project_id = ?1", params![project_id]);
+}
+
+/// Remove only the progress belonging to one run. A second engine must never
+/// delete another run's live row merely because it shares the project id.
+pub fn delete_scan_progress_for_run(db: &Db, run_id: &str) {
+    let c = db.lock();
+    let _ = c.execute("DELETE FROM scan_progress WHERE run_id = ?1", params![run_id]);
 }
 
 /// Current scan progress for the project detail response; `None` when no scan
@@ -1320,18 +1529,25 @@ mod tests {
             assert_eq!((name.as_str(), version.as_str()), ("path-to-regexp", "0.1.7"));
             let lic: Option<String> = c.query_row("SELECT license FROM components WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
             assert_eq!(lic, None, "legacy row has no license — unknown, not empty");
+            let metadata: Option<String> = c.query_row("SELECT metadata FROM components WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
+            assert_eq!(metadata, None, "legacy row has no generic metadata — unknown, not an empty object");
             // the column is writable immediately
             c.execute("UPDATE components SET license = 'MIT' WHERE id = 'c1'", []).unwrap();
+            c.execute("UPDATE components SET metadata = '{\"owner\":\"root:wheel\"}' WHERE id = 'c1'", []).unwrap();
             let lic: Option<String> = c.query_row("SELECT license FROM components WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
             assert_eq!(lic.as_deref(), Some("MIT"));
+            let metadata: String = c.query_row("SELECT metadata FROM components WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
+            assert!(metadata.contains("root:wheel"));
         }
         // opening the same file again is a no-op (idempotent migration)
         let db2 = Db::open(&path).unwrap();
         let c2 = db2.lock();
         let count: i64 = c2.query_row("SELECT COUNT(*) FROM components", [], |r| r.get(0)).unwrap();
         let lic: String = c2.query_row("SELECT license FROM components WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
+        let metadata: String = c2.query_row("SELECT metadata FROM components WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 1, "migration must not duplicate or lose rows");
         assert_eq!(lic, "MIT", "reopening must not reset migrated data");
+        assert!(metadata.contains("root:wheel"), "reopening must preserve generic metadata");
     }
 
     /// P1.7: a finding_events table from before the hash-chain columns must
@@ -1417,19 +1633,123 @@ mod tests {
         assert_eq!((v.checked, v.broken_at), (1, None), "only the new, chained event is checked");
     }
 
-    /// The database file (and its directory) must be restricted to the owner:
-    /// the store holds findings, notes and credential settings.
+    /// Opening a custom DB must not chmod an arbitrary pre-existing parent;
+    /// only the DB file itself is restricted to the owner.
     #[cfg(unix)]
     #[test]
-    fn db_file_and_dir_permissions_are_owner_only() {
+    fn db_open_preserves_existing_parent_permissions() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = dir.path().join("trace.db");
         let _db = Db::open(&path).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "trace.db must be 0600, got {mode:o}");
         let dmode = std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
-        assert_eq!(dmode, 0o700, "data dir must be 0700, got {dmode:o}");
+        assert_eq!(dmode, 0o755, "an existing custom parent must remain unchanged, got {dmode:o}");
+    }
+
+    #[test]
+    fn read_only_open_does_not_initialize_or_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.db");
+        {
+            let db = Db::open(&path).unwrap();
+            db.set_setting("read_only_marker", &Value::String("present".into())).unwrap();
+        }
+        let db = Db::open_read_only(&path).unwrap();
+        assert_eq!(db.get_setting("read_only_marker").and_then(|v| v.as_str().map(str::to_string)).as_deref(), Some("present"));
+        assert!(db.set_setting("read_only_marker", &Value::String("changed".into())).is_err());
+        let missing = dir.path().join("missing.db");
+        assert!(Db::open_read_only(&missing).is_err());
+        assert!(!missing.exists(), "read-only open must not create a database");
+    }
+
+    #[test]
+    fn engine_log_redacts_secrets_urls_and_multiline_input() {
+        let db = Db::open_in_memory().unwrap();
+        db.set_setting("api_token", &Value::String("super-secret-token".into())).unwrap();
+        db.log("error", "https://user:password@example.com/path token=super-secret-token\nBearer super-secret-token");
+        let c = db.lock();
+        let message: String = c.query_row("SELECT message FROM engine_log ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert!(!message.contains("super-secret-token"), "{message}");
+        assert!(!message.contains("password"), "{message}");
+        assert!(!message.contains('\n') && !message.contains('\r'), "log rows must stay single-line: {message:?}");
+        assert!(message.contains("***"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_and_sidecar_symlinks_are_rejected_before_permissions_are_changed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.db");
+        {
+            let db = Db::open(&target).unwrap();
+            drop(db);
+        }
+        let link = dir.path().join("link.db");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(Db::open(&link).is_err(), "a symlinked main DB must not be opened");
+
+        let safe = dir.path().join("safe.db");
+        {
+            let db = Db::open(&safe).unwrap();
+            drop(db);
+        }
+        let outside = dir.path().join("outside-wal");
+        std::fs::write(&outside, b"do not chmod or follow").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let wal = db_sidecar(&safe, "-wal");
+        let _ = std::fs::remove_file(&wal);
+        std::os::unix::fs::symlink(&outside, &wal).unwrap();
+        assert!(Db::open(&safe).is_err(), "a symlinked WAL sidecar must be rejected");
+        assert_eq!(std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777, 0o644);
+        assert_eq!(std::fs::read(&outside).unwrap(), b"do not chmod or follow");
+    }
+
+    #[test]
+    fn sqlite_uri_paths_are_rejected_before_database_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("uri-target.db");
+        let uri = format!("file:{}", target.display());
+        assert!(Db::open(std::path::Path::new(&uri)).is_err());
+        assert!(!target.exists(), "URI rejection must happen before SQLite creates the target");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_parent_symlinks_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let link = dir.path().join("linked-parent");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        let path = link.join("trace.db");
+        assert!(Db::open(&path).is_err());
+        assert!(!outside.path().join("trace.db").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_other_writable_database_parent_is_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let path = dir.path().join("trace.db");
+        let result = Db::open(&path);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err(), "a group/other-writable parent must fail closed");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn data_dir_is_derived_from_the_cache_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("custom.db")).unwrap();
+        let canonical = crate::paths::data_dir().to_string_lossy().to_string();
+        assert_eq!(db.get_setting("data_dir"), Some(Value::String(canonical.clone())));
+        assert!(db.set_setting("data_dir", &Value::String("/some/other/parent".into())).is_err());
+        assert_eq!(db.get_setting("data_dir"), Some(Value::String(canonical)));
     }
 
     /// setting_bool must tolerate the value shapes users can produce through
@@ -1468,6 +1788,32 @@ mod tests {
     /// set_setting accepts unknown keys and arbitrary type changes; readers
     /// (settings_get/list/typed getters) must never crash — even on a raw,
     /// non-JSON value smuggled into the settings table.
+    #[test]
+    fn secret_settings_reject_non_strings_and_null_deletes() {
+        let db = Db::open_in_memory().unwrap();
+        db.set_setting("api_token", &serde_json::json!("secret")).unwrap();
+        assert!(db.set_setting("api_token", &serde_json::json!({"token": "other"})).is_err());
+        assert_eq!(db.get_setting("api_token"), Some(serde_json::json!("secret")));
+        db.set_setting("api_token", &Value::Null).unwrap();
+        assert_eq!(db.get_setting("api_token"), None);
+        let c = db.lock();
+        let rows: i64 = c.query_row("SELECT COUNT(*) FROM settings WHERE key = 'api_token'", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn legacy_non_string_secrets_are_not_returned() {
+        let db = Db::open_in_memory().unwrap();
+        {
+            let c = db.lock();
+            c.execute(
+                "INSERT INTO settings (key, value) VALUES ('api_token', ?1)",
+                params![serde_json::json!({"token": "legacy"}).to_string()],
+            ).unwrap();
+        }
+        assert_eq!(db.get_setting("api_token"), None);
+    }
+
     #[test]
     fn settings_survive_unknown_keys_type_changes_and_corrupt_values() {
         let db = Db::open_in_memory().unwrap();
@@ -1534,6 +1880,42 @@ mod tests {
             c.query_row("SELECT COUNT(*) FROM settings WHERE key IN ('from-db','from-other')", [], |r| r.get(0)).unwrap()
         };
         assert_eq!(c_cnt, 2, "both writes must be durable");
+    }
+
+    #[test]
+    fn schema_version_is_recorded_and_newer_versions_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("versioned.db");
+        let db = Db::open(&path).unwrap();
+        {
+            let c = db.lock();
+            let version: i32 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(version, SCHEMA_VERSION);
+            let registered: i64 = c.query_row("SELECT COUNT(*) FROM schema_migrations WHERE version = ?1", params![SCHEMA_VERSION], |r| r.get(0)).unwrap();
+            assert_eq!(registered, 1);
+        }
+        drop(db);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+        }
+        assert!(Db::open(&path).is_err(), "a newer schema must fail closed instead of being downgraded");
+    }
+
+    #[test]
+    fn schema_initialization_failure_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE VIEW components AS SELECT 1 AS id;").unwrap();
+        }
+        assert!(Db::open(&path).is_err());
+        let conn = Connection::open(&path).unwrap();
+        let cves: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'cves'", [], |r| r.get(0)).unwrap();
+        let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(cves, 0, "schema statements before the failure must roll back");
+        assert_eq!(version, 0, "a failed migration must not advance user_version");
     }
 
     /// Additive structured columns must upgrade a database created by an

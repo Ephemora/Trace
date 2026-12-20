@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { AlertTriangle, Check, ChevronDown, Copy, Flame, Inbox, Loader2, RefreshCw, Skull, Sparkles, X, Zap } from "lucide-react";
 import { cls, absTime, ecosystemLabel, scoreClass, sev, statusLabel, statusTitle } from "../lib/format";
 import { useI18n } from "../lib/i18n";
+import { useDialogFocus } from "../lib/dialogStack";
 import type { FindingStatus, Severity } from "../lib/types";
 
 export function SeverityBadge({ severity }: { severity?: string | null; short?: boolean }) {
@@ -117,41 +118,9 @@ export function ErrorState({ message, onRetry }: { message: string; onRetry?: ()
 
 export function Modal({ title, icon, onClose, children, footer, width }: { title: ReactNode; icon?: ReactNode; onClose: () => void; children: ReactNode; footer?: ReactNode; width?: number }) {
   const { t } = useI18n();
-  // UX-04: the dialog is labelled (aria-labelledby → the h2), traps Tab focus, and
-  // returns focus to the trigger on close. onClose lives in a ref so the (mount-only)
-  // effect does not re-run — and re-focus — on every parent render.
   const titleId = useId();
   const dlgRef = useRef<HTMLDivElement>(null);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-  useEffect(() => {
-    const dlg = dlgRef.current;
-    const prev = document.activeElement as HTMLElement | null;
-    const focusables = () =>
-      Array.from(dlg?.querySelectorAll<HTMLElement>("a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])") ?? []);
-    // Keep an explicit autoFocus target (React already focused it on mount); otherwise
-    // land on the first focusable control (the close button) instead of the page behind.
-    const explicit = focusables().find((el) => el.hasAttribute("autofocus"));
-    if (explicit) explicit.focus();
-    else if (!dlg?.contains(document.activeElement)) (focusables()[0] ?? dlg)?.focus();
-    const on = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { e.stopPropagation(); onCloseRef.current(); return; }
-      if (e.key !== "Tab" || !dlg) return;
-      const els = focusables();
-      if (!els.length) return;
-      const first = els[0];
-      const last = els[els.length - 1];
-      const active = document.activeElement as HTMLElement | null;
-      const inside = !!active && dlg.contains(active);
-      if (e.shiftKey && (active === first || !inside)) { e.preventDefault(); last.focus(); }
-      else if (!e.shiftKey && (active === last || !inside)) { e.preventDefault(); first.focus(); }
-    };
-    window.addEventListener("keydown", on, true);
-    return () => {
-      window.removeEventListener("keydown", on, true);
-      prev?.focus?.();
-    };
-  }, []);
+  useDialogFocus(dlgRef, onClose);
   return (
     <div className="modal-scrim" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div ref={dlgRef} className="modal" role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1} style={width ? { width: `min(${width}px, 100%)` } : undefined}>
@@ -182,8 +151,8 @@ export function ConfirmDialog({ title, body, confirmLabel, cancelLabel, tone = "
       onClose={onClose}
       footer={
         <>
-          <Button variant="ghost" onClick={onClose}>{cancelLabel ?? t("w.cancel")}</Button>
-          <Button variant={tone} className={tone === "danger" ? "solid" : undefined} autoFocus busy={busy} onClick={onConfirm}>{confirmLabel}</Button>
+          <Button variant="ghost" autoFocus onClick={onClose}>{cancelLabel ?? t("w.cancel")}</Button>
+          <Button variant={tone} className={tone === "danger" ? "solid" : undefined} busy={busy} onClick={onConfirm}>{confirmLabel}</Button>
         </>
       }
     >
@@ -192,18 +161,48 @@ export function ConfirmDialog({ title, body, confirmLabel, cancelLabel, tone = "
   );
 }
 
-export function CopyButton({ text, label, onDone }: { text: string; label?: string; onDone?: () => void }) {
+export function CopyButton({ text, label, onDone, onError }: { text: string; label?: string; onDone?: () => void; onError?: (message: string) => void }) {
   const { t } = useI18n();
-  const [done, setDone] = useState(false);
+  const [state, setState] = useState<"idle" | "done" | "error">("idle");
   const copy = async () => {
-    try { await navigator.clipboard.writeText(text); } catch {
-      const ta = document.createElement("textarea"); ta.value = text; document.body.appendChild(ta); ta.select(); try { document.execCommand("copy"); } catch { /* noop */ } ta.remove();
+    let copied = false;
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("Clipboard API unavailable");
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch { /* use the legacy fallback below */ }
+    if (!copied) {
+      const previousFocus = document.activeElement as HTMLElement | null;
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      try {
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand("copy");
+      } catch { copied = false; }
+      finally {
+        ta.remove();
+        previousFocus?.focus();
+      }
     }
-    setDone(true); onDone?.(); window.setTimeout(() => setDone(false), 1600);
+    if (copied) {
+      setState("done");
+      onDone?.();
+      window.setTimeout(() => setState("idle"), 1600);
+    } else {
+      const message = t("ui.copyFailed");
+      setState("error");
+      onError?.(message);
+      window.setTimeout(() => setState("idle"), 2400);
+    }
   };
+  const currentLabel = state === "done" ? t("ui.copied") : state === "error" ? t("ui.copyFailed") : label ?? t("ui.copy");
   return (
-    <button type="button" className="icon-btn" onClick={copy} title={done ? t("ui.copied") : label ?? t("ui.copy")} aria-label={done ? t("ui.copied") : label ?? t("ui.copy")}>
-      {done ? <Check /> : <Copy />}
+    <button type="button" className={cls("icon-btn", state === "error" && "danger")} onClick={copy} title={currentLabel} aria-label={currentLabel}>
+      {state === "done" ? <Check /> : state === "error" ? <AlertTriangle /> : <Copy />}
     </button>
   );
 }
@@ -213,29 +212,11 @@ export function CodeLine({ command }: { command: string }) {
   return <div className="code-pair"><code className="cmd">{command}</code><CopyButton text={command} label={t("ui.copyCommand")} /></div>;
 }
 
-/** Shared WAI-ARIA tablist behaviour: ←/→ (and Home/End) move focus + selection,
- * roving tabindex keeps one tab stop on the active tab. */
-function tablistKeyDown(e: React.KeyboardEvent, count: number, active: number, move: (next: number) => void) {
-  const keys: Record<string, number> = { ArrowRight: 1, ArrowLeft: -1 };
-  if (e.key in keys) {
-    e.preventDefault();
-    move((active + keys[e.key] + count) % count);
-  } else if (e.key === "Home") {
-    e.preventDefault();
-    move(0);
-  } else if (e.key === "End") {
-    e.preventDefault();
-    move(count - 1);
-  }
-}
-
 export function Segmented<T extends string>({ value, onChange, options }: { value: T; onChange: (v: T) => void; options: { value: T; label: ReactNode; count?: number }[] }) {
-  const refs = useRef<(HTMLButtonElement | null)[]>([]);
-  const active = Math.max(0, options.findIndex((o) => o.value === value));
   return (
-    <div className="seg" role="tablist" onKeyDown={(e) => tablistKeyDown(e, options.length, active, (next) => { onChange(options[next].value); refs.current[next]?.focus(); })}>
-      {options.map((o, i) => (
-        <button key={o.value} type="button" ref={(el) => { refs.current[i] = el; }} role="tab" aria-selected={value === o.value} tabIndex={value === o.value ? 0 : -1} className={cls(value === o.value && "on")} onClick={() => onChange(o.value)}>
+    <div className="seg" role="group">
+      {options.map((o) => (
+        <button key={o.value} type="button" aria-pressed={value === o.value} className={cls(value === o.value && "on")} onClick={() => onChange(o.value)}>
           {o.label}{o.count != null ? <span className="n">{o.count}</span> : null}
         </button>
       ))}
@@ -257,12 +238,10 @@ export function PageHead({ title, sub, actions }: { title: ReactNode; sub?: Reac
 }
 
 export function Tabs<T extends string>({ value, onChange, tabs }: { value: T; onChange: (v: T) => void; tabs: { value: T; label: string; count?: number }[] }) {
-  const refs = useRef<(HTMLButtonElement | null)[]>([]);
-  const active = Math.max(0, tabs.findIndex((t) => t.value === value));
   return (
-    <div className="tabs" role="tablist" onKeyDown={(e) => tablistKeyDown(e, tabs.length, active, (next) => { onChange(tabs[next].value); refs.current[next]?.focus(); })}>
-      {tabs.map((t, i) => (
-        <button key={t.value} ref={(el) => { refs.current[i] = el; }} role="tab" aria-selected={value === t.value} tabIndex={value === t.value ? 0 : -1} className={cls("tab", value === t.value && "on")} onClick={() => onChange(t.value)}>
+    <div className="tabs" role="group">
+      {tabs.map((t) => (
+        <button key={t.value} type="button" aria-pressed={value === t.value} className={cls("tab", value === t.value && "on")} onClick={() => onChange(t.value)}>
           {t.label}{t.count != null ? <span className="n">{t.count}</span> : null}
         </button>
       ))}

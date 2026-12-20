@@ -9,8 +9,12 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use super::SourceSyncResult;
 
-pub async fn latest_version_pub(client: &reqwest::Client, eco: &str, name: &str) -> Option<String> {
-    latest_version(client, eco, name).await
+/// Registry lookup with the same fail-closed source gate as a full sync.
+/// Keeping the database argument here prevents internal callers from turning
+/// this helper into an ungated network entry point.
+pub(crate) async fn latest_version_pub(db: &Db, client: &reqwest::Client, eco: &str, name: &str) -> Result<Option<String>, String> {
+    super::source_gate(db, "patch_updates")?;
+    Ok(latest_version(client, eco, name).await)
 }
 
 async fn latest_version(client: &reqwest::Client, eco: &str, name: &str) -> Option<String> {
@@ -68,6 +72,8 @@ async fn latest_version_raw(client: &reqwest::Client, eco: &str, name: &str) -> 
 }
 
 pub async fn sync_structured(db: &Db, client: &reqwest::Client) -> Result<SourceSyncResult> {
+    // Direct legacy callers must not bypass the central source gate either.
+    super::source_gate(db, "patch_updates").map_err(|e| anyhow::anyhow!(e))?;
     let state = db.get_source_state("patch_updates");
     let mut announced: HashMap<String, String> = state
         .get("announced")
@@ -93,7 +99,7 @@ pub async fn sync_structured(db: &Db, client: &reqwest::Client) -> Result<Source
     for (cid, eco, name, version, prev_latest, open_findings) in &rows {
         let key = (eco.clone(), name.clone());
         if !cache.contains_key(&key) {
-            let v = latest_version(client, eco, name).await;
+            let v = latest_version_pub(db, client, eco, name).await.map_err(|e| anyhow::anyhow!(e))?;
             cache.insert(key.clone(), v);
         }
         let Some(latest) = cache.get(&key).cloned().flatten() else { partial = true; continue; };
@@ -106,9 +112,13 @@ pub async fn sync_structured(db: &Db, client: &reqwest::Client) -> Result<Source
             let akey = format!("{eco}:{name}");
             if announced.get(&akey).map(|s| s != &latest).unwrap_or(true) {
                 // Ask OSV which fixed versions are known for this package; prefer the smallest fix.
+                // These are registry/network requests too and must not bypass
+                // a source gate changed after the registry lookup.
+                super::source_gate(db, "patch_updates").map_err(|e| anyhow::anyhow!(e))?;
                 let ids = crate::sources::osv::advisories_for_package(client, eco, name, version).await;
                 let mut fixes: Vec<String> = Vec::new();
                 for id in ids.iter().take(5) {
+                    super::source_gate(db, "patch_updates").map_err(|e| anyhow::anyhow!(e))?;
                     match client.get(format!("https://api.osv.dev/v1/vulns/{id}")).send().await {
                         Ok(res) => match res.json::<Value>().await {
                             Ok(v) => {
@@ -145,4 +155,21 @@ pub async fn sync_structured(db: &Db, client: &reqwest::Client) -> Result<Source
 
 pub async fn sync(db: &Db, client: &reqwest::Client) -> Result<(i64, i64, String)> {
     Ok(sync_structured(db, client).await?.into_legacy())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn direct_sync_cannot_bypass_the_patch_source_gate() {
+        let db = Db::open_in_memory().unwrap();
+        db.lock().execute("UPDATE sources SET enabled = 0 WHERE id = 'patch_updates'", []).unwrap();
+        let client = reqwest::Client::new();
+        let error = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            sync_structured(&db, &client),
+        ).await.expect("disabled source must fail before network I/O").unwrap_err();
+        assert!(error.to_string().contains("disabled"), "{error}");
+    }
 }

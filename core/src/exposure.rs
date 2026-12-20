@@ -69,23 +69,48 @@ pub fn risk_priority(score: Option<f64>, epss: Option<f64>, kev: bool, severity:
 }
 
 pub fn exposure(db: &Db) -> Result<Exposure> {
+    exposure_impl(db, None)
+}
+
+/// Exposure projection restricted to one project. The global [`exposure`]
+/// entry point remains unchanged for the status/API callers.
+pub fn exposure_for_project(db: &Db, project_id: &str) -> Result<Exposure> {
+    if crate::projects::get_project(db, project_id)?.is_none() {
+        return Err(anyhow::anyhow!("project not found: {project_id}"));
+    }
+    exposure_impl(db, Some(project_id))
+}
+
+fn exposure_impl(db: &Db, project_id: Option<&str>) -> Result<Exposure> {
     let c = db.lock();
     let mut e = Exposure::default();
     e.updated_at = crate::db::now();
-    e.projects_total = c.query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))?;
-    e.components_total = c.query_row("SELECT COUNT(*) FROM components", [], |r| r.get(0))?;
-    e.affected_assets = c.query_row("SELECT COUNT(DISTINCT project_id) FROM findings WHERE status IN ('open','in_progress','resolved')", [], |r| r.get(0))?;
-    let count = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
-    e.critical_findings = count("SELECT COUNT(*) FROM findings WHERE status IN ('open','in_progress') AND severity = 'critical'");
-    e.high_findings = count("SELECT COUNT(*) FROM findings WHERE status IN ('open','in_progress') AND severity = 'high'");
-    e.medium_findings = count("SELECT COUNT(*) FROM findings WHERE status IN ('open','in_progress') AND severity = 'medium'");
-    e.low_findings = count("SELECT COUNT(*) FROM findings WHERE status IN ('open','in_progress') AND severity = 'low'");
-    e.open_findings = count("SELECT COUNT(*) FROM findings WHERE status IN ('open','in_progress')");
-    e.in_progress_findings = count("SELECT COUNT(*) FROM findings WHERE status = 'in_progress'");
-    e.resolved_unverified = count("SELECT COUNT(*) FROM findings WHERE status = 'resolved'");
-    e.verified_findings = count("SELECT COUNT(*) FROM findings WHERE status = 'verified'");
-    e.kev_findings = count("SELECT COUNT(*) FROM findings WHERE status IN ('open','in_progress') AND kev = 1");
-    for p in crate::projects::list_projects_conn(&c, "1 = 1", rusqlite::params![])? {
+    let pid = project_id.map(str::to_string);
+    e.projects_total = c.query_row(
+        "SELECT COUNT(*) FROM projects WHERE (?1 IS NULL OR id = ?1)",
+        params![pid.as_deref()], |r| r.get(0),
+    )?;
+    e.components_total = c.query_row(
+        "SELECT COUNT(*) FROM components WHERE (?1 IS NULL OR project_id = ?1)",
+        params![pid.as_deref()], |r| r.get(0),
+    )?;
+    e.affected_assets = c.query_row(
+        "SELECT COUNT(DISTINCT project_id) FROM findings WHERE status IN ('open','in_progress','resolved') AND (?1 IS NULL OR project_id = ?1)",
+        params![pid.as_deref()], |r| r.get(0),
+    )?;
+    let count = |sql: &str| -> i64 {
+        c.query_row(sql, params![pid.as_deref()], |r| r.get(0)).unwrap_or(0)
+    };
+    e.critical_findings = count("SELECT COUNT(*) FROM findings WHERE status IN ('open','in_progress') AND severity = 'critical' AND (?1 IS NULL OR project_id = ?1)");
+    e.high_findings = count("SELECT COUNT(*) FROM findings WHERE status IN ('open','in_progress') AND severity = 'high' AND (?1 IS NULL OR project_id = ?1)");
+    e.medium_findings = count("SELECT COUNT(*) FROM findings WHERE status IN ('open','in_progress') AND severity = 'medium' AND (?1 IS NULL OR project_id = ?1)");
+    e.low_findings = count("SELECT COUNT(*) FROM findings WHERE status IN ('open','in_progress') AND severity = 'low' AND (?1 IS NULL OR project_id = ?1)");
+    e.open_findings = count("SELECT COUNT(*) FROM findings WHERE status IN ('open','in_progress') AND (?1 IS NULL OR project_id = ?1)");
+    e.in_progress_findings = count("SELECT COUNT(*) FROM findings WHERE status = 'in_progress' AND (?1 IS NULL OR project_id = ?1)");
+    e.resolved_unverified = count("SELECT COUNT(*) FROM findings WHERE status = 'resolved' AND (?1 IS NULL OR project_id = ?1)");
+    e.verified_findings = count("SELECT COUNT(*) FROM findings WHERE status = 'verified' AND (?1 IS NULL OR project_id = ?1)");
+    e.kev_findings = count("SELECT COUNT(*) FROM findings WHERE status IN ('open','in_progress') AND kev = 1 AND (?1 IS NULL OR project_id = ?1)");
+    for p in crate::projects::list_projects_conn(&c, "(?1 IS NULL OR p.id = ?1)", params![pid.as_deref()])? {
         e.projects.push(ExposureProjectRow {
             project_id: p.id.clone(), name: p.name.clone(), source_type: p.source_type.clone(),
             critical: p.critical_findings, high: p.high_findings, medium: p.medium_findings, low: p.low_findings,
@@ -97,10 +122,11 @@ pub fn exposure(db: &Db) -> Result<Exposure> {
     let mut stmt = c.prepare(
         "SELECT f.id, f.project_id, p.name, COALESCE(f.cve_id, f.vuln_id), COALESCE(cv.title, cv.summary, ''), comp.name || ' ' || COALESCE(comp.version,''), f.severity, f.score, f.epss, f.kev, f.status
          FROM findings f JOIN projects p ON p.id = f.project_id JOIN components comp ON comp.id = f.component_id LEFT JOIN cves cv ON cv.id = COALESCE(f.cve_id, f.vuln_id)
-         WHERE f.status IN ('open','in_progress') AND f.priority != 'none' OR (f.status IN ('open','in_progress') AND f.priority = 'none')
+         WHERE (f.status IN ('open','in_progress') AND f.priority != 'none' OR (f.status IN ('open','in_progress') AND f.priority = 'none'))
+           AND (?1 IS NULL OR f.project_id = ?1)
          ORDER BY CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END DESC, f.kev DESC, COALESCE(f.score,0) DESC, COALESCE(f.epss,0) DESC LIMIT 12",
     )?;
-    let rows = stmt.query_map([], |r| {
+    let rows = stmt.query_map(params![pid.as_deref()], |r| {
         let sev: String = r.get(6)?;
         let score: Option<f64> = r.get(7)?;
         let epss: Option<f64> = r.get(8)?;
@@ -113,7 +139,11 @@ pub fn exposure(db: &Db) -> Result<Exposure> {
     let mut rows = rows;
     rows.sort_by(|a, b| b.priority.partial_cmp(&a.priority).unwrap_or(std::cmp::Ordering::Equal));
     e.top_risks = rows;
-    e.scope_note = "Based only on projects and components actually recorded in this installation. Local software inventory is not automatically complete.".into();
+    e.scope_note = if project_id.is_some() {
+        "Based only on the selected project and its recorded components. Local software inventory is not automatically complete.".into()
+    } else {
+        "Based only on projects and components actually recorded in this installation. Local software inventory is not automatically complete.".into()
+    };
     let _ = json_vec::<String>;
     let _ = params![];
     Ok(e)
@@ -172,11 +202,62 @@ fn ignore_reason_and_date(c: &rusqlite::Connection, vuln: &str) -> Option<(Strin
     }
 }
 
-/// The smallest fix version above the installed one — the upgrade target —
-/// lives on the shared version utility layer since B9: the `component fix`
-/// preview (CLI + API) reuses the exact same selection as this explanation
-/// engine instead of duplicating it. See `version::pick_applicable_fix`.
-use crate::version::pick_applicable_fix;
+/// Evaluate the same finding/CVE candidate set as `suggested_fix`, including
+/// open siblings and the CVE branch when a full finding is available. The
+/// fallback still validates every raw candidate instead of reviving a raw
+/// first-fix fallback for incomplete rows.
+fn fix_evaluation_for_hit(
+    db: &Db,
+    hit: &AssetHit,
+    cve: &Cve,
+) -> Result<crate::version::FixTargetEvaluation> {
+    if let Some(finding) = crate::findings::get_finding(db, &hit.finding_id)? {
+        return crate::findings::suggested_fix_evaluation_with_db(db, &finding);
+    }
+    let per_finding = vec![(hit.fix_versions.clone(), cve.fix_versions.clone())];
+    Ok(crate::findings::conservative_fix_target_evaluation(
+        hit.component_version.as_deref(),
+        &per_finding,
+    ))
+}
+
+/// Only syntactically valid, non-placeholder values may be displayed as a
+/// known fix list. In particular, `latest`, arbitrary scanner prose and a
+/// malformed sibling must never become a recommendation.
+/// Distinguish genuinely ambiguous fix data from a simply empty/placeholder
+/// fix list when selecting the legacy recommendation kind.
+fn fix_evaluation_is_unknown(
+    evaluation: Option<&crate::version::FixTargetEvaluation>,
+    installed: Option<&str>,
+    raw_versions: &[String],
+) -> bool {
+    if !matches!(evaluation, Some(crate::version::FixTargetEvaluation::Unknown)) {
+        return false;
+    }
+    let installed_unknown = installed
+        .map(|version| !crate::version::is_version_like(version))
+        .unwrap_or(true);
+    installed_unknown || raw_versions.iter().any(|raw| {
+        let value = raw.trim();
+        !value.is_empty() && value != "*"
+    })
+}
+
+fn valid_fix_display(versions: &[String]) -> Option<Vec<String>> {
+    let values: Vec<String> = versions
+        .iter()
+        .filter(|raw| {
+            let value = raw.trim();
+            !value.is_empty() && value != "*"
+        })
+        .cloned()
+        .collect();
+    if values.is_empty() || values.iter().any(|value| !crate::version::is_semver(value)) {
+        None
+    } else {
+        Some(values)
+    }
+}
 
 /// Plain-language risk explanation for a CVE, built only from evidence held
 /// in the local database.
@@ -252,30 +333,56 @@ pub fn explain(db: &Db, cve_id: &str) -> Result<Explanation> {
         if open { s.push(format!("{} finding{} still open or in progress.", active.iter().filter(|a| a.status != "resolved").count(), if active.len() == 1 { "" } else { "s" })); }
     }
     let installed_version = active.first().and_then(|h| h.component_version.clone());
-    let applicable_fix = if active.is_empty() { None } else { pick_applicable_fix(installed_version.as_deref(), &active[0].fix_versions, &cve.fix_versions) };
-    let fix_list = cve.fix_versions.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
-    let fix_known = !cve.fix_versions.is_empty();
-    if fix_known && !active.is_empty() {
-        match &applicable_fix {
-            Some(f) => {
-                let mut others: Vec<String> = active[0].fix_versions.iter().chain(cve.fix_versions.iter())
-                    .filter(|x| x.as_str() != "*" && x.as_str() != f.as_str()).cloned().collect();
+    let fix_evaluation = if let Some(first) = active.first() {
+        Some(fix_evaluation_for_hit(db, first, &cve)?)
+    } else {
+        None
+    };
+    let applicable_fix = match fix_evaluation.as_ref() {
+        Some(crate::version::FixTargetEvaluation::Target(target)) => Some(target.clone()),
+        _ => None,
+    };
+    let active_fix_values: Vec<String> = active.first()
+        .map(|hit| hit.fix_versions.iter().chain(cve.fix_versions.iter()).cloned().collect())
+        .unwrap_or_else(|| cve.fix_versions.clone());
+    let known_fix_values = match fix_evaluation.as_ref() {
+        Some(crate::version::FixTargetEvaluation::Unknown) => None,
+        Some(_) => valid_fix_display(&active_fix_values),
+        None => valid_fix_display(&cve.fix_versions),
+    };
+    let fix_list = known_fix_values.as_ref()
+        .map(|values| values.iter().take(4).cloned().collect::<Vec<_>>().join(", "))
+        .unwrap_or_default();
+    let fix_known = known_fix_values.as_ref().is_some_and(|values| !values.is_empty());
+    if !active.is_empty() {
+        match fix_evaluation.as_ref().expect("active hit has an evaluation") {
+            crate::version::FixTargetEvaluation::Target(f) => {
+                let mut others: Vec<String> = known_fix_values.clone().unwrap_or_default()
+                    .into_iter().filter(|x| x.as_str() != f.as_str()).collect();
                 others.sort_by(|a, b| crate::version::compare(a, b));
                 others.dedup();
-                let mut t = format!("A fix version is known: {f} — the smallest applicable upgrade from installed version {}.", installed_version.clone().unwrap_or_default());
+                let mut t = format!("A fix version is known: {f} — the smallest applicable upgrade from installed version {}.", installed_version.clone().unwrap_or_else(|| "unknown".into()));
                 if !others.is_empty() { t.push_str(&format!(" Other fixed branches: {}.", others.join(", "))); }
                 s.push(t);
             }
-            None => s.push(format!("A fix version is known: {fix_list}.")),
+            crate::version::FixTargetEvaluation::NoApplicableFix => {
+                s.push(format!("No applicable upgrade target was selected from the recorded fix versions for installed version {}.", installed_version.clone().unwrap_or_else(|| "unknown".into())));
+            }
+            crate::version::FixTargetEvaluation::Unknown => {
+                let installed_unknown = installed_version.as_deref()
+                    .map(|version| !crate::version::is_version_like(version))
+                    .unwrap_or(true);
+                if installed_unknown {
+                    s.push("Fix version is unknown because the installed version is missing or malformed.".into());
+                } else if active_fix_values.iter().all(|raw| raw.trim().is_empty() || raw.trim() == "*") {
+                    s.push("No fix version is recorded yet.".into());
+                } else {
+                    s.push("Fix version is unknown because the recorded candidates are missing, malformed, or ambiguous.".into());
+                }
+            }
         }
     } else if fix_known {
         s.push(format!("A fix version is known: {fix_list}."));
-    } else if !active.is_empty() {
-        match active[0].fix_versions.first() {
-            Some(f) if f != "*" => s.push(format!("The scanner reports fix version {f} for this package.")),
-            Some(_) => s.push("The vendor states that current releases are no longer affected.".into()),
-            None => s.push("No fix version is recorded yet.".into()),
-        }
     }
     if cve.kev {
         s.push(format!("CISA lists it in the Known Exploited Vulnerabilities catalogue{} — exploitation in the wild is known.", cve.kev_date_added.as_ref().map(|d| format!(" (added {d})")).unwrap_or_default()));
@@ -305,17 +412,22 @@ pub fn explain(db: &Db, cve_id: &str) -> Result<Explanation> {
     signals.push(("Affected assets".into(), if active.is_empty() { if verified_only { "verified remediated".into() } else if ignored_only { "ignored (accepted risk)".into() } else { "none".into() } } else { format!("{} finding(s) in {}", active.len(), {
         let mut v: Vec<String> = active.iter().map(|h| h.project_name.clone()).collect(); v.dedup(); v.join(", ")
     }) }));
-    signals.push(("Fix".into(), if !active.is_empty() {
-        let mut v: Vec<String> = Vec::new();
-        if let Some(f) = &applicable_fix { v.push(f.clone()); }
-        for x in active[0].fix_versions.iter().chain(cve.fix_versions.iter()) { if x.as_str() != "*" && !v.contains(x) { v.push(x.clone()); } }
-        if v.is_empty() { "not available".into() } else { v.join(", ") }
-    } else if fix_known { cve.fix_versions.iter().take(3).cloned().collect::<Vec<_>>().join(", ") } else { "—".into() }));
+    signals.push(("Fix".into(), if let Some(target) = &applicable_fix {
+        target.clone()
+    } else if !active.is_empty() {
+        "unknown".into()
+    } else if fix_known {
+        known_fix_values.as_ref().map(|values| values.iter().take(3).cloned().collect::<Vec<_>>().join(", ")).unwrap_or_else(|| "—".into())
+    } else {
+        "—".into()
+    }));
 
+    let fix_unknown = fix_evaluation_is_unknown(fix_evaluation.as_ref(), installed_version.as_deref(), &active_fix_values);
     let recommendation = if !active.is_empty() && active.iter().any(|h| h.status != "resolved") {
-        let fix_target = applicable_fix.clone().or_else(|| active[0].fix_versions.first().filter(|f| *f != "*").cloned());
-        if let Some(f) = fix_target {
+        if let Some(f) = applicable_fix.clone() {
             format!("Update {} ({}) to {} or later, then run a rescan to verify.", active[0].component_name, active[0].component_version.clone().unwrap_or_default(), f)
+        } else if cve.kev && fix_unknown {
+            "Fix status is unknown. Treat as urgent: apply vendor workarounds, restrict exposure and re-check for an update.".into()
         } else if cve.kev {
             "No fix is recorded. Treat as urgent: apply vendor workarounds, restrict exposure and re-check for an update.".into()
         } else { "Check the vendor advisory and package registry for a fixed version, then rescan.".into() }
@@ -374,11 +486,23 @@ pub fn explain_parts(db: &Db, cve_id: &str) -> Result<ExplainParts> {
     // still-matching ignored one
     let named = active.first().copied().or_else(|| ignored.first());
     let installed_version = named.and_then(|h| h.component_version.clone());
-    let applicable_fix = if active.is_empty() { None } else { pick_applicable_fix(active[0].component_version.as_deref(), &active[0].fix_versions, &cve.fix_versions) };
-    // the upgrade target the recommendation branch names (mirrors explain)
-    let fix_target = applicable_fix.or_else(|| active.first().and_then(|h| h.fix_versions.first().filter(|f| *f != "*").cloned()));
+    let fix_evaluation = if let Some(first) = active.first() {
+        Some(fix_evaluation_for_hit(db, first, &cve)?)
+    } else {
+        None
+    };
+    // The structured recommendation uses exactly the same conservative target
+    // as the prose explanation; raw first-fix fallback values are not targets.
+    let fix_target = match fix_evaluation.as_ref() {
+        Some(crate::version::FixTargetEvaluation::Target(target)) => Some(target.clone()),
+        _ => None,
+    };
+    let raw_fix_values: Vec<String> = active.first()
+        .map(|hit| hit.fix_versions.iter().chain(cve.fix_versions.iter()).cloned().collect())
+        .unwrap_or_default();
+    let fix_unknown = fix_evaluation_is_unknown(fix_evaluation.as_ref(), installed_version.as_deref(), &raw_fix_values);
     let recommendation_kind = if !active.is_empty() && active.iter().any(|h| h.status != "resolved") {
-        if fix_target.is_some() { "update" } else if cve.kev { "no_fix_urgent" } else { "check_advisory" }
+        if fix_target.is_some() { "update" } else if fix_unknown { "check_advisory" } else if cve.kev { "no_fix_urgent" } else { "check_advisory" }
     } else if verified_only {
         "no_action_verified"
     } else if ignored_only {
@@ -584,6 +708,55 @@ fn epss_sentence_omits_percentile_when_field_is_null() {
         assert_eq!(p.recommendation_kind, "no_action");
         assert_eq!(p.affected_component, None);
         assert_eq!(p.fix_version, None);
+    }
+
+    #[test]
+    fn malformed_fix_data_never_becomes_a_recommendation() {
+        for (installed, fixes) in [("1.0.0", "[\"latest\"]"), ("1.0.0junk", "[\"2.0.0\"]")] {
+            let db = Db::open_in_memory().unwrap();
+            seed_asset(&db, "demo", installed);
+            seed_finding(&db, "f1", "CVE-malformed", "open", fixes, None);
+            let explanation = explain(&db, "CVE-malformed").unwrap();
+            let parts = explain_parts(&db, "CVE-malformed").unwrap();
+            let finding = crate::findings::get_finding(&db, "f1").unwrap().unwrap();
+            assert_eq!(crate::findings::suggested_fix_with_db(&db, &finding).unwrap(), None);
+            assert_eq!(parts.fix_version, None, "malformed input must not produce a structured target");
+            assert!(!explanation.recommendation.contains("Update"), "got: {}", explanation.recommendation);
+            assert!(!explanation.recommendation.contains("latest"));
+            assert!(!explanation.sentences.join("\n").contains("scanner reports fix version"));
+            if installed == "1.0.0junk" {
+                assert!(explanation.sentences.join("\n").contains("installed version is missing or malformed"));
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_fix_with_kev_is_not_reported_as_a_proven_no_fix() {
+        let db = Db::open_in_memory().unwrap();
+        seed_asset(&db, "demo", "1.0.0");
+        seed_finding(&db, "f1", "CVE-kev-unknown", "open", "[\"latest\"]", None);
+        seed_cve(&db, "CVE-kev-unknown", "[\"latest\"]");
+        db.lock().execute("UPDATE cves SET kev = 1 WHERE id = 'CVE-kev-unknown'", []).unwrap();
+        let explanation = explain(&db, "CVE-kev-unknown").unwrap();
+        let parts = explain_parts(&db, "CVE-kev-unknown").unwrap();
+        assert!(explanation.recommendation.contains("Fix status is unknown"), "{}", explanation.recommendation);
+        assert!(!explanation.recommendation.contains("No fix is recorded"));
+        assert_eq!(parts.recommendation_kind, "check_advisory");
+    }
+
+    #[test]
+    fn malformed_sibling_candidate_makes_the_shared_target_unknown() {
+        let db = Db::open_in_memory().unwrap();
+        seed_asset(&db, "demo", "1.0.0");
+        seed_finding(&db, "f1", "CVE-one", "open", "[\"2.0.0\"]", None);
+        seed_finding(&db, "f2", "CVE-two", "open", "[\"latest\"]", None);
+        let finding = crate::findings::get_finding(&db, "f1").unwrap().unwrap();
+        assert_eq!(crate::findings::suggested_fix_with_db(&db, &finding).unwrap(), None);
+        let explanation = explain(&db, "CVE-one").unwrap();
+        let parts = explain_parts(&db, "CVE-one").unwrap();
+        assert_eq!(parts.fix_version, None);
+        assert!(!explanation.recommendation.contains("Update"), "got: {}", explanation.recommendation);
+        assert!(!explanation.sentences.join("\n").contains("A fix version is known"));
     }
 
     #[test]

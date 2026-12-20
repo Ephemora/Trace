@@ -17,10 +17,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Parser)]
-#[command(name = "trace", version, about = "EPHEMORA TRACE — local-first vulnerability intelligence (CLI)", long_about = None)]
+#[command(name = "trace", version, about = "EPHEMORA TRACE — local-first vulnerability intelligence (CLI)", long_about = None, arg_required_else_help = true)]
 struct Cli {
     /// Database file (defaults to $EPHEMORA_DATA_DIR/trace.db or ~/.ephemora-trace/trace.db)
-    #[arg(long, global = true, env = "EPHEMORA_DB")]
+    #[arg(long, global = true)]
     db: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
@@ -304,36 +304,54 @@ enum SettingsCmd {
 }
 
 fn db_path(cli: &Cli) -> PathBuf {
-    if let Some(p) = &cli.db {
-        return p.clone();
-    }
-    let dir = std::env::var("EPHEMORA_DATA_DIR").map(PathBuf::from).unwrap_or_else(|_| {
-        // Windows does not set HOME; USERPROFILE is the equivalent there.
-        let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into());
-        PathBuf::from(home).join(".ephemora-trace")
-    });
-    dir.join("trace.db")
+    ephemora_core::paths::db_path(cli.db.as_deref())
 }
 
 fn open(cli: &Cli) -> Result<Db> {
     let p = db_path(cli);
     let db = Db::open(&p)?;
-    if let Some(parent) = p.parent() {
-        let _ = db.set_setting("data_dir", &serde_json::json!(parent.to_string_lossy().to_string()));
-    }
+    // The cache belongs to the configured application data directory, never
+    // to an arbitrary parent of a custom --db/EPHEMORA_DB file.
+    let data_dir = ephemora_core::paths::data_dir();
+    db.set_setting("data_dir", &serde_json::json!(data_dir.to_string_lossy().to_string()))?;
     if db.get_setting("installed_at").is_none() {
-        let _ = db.set_setting("installed_at", &serde_json::json!(ephemora_core::db::now()));
+        db.set_setting("installed_at", &serde_json::json!(ephemora_core::db::now()))?;
     }
     Ok(db)
+}
+
+/// Select the database handle before command dispatch. MCP is the only
+/// command that must never pass through the writable initializer, not even
+/// briefly; all other commands retain the existing writable behavior.
+fn open_for_command(cli: &Cli) -> Result<Db> {
+    if matches!(&cli.cmd, Cmd::Mcp) {
+        Db::open_read_only(&db_path(cli))
+    } else {
+        open(cli)
+    }
 }
 
 /// Setting keys whose values are secrets and must never print in cleartext.
 /// `api_token` (the HTTP API session token) is in the same list as the API's
 /// SECRET_SETTINGS (api.rs): `settings list`/`get` show it masked. The real
 /// token stays available through the existing mechanism — `trace serve`
-/// prints it once at startup — not through the settings read-back.
+/// stores it in SQLite and passes it to the API without logging it — not through
+/// the settings read-back.
 fn is_secret_setting(key: &str) -> bool {
     matches!(key, "ai_api_key" | "nvd_api_key" | "github_token" | "api_token")
+}
+
+fn validate_url_setting(db: &Db, key: &str, value: &serde_json::Value) -> Result<()> {
+    if !matches!(key, "ai_base_url" | "update_manifest_url") { return Ok(()); }
+    let Some(raw) = value.as_str() else { return Err(anyhow!("{key} must be a URL string")); };
+    match key {
+        "ai_base_url" => ephemora_core::advisor::target_allowed(raw, ephemora_core::advisor::ai_remote_http_allowed(db))
+            .map_err(|error| anyhow!(error)),
+        "update_manifest_url" if !ephemora_core::api::update_url_allowed(raw) => {
+            Err(anyhow!("update_manifest_url must be an HTTPS URL without credentials"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Exit code 2 with a clap-formatted usage error. Used for invalid enum
@@ -816,6 +834,12 @@ async fn main() {
     }
 }
 
+/// Write startup output without credentials. The token is deliberately not
+/// interpolated; keeping it at the call site makes the redaction boundary explicit.
+fn write_serve_startup_log<W: Write>(out: &mut W, bind_addr: &str, _token: &str) -> std::io::Result<()> {
+    writeln!(out, "EPHEMORA TRACE API on http://{bind_addr}")
+}
+
 async fn run(cli: Cli) -> Result<()> {
     let color = is_tty();
     match &cli.cmd {
@@ -826,22 +850,25 @@ async fn run(cli: Cli) -> Result<()> {
             return Ok(());
         }
         Cmd::Serve { addr } => {
+            // Validate before opening the DB, starting the engine, generating
+            // a token or printing a URL. Numeric resolution also prevents a
+            // second DNS lookup between validation and the actual bind.
+            let bind_addr = api::loopback_bind_addr(addr)?;
+            let serve_addr = bind_addr.to_string();
             let db = Arc::new(open(&cli)?);
             let engine = Engine::new(db.clone())?;
             engine.clone().run_loop();
             // The API requires the session token (or EPHEMORA_API_TOKEN). Generate a
-            // fresh one per process, print it, and let the browser UI / CLI scripts use it.
+            // fresh one per process, store it, and pass it to the API without logging it.
             let token = match std::env::var("EPHEMORA_API_TOKEN") { Ok(t) if !t.trim().is_empty() => t.trim().to_string(), _ => uuid::Uuid::new_v4().simple().to_string() };
             let _ = db.set_setting("api_token", &serde_json::json!(&token));
-            eprintln!("EPHEMORA TRACE API on http://{addr}");
-            eprintln!("  API token: {token}");
-            eprintln!("  Send it as `X-Ephemora-Token: {token}` (the web UI reads ?token= once and stores it in sessionStorage).");
-            api::serve(addr, AppState { db, engine: Some(engine), token: Some(token) }).await?;
+            let _ = write_serve_startup_log(&mut std::io::stderr(), &serve_addr, &token);
+            api::serve(&serve_addr, AppState { db, engine: Some(engine), token: Some(token) }).await?;
             return Ok(());
         }
         _ => {}
     }
-    let db = open(&cli)?;
+    let db = open_for_command(&cli)?;
     let cmd = cli.cmd.clone();
     match cmd {
         Cmd::Feed(c) => match c {
@@ -1274,34 +1301,35 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             ComponentCmd::Fix { id, version, apply } => {
-                let (comp, fs) = projects::component_detail(&db, &id)?.ok_or_else(|| anyhow!("component not found"))?;
-                // Target selection (B9): per finding, the smallest applicable fix
-                // above the installed version — the explanation engine's rule,
-                // reused via version::pick_applicable_fix (moved there from
-                // exposure.rs) with the finding's fix_versions plus its CVE's
-                // branch list (findings::fix_candidates). The component target is
-                // the HIGHEST per-finding fix: the smallest single upgrade that
-                // covers EVERY finding on this component. A union-min over all
-                // candidates (the old code) picked one stale branch fix — vite
-                // 5.4.21 with per-CVE fixes 6.4.2/6.4.3/6.4.4/6.4.6 targeted
-                // 6.4.2 and left the other findings open. We never propose a
-                // downgrade automatically; --version stays an explicit override
-                // (with a note if it downgrades).
-                let installed = comp.version.clone().unwrap_or_default();
-                let mut vs: Vec<String> = fs.iter()
-                    .flat_map(|f| f.fix_versions.iter().cloned())
-                    .filter(|v| v != "*" && !v.trim().is_empty())
+                let (comp, fs) = projects::component_active_detail(&db, &id)?.ok_or_else(|| anyhow!("component not found"))?;
+                // Conservative contract: only open/in_progress findings
+                // influence the fix target. resolved/ignored/verified
+                // findings must NOT narrow or redirect the target.
+                let active: Vec<_> = fs.iter()
+                    .filter(|f| matches!(f.status.as_str(), "open" | "in_progress"))
+                    .cloned()
                     .collect();
-                vs.sort_by(|a, b| version::compare(a, b));
-                vs.dedup();
-                let target: Option<String> = version.clone().or_else(|| if installed.is_empty() {
-                    vs.first().cloned() // no installed version recorded: smallest recorded fix
-                } else {
-                    version::component_fix_target(&installed, &findings::fix_candidates(&db, &fs))
+                // Target selection: use the conservative rule — every active
+                // finding must be covered by the target, and a finding with
+                // unknown or malformed fix candidates makes the target unknown
+                // (None) rather than being silently discarded. The legacy
+                // filter logic that drops malformed candidates is never used.
+                let installed = comp.version.clone().unwrap_or_default();
+                let per_finding = findings::fix_candidates(&db, &active);
+                let target: Option<String> = version.clone().or_else(|| {
+                    version::component_fix_target_conservative(
+                        if installed.trim().is_empty() { None } else { Some(installed.as_str()) },
+                        &per_finding,
+                    )
                 });
                 let Some(target) = target else {
+                    // Collect recorded fix versions for diagnostics only —
+                    // never as a silent fallback target.
+                    let vs: Vec<String> = active.iter()
+                        .flat_map(|f| f.fix_versions.iter().cloned())
+                        .collect();
                     if vs.is_empty() {
-                        return Err(anyhow!("no fix version recorded for this component"));
+                        return Err(anyhow!("no fix version recorded for this component's open findings"));
                     }
                     if let Some(eq) = vs.iter().find(|v| version::same_version(v, &installed)) {
                         println!("{} {} already satisfies fix version {} — nothing to update", comp.name, installed, eq);
@@ -1310,13 +1338,20 @@ async fn run(cli: Cli) -> Result<()> {
                         // be a downgrade, so only point at the package manager instead.
                         println!("No recorded fix version is >= installed {} (recorded fixes: {}). Not proposing a downgrade.", installed, vs.join(", "));
                         println!("Update manually, e.g.:");
-                        println!("  {}", match comp.ecosystem.as_str() { "npm" => format!("npm install {}@latest", comp.name), "pypi" => format!("pip install --upgrade {}", comp.name), "cargo" => format!("cargo update -p {}", comp.name), "go" => format!("go get -u {}", comp.name), _ => format!("update {} to a newer release", comp.name) });
+                        if let Some(hint) = version::build_manual_update_hint(&comp.ecosystem, &comp.name) {
+                            println!("  {hint}");
+                        } else {
+                            println!("  (no safe package-manager command for this ecosystem/package name)");
+                        }
                     }
                     return Ok(());
                 };
-                if !installed.is_empty() && version::compare(&target, &installed) == std::cmp::Ordering::Less {
-                    println!("note: {} is older than installed {} — explicit downgrade requested via --version", target, installed);
-                }
+                // CLI and API share the same strict target policy. Explicit
+                // downgrades/equal targets are errors, and automatic targets
+                // have already been validated by the conservative rule.
+                version::validate_fix_target(&target, if installed.is_empty() { None } else { Some(installed.as_str()) })
+                    .map_err(|e| anyhow!(e))?;
+                let target = version::normalize_fix_target(&comp.ecosystem, &target).map_err(|e| anyhow!(e))?;
                 let root = projects::get_project(&db, &comp.project_id)?.and_then(|p| p.local_path).filter(|p| std::path::Path::new(p).is_dir());
                 // M-01: fixes are bounded to the canonical project folder —
                 // every apply_fix below re-checks its target against this root.
@@ -1361,8 +1396,15 @@ async fn run(cli: Cli) -> Result<()> {
                         }
                     }
                 }
-                if !fixable { println!("  No lockfile could be updated automatically. Run your package manager, e.g.:");
-                    println!("    {}", match comp.ecosystem.as_str() { "npm" => format!("npm install {}@{}", comp.name, target), "pypi" => format!("pip install '{}>={}'", comp.name, target), "cargo" => format!("cargo update -p {} --precise {}", comp.name, target), "go" => format!("go get {}@{}", comp.name, target), _ => format!("update {} to {}", comp.name, target) });
+                if !fixable {
+                    println!("  No lockfile could be updated automatically. Run your package manager, e.g.:");
+                    // Command injection guard: validate the component name
+                    // before interpolating into a copyable command.
+                    if let Some(cmd) = version::build_package_manager_command(&comp.ecosystem, &comp.name, &target) {
+                        println!("    {cmd}");
+                    } else {
+                        println!("    (no safe package-manager command for this ecosystem/package name)");
+                    }
                 }
                 if apply { println!("Then verify: trace project scan {}", comp.project_id); }
             }
@@ -1403,7 +1445,7 @@ async fn run(cli: Cli) -> Result<()> {
                 // explanation come from the cves row / the explanation engine.
                 let vuln_id = f.cve_id.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| f.vuln_id.clone());
                 let ex = exposure::explain(&db, &vuln_id)?;
-                let sfix = findings::suggested_fix(&f);
+                let sfix = findings::suggested_fix_with_db(&db, &f)?;
                 let kev_dates = if f.kev { cve::get_cve(&db, &vuln_id).ok().flatten() } else { None };
                 if json { println!("{}", serde_json::to_string_pretty(&serde_json::json!({"finding": f, "evidence": ev, "events": events, "explanation": ex, "suggested_fix": sfix}))?); } else {
                     println!("{} {}  {}", sev_label(&f.severity, color), f.status.to_uppercase(), f.canonical_id());
@@ -1448,7 +1490,7 @@ async fn run(cli: Cli) -> Result<()> {
                             println!("\nVerification evidence");
                         }
                         println!("  version      {:?} → {:?}", e.before_version.clone().unwrap_or("?".into()), e.after_version.clone().unwrap_or("?".into()));
-                        println!("  fix satisfied before: {}  after: {}", e.before_fix_ok, e.after_fix_ok);
+                        println!("  fix satisfied before: {}  after: {}", evidence::fix_ok_label(e.before_fix_ok), evidence::fix_ok_label(e.after_fix_ok));
                         println!("  open ids before: {:?}", e.before_ids);
                         println!("  open ids after:  {:?}", e.after_ids);
                     }
@@ -1471,7 +1513,7 @@ async fn run(cli: Cli) -> Result<()> {
                     println!("{} is now: {}{}", f.cve_id.clone().unwrap_or(f.vuln_id.clone()), after.status.to_uppercase(), if after.verified_at.is_some() { " (verified)" } else { "" });
                     if let Some(e) = &ev {
                         let unverified = if after.verified_at.is_none() { " — not verified yet (fix still present)" } else { "" };
-                        println!("  evidence: version {:?} → {:?}, fix satisfied: {} → {}{}", e.before_version, e.after_version, e.before_fix_ok, e.after_fix_ok, unverified);
+                        println!("  evidence: version {:?} → {:?}, fix satisfied: {} → {}{}", e.before_version, e.after_version, evidence::fix_ok_label(e.before_fix_ok), evidence::fix_ok_label(e.after_fix_ok), unverified);
                     }
                 }
             }
@@ -1479,8 +1521,8 @@ async fn run(cli: Cli) -> Result<()> {
                 let f = resolve_finding(&db, &id)?;
                 let ev = evidence::load(&db, &f.id).ok_or_else(|| anyhow!("no evidence recorded yet for {}", &f.id[..f.id.len().min(8)]))?;
                 if json { println!("{}", serde_json::to_string_pretty(&ev)?); } else {
-                    println!("before: version {} fix_ok={} ids={:?}", ev.before_version.clone().unwrap_or("?".into()), ev.before_fix_ok, ev.before_ids);
-                    println!("after:  version {} fix_ok={} ids={:?}", ev.after_version.clone().unwrap_or("?".into()), ev.after_fix_ok, ev.after_ids);
+                    println!("before: version {} fix_ok={} ids={:?}", ev.before_version.clone().unwrap_or("?".into()), evidence::fix_ok_label(ev.before_fix_ok), ev.before_ids);
+                    println!("after:  version {} fix_ok={} ids={:?}", ev.after_version.clone().unwrap_or("?".into()), evidence::fix_ok_label(ev.after_fix_ok), ev.after_ids);
                 }
             }
             FindingCmd::Activity { limit } => {
@@ -1500,9 +1542,13 @@ async fn run(cli: Cli) -> Result<()> {
                 let pack = aipack::finding_pack(&db, &f.id)?;
                 let user_prompt = advisor::build_user_prompt(Some(&prompt), text.as_deref());
                 let cfg = advisor::ai_config_from_settings(&db)?;
-                let answer = advisor::advise(&cfg, &pack, &user_prompt).await?;
+                let allow_remote_http = advisor::ai_remote_http_allowed(&db);
+                let answer = advisor::advise_with_policy(&cfg, &pack, &user_prompt, allow_remote_http)
+                    .await
+                    .map_err(|error| anyhow!(advisor::redact_sensitive_with_settings(&db, &format!("{error:#}"))))?;
+                let answer = advisor::redact_sensitive_with_settings(&db, &answer);
                 println!("{answer}");
-                eprintln!("— sent to {} @ {}", cfg.model, cfg.base_url);
+                eprintln!("— sent to {} @ {}", cfg.model, ephemora_core::advisor::sanitize_url_for_display(&cfg.base_url));
             }
         },
         Cmd::Audit(c) => match c {
@@ -1608,9 +1654,41 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Settings(sc) => match sc {
-            SettingsCmd::List => { let c = db.lock(); for (k, v) in c.prepare("SELECT key, value FROM settings WHERE key != 'status' ORDER BY key")?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.filter_map(|x| x.ok()) { let mut val = serde_json::from_str::<serde_json::Value>(&v).unwrap_or(serde_json::Value::String(v)); if is_secret_setting(&k) { if let Some(s) = val.as_str() { val = serde_json::Value::String(ephemora_core::advisor::mask_secret(s)); } } println!("{k:<32} {val}"); } }
-            SettingsCmd::Set { key, value } => { let v: serde_json::Value = serde_json::from_str(&value).unwrap_or(serde_json::Value::String(value)); db.set_setting(&key, &v)?; if is_secret_setting(&key) { println!("{key} set"); } else { println!("{key} = {v}"); } }
-            SettingsCmd::Get { key } => { let v = db.get_setting(&key).map(|v| if is_secret_setting(&key) { serde_json::Value::String(ephemora_core::advisor::mask_secret(v.as_str().unwrap_or(""))) } else { v }).unwrap_or(serde_json::Value::String("(unset)".into())); println!("{v}"); }
+            SettingsCmd::List => {
+                let c = db.lock();
+                for (k, v) in c.prepare("SELECT key, value FROM settings WHERE key != 'status' ORDER BY key")?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.filter_map(|x| x.ok()) {
+                    let val = serde_json::from_str::<serde_json::Value>(&v).unwrap_or(serde_json::Value::String(v));
+                    let val = ephemora_core::advisor::sanitize_setting_value(&k, &val);
+                    println!("{k:<32} {val}");
+                }
+            }
+            SettingsCmd::Set { key, value } => {
+                if key == "api_token" {
+                    return Err(anyhow!("API token rotation requires a server restart; the running token was not changed"));
+                }
+                let v: serde_json::Value = serde_json::from_str(&value).unwrap_or(serde_json::Value::String(value));
+                if is_secret_setting(&key) && !v.is_string() {
+                    return Err(anyhow!("secret setting {key} must be a JSON string"));
+                }
+                if key == ephemora_core::advisor::AI_ALLOW_REMOTE_HTTP_SETTING && !v.is_boolean() {
+                    return Err(anyhow!("ai_allow_remote_http must be a JSON boolean"));
+                }
+                validate_url_setting(&db, &key, &v)?;
+                db.set_setting(&key, &v)?;
+                if is_secret_setting(&key) {
+                    println!("{key} set");
+                } else {
+                    let output = ephemora_core::advisor::sanitize_setting_value(&key, &v);
+                    println!("{key} = {output}");
+                }
+            }
+            SettingsCmd::Get { key } => {
+                let v = match db.get_setting(&key) {
+                    Some(v) => ephemora_core::advisor::sanitize_setting_value(&key, &v),
+                    None => serde_json::Value::String("(unset)".into()),
+                };
+                println!("{v}");
+            }
         },
         Cmd::Status { json } => {
             let st: Status = db.get_setting("status").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
@@ -1670,9 +1748,8 @@ async fn run(cli: Cli) -> Result<()> {
             println!("legend: STATE — available = installed and on · missing = not installed (install hint below) · disabled = switched off in the settings (engines) · last run = degraded outcome of an engine in the most recent scan (trace project history for details)");
         }
         Cmd::Mcp => {
-            // Read-only MCP stdio server: no network listener, no engine loop.
-            // Log noise goes to stderr only — stdout is the protocol channel.
-            let db = open(&cli)?;
+            // open_for_command selected the read-only handle before dispatch;
+            // no writable DB initialization happened on this path.
             eprintln!("trace mcp: serving {} (read-only)", db_path(&cli).display());
             ephemora_core::mcp::run_stdio(db)?;
         }
@@ -2238,6 +2315,34 @@ mod cli_output_tests {
     }
 
     #[test]
+    fn cli_url_settings_are_validated_and_redacted() {
+        let db = Db::open_in_memory().unwrap();
+        let credential = serde_json::json!("https://user:secret@example.com/v1");
+        assert!(validate_url_setting(&db, "ai_base_url", &credential).is_err());
+        let update_credential = serde_json::json!("https://example.com/manifest.json?token=secret");
+        assert!(validate_url_setting(&db, "update_manifest_url", &update_credential).is_err());
+        let safe = serde_json::json!("https://example.com/v1");
+        assert!(validate_url_setting(&db, "ai_base_url", &safe).is_ok());
+        let redacted = ephemora_core::advisor::sanitize_setting_value("ai_base_url", &credential);
+        assert_eq!(redacted, serde_json::json!("[redacted URL]"));
+    }
+
+    #[test]
+    fn serve_startup_note_does_not_log_token_or_authorization_header() {
+        let token = "test-secret-token";
+        let mut output = Vec::new();
+        write_serve_startup_log(&mut output, "127.0.0.1:47820", token).unwrap();
+        let note = String::from_utf8(output).unwrap();
+        assert_eq!(note, "EPHEMORA TRACE API on http://127.0.0.1:47820\n");
+        assert_eq!(note.lines().count(), 1, "startup output must not gain credential lines");
+        assert!(!note.contains(token), "startup log contains the API token");
+        let lower = note.to_lowercase();
+        for forbidden in ["token", "authorization", "x-ephemora-token"] {
+            assert!(!lower.contains(forbidden), "startup log contains forbidden credential material: {forbidden}");
+        }
+    }
+
+    #[test]
     fn degraded_engine_rule_is_exactly_core_aggregation() {
         for s in ["error", "unavailable", "partial"] { assert!(is_degraded_engine(s), "{s} degrades the scan"); }
         for s in ["ok", "not-installed", "skipped", ""] { assert!(!is_degraded_engine(s), "{s} keeps the scan ok"); }
@@ -2290,5 +2395,87 @@ mod doctor_tests {    use super::is_transient_source_error;
         assert!(!bytes.is_empty());
         let csv = String::from_utf8(bytes).unwrap();
         assert!(csv.contains("CVE") || csv.lines().count() >= 1, "feed csv must have a header row");
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn mcp_open_never_creates_or_initializes_a_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fresh.db");
+        let cli = Cli { db: Some(path.clone()), cmd: Cmd::Mcp };
+        assert!(open_for_command(&cli).is_err(), "a fresh DB must not be created by MCP");
+        assert!(!path.exists());
+
+        {
+            let db = Db::open(&path).unwrap();
+            drop(db);
+        }
+        let cli = Cli { db: Some(path.clone()), cmd: Cmd::Mcp };
+        let read_only = open_for_command(&cli).unwrap();
+        // The writable CLI initializer would set installed_at; read-only MCP
+        // must leave it untouched and reject a subsequent write.
+        assert!(read_only.get_setting("installed_at").is_none());
+        assert!(read_only.set_setting("installed_at", &serde_json::json!("should-not-write")).is_err());
+    }
+
+    #[tokio::test]
+    async fn cli_paused_git_scan_uses_network_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paused-cli.db");
+        let db = Db::open(&path).unwrap();
+        let p = ephemora_core::projects::create_project(&db, &ephemora_core::projects::NewProject {
+            name: "paused cli git".into(),
+            source_type: "git".into(),
+            source_uri: Some("not-a-url".into()),
+            ..Default::default()
+        }).unwrap();
+        db.set_setting("service_paused", &serde_json::json!(true)).unwrap();
+        drop(db);
+        let cli = Cli {
+            db: Some(path),
+            cmd: Cmd::Project(ProjectCmd::Scan { id: p.id, trigger: "cli".into(), json: false }),
+        };
+        let err = run(cli).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Network access is disabled"), "paused CLI scan must use the network policy: {msg}");
+        assert!(!msg.contains("git clone"), "the Git process must not be reached: {msg}");
+    }
+
+    #[tokio::test]
+    async fn non_loopback_serve_is_rejected_before_db_or_token_initialization() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("should-not-exist.db");
+        let cli = Cli {
+            db: Some(path.clone()),
+            cmd: Cmd::Serve { addr: "0.0.0.0:0".into() },
+        };
+        let error = run(cli).await.unwrap_err();
+        assert!(error.to_string().contains("loopback"), "{error}");
+        assert!(!path.exists(), "invalid bind must fail before opening the DB");
+    }
+
+    #[tokio::test]
+    async fn cli_settings_cannot_rotate_the_running_api_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token.db");
+        {
+            let db = Db::open(&path).unwrap();
+            db.set_setting("api_token", &serde_json::json!("old-token")).unwrap();
+        }
+        let cli = Cli {
+            db: Some(path.clone()),
+            cmd: Cmd::Settings(SettingsCmd::Set {
+                key: "api_token".into(),
+                value: "\"new-token\"".into(),
+            }),
+        };
+        let error = run(cli).await.unwrap_err();
+        assert!(error.to_string().contains("restart"), "{error}");
+        let db = Db::open_read_only(&path).unwrap();
+        assert_eq!(db.get_setting("api_token"), Some(serde_json::json!("old-token")));
     }
 }

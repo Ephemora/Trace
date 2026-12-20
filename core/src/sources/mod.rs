@@ -12,6 +12,7 @@ pub mod osv;
 pub mod patch_updates;
 
 use crate::db::Db;
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -91,7 +92,68 @@ pub fn source_interval_minutes(db: &Db, id: &str) -> i64 {
         .max(1)
 }
 
+/// Strict service pause read used by all network gates. Missing, malformed or
+/// invalid stored values fail closed instead of being interpreted as “not
+/// paused”.
+pub fn service_paused(db: &Db) -> Result<bool, String> {
+    let c = db.lock();
+    let raw: Option<String> = c.query_row(
+        "SELECT value FROM settings WHERE key = 'service_paused'",
+        [],
+        |r| r.get(0),
+    ).optional().map_err(|e| format!("cannot read service pause gate: {e}"))?;
+    let Some(raw) = raw else { return Err("service pause setting is missing".into()) };
+    let value: Value = serde_json::from_str(&raw).map_err(|_| "invalid service pause setting".to_string())?;
+    match value {
+        Value::Bool(value) => Ok(value),
+        Value::Number(value) => Ok(value.as_i64().map(|v| v != 0).unwrap_or(true)),
+        Value::String(value) => match value.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "y" | "on" => Ok(true),
+            "false" | "0" | "no" | "n" | "off" => Ok(false),
+            _ => Err("invalid service pause setting".into()),
+        },
+        _ => Err("invalid service pause setting".into()),
+    }
+}
+
+/// Central network gate for every source entry point. Missing, disabled or
+/// malformed source rows and an invalid/missing service pause gate fail closed
+/// before any HTTP request can be made.
+pub fn source_gate(db: &Db, id: &str) -> Result<(), String> {
+    if service_paused(db)? {
+        return Err(format!("source {id} sync is paused because the service is paused"));
+    }
+    let enabled = {
+        let c = db.lock();
+        c.query_row("SELECT enabled FROM sources WHERE id = ?1", rusqlite::params![id], |r| r.get::<_, i64>(0))
+            .optional()
+            .map_err(|e| format!("cannot read source gate for {id}: {e}"))?
+    };
+    match enabled {
+        Some(1) => Ok(()),
+        Some(0) => Err(format!("source {id} is disabled")),
+        _ => Err(format!("source {id} has a missing or invalid enabled gate")),
+    }
+}
+
+pub fn source_gate_outcome(id: &str, message: String) -> SyncOutcome {
+    SyncOutcome { source: id.into(), ok: false, error: Some(message), ..Default::default() }
+}
+
+/// Read only the source's enabled bit, without applying the service pause.
+/// Scans can still use local/offline matching while background sync is paused.
+pub fn source_enabled(db: &Db, id: &str) -> Result<bool, String> {
+    let c = db.lock();
+    let enabled = c.query_row("SELECT enabled FROM sources WHERE id = ?1", rusqlite::params![id], |r| r.get::<_, i64>(0))
+        .optional()
+        .map_err(|e| format!("cannot read source gate for {id}: {e}"))?;
+    Ok(enabled == Some(1))
+}
+
 pub async fn sync_source(db: &Db, client: &reqwest::Client, id: &str) -> SyncOutcome {
+    if let Err(message) = source_gate(db, id) {
+        return source_gate_outcome(id, message);
+    }
     let started = std::time::Instant::now();
     let res: anyhow::Result<SourceSyncResult> = match id {
         "nvd" => nvd::sync_structured(db, client).await,
@@ -136,7 +198,7 @@ pub async fn sync_source(db: &Db, client: &reqwest::Client, id: &str) -> SyncOut
             outcome
         }
         Err(e) => {
-            let msg = format!("{e:#}");
+            let msg = db.redact_sensitive(&format!("{e:#}"));
             let outcome = SyncOutcome {
                 source: id.into(),
                 ok: false,
@@ -213,5 +275,47 @@ mod tests {
         assert_eq!(timer.counts.as_ref().unwrap()["skipped"], 4179);
         assert_eq!(timer.duration_ms, Some(12));
         assert_eq!(timer.finished_at.as_deref(), Some(finished.as_str()));
+    }
+
+    #[test]
+    fn source_gate_rejects_disabled_and_paused_sources() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(source_gate(&db, "nvd").is_ok());
+        db.lock().execute("UPDATE sources SET enabled = 0 WHERE id = 'nvd'", []).unwrap();
+        assert!(source_gate(&db, "nvd").unwrap_err().contains("disabled"));
+        db.lock().execute("UPDATE sources SET enabled = 1 WHERE id = 'nvd'", []).unwrap();
+        db.set_setting("service_paused", &Value::Bool(true)).unwrap();
+        assert!(source_gate(&db, "nvd").unwrap_err().contains("paused"));
+        db.set_setting("service_paused", &Value::String("not-a-boolean".into())).unwrap();
+        assert!(service_paused(&db).is_err(), "malformed pause state must fail closed");
+        assert!(source_gate(&db, "nvd").is_err());
+    }
+
+    #[test]
+    fn source_gate_fails_closed_for_missing_or_invalid_gate_rows() {
+        let db = Db::open_in_memory().unwrap();
+        db.lock().execute("DELETE FROM sources WHERE id = 'patch_updates'", []).unwrap();
+        assert!(source_gate(&db, "patch_updates").unwrap_err().contains("missing or invalid"));
+        db.lock().execute("DELETE FROM settings WHERE key = 'service_paused'", []).unwrap();
+        assert!(service_paused(&db).unwrap_err().contains("missing"));
+        assert!(source_gate(&db, "nvd").is_err());
+
+        let db = Db::open_in_memory().unwrap();
+        db.lock().execute("UPDATE sources SET enabled = 2 WHERE id = 'patch_updates'", []).unwrap();
+        assert!(source_gate(&db, "patch_updates").is_err());
+        assert!(!source_enabled(&db, "patch_updates").unwrap());
+    }
+
+    #[tokio::test]
+    async fn engine_manual_sync_returns_gate_error_without_network() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        db.lock().execute("UPDATE sources SET enabled = 0 WHERE id = 'nvd'", []).unwrap();
+        let engine = crate::engine::Engine::new(db).unwrap();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            engine.run_source("nvd", true),
+        ).await.expect("disabled source must return immediately").unwrap();
+        assert!(!outcome.ok);
+        assert!(outcome.error.unwrap().contains("disabled"));
     }
 }

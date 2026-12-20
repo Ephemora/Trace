@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import React, { useEffect } from "react";
 import { Sidebar, Toasts, Topbar } from "./components/Shell";
 import { RouterProvider, matchRoute, navigate, useRoute } from "./lib/router";
 import { I18nProvider, useI18n } from "./lib/i18n";
@@ -18,15 +18,37 @@ import { AuditPage } from "./pages/Audit";
 import { ReportsPage } from "./pages/Reports";
 import { SystemPage } from "./pages/System";
 import { SettingsPage } from "./pages/Settings";
-import { Empty } from "./components/ui";
+import { Empty, ErrorState } from "./components/ui";
 import { Onboarding } from "./components/Onboarding";
+import { UpdateNotice } from "./components/UpdateNotice";
 import { Compass } from "lucide-react";
+
+class RouteErrorBoundary extends React.Component<{ children: React.ReactNode }, { error: Error | null }> {
+  state: { error: Error | null } = { error: null };
+  static getDerivedStateFromError(error: Error) { return { error }; }
+  render() {
+    if (this.state.error) {
+      return <ErrorState message={this.state.error.message || "Unexpected rendering error"} onRetry={() => window.location.reload()} />;
+    }
+    return this.props.children;
+  }
+}
 
 function Routes() {
   const route = useRoute();
   const path = route.path.replace(/\/+$/, "") || "/";
   const p = (t: string) => matchRoute(path, t);
   const { t } = useI18n();
+
+  useEffect(() => {
+    // A route change is a new context for screen-reader and keyboard users.
+    // Do not steal focus from an open modal (onboarding, drawer, confirm dialog).
+    if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+    const heading = document.querySelector<HTMLElement>("#content h1");
+    if (!heading) return;
+    heading.tabIndex = -1;
+    heading.focus({ preventScroll: true });
+  }, [path]);
 
   let page: React.ReactNode = null;
   if (path === "/") page = <OverviewPage />;
@@ -56,7 +78,7 @@ function Routes() {
       <div className="main">
         <Topbar />
         <AuthHint />
-        <main className="content" id="content" key={path}>{page}</main>
+        <main className="content" id="content" key={path}><RouteErrorBoundary key={path}>{page}</RouteErrorBoundary></main>
       </div>
       <Toasts />
       <Onboarding />
@@ -100,6 +122,7 @@ export default function App() {
         <RouterProvider>
           <Routes />
         </RouterProvider>
+        <UpdateNotice />
       </StoreProvider>
     </I18nProvider>
   );

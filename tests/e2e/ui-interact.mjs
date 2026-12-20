@@ -30,7 +30,7 @@ const base = `${uiRoot}/#`;
 const apiRoot = (process.env.EPHEMORA_API_URL || 'http://127.0.0.1:47820').replace(/\/+$/, '').replace(/\/api$/, '');
 const api = `${apiRoot}/api`;
 const TOKEN = process.env.EPHEMORA_API_TOKEN || '';
-const ah = TOKEN ? { 'X-Ephemora-Token': TOKEN } : {};
+const ah = { 'User-Agent': 'trace/e2e', ...(TOKEN ? { 'X-Ephemora-Token': TOKEN } : {}) };
 const get = async p => (await fetch(api + p, { headers: ah })).json();
 const SHOTS = path.join(process.env.TMPDIR || '/tmp', 'ephemora-e2e-shots');
 fs.mkdirSync(SHOTS, { recursive: true });
@@ -94,11 +94,13 @@ if (fid) {
   // previous run (then the app correctly hides "Add a note"). Reset it so the
   // flow below is testable on every run.
   await fetch(`${api}/findings/${fid}`, { method: 'PATCH', headers: { ...ah, 'Content-Type': 'application/json' }, body: JSON.stringify({ notes: null }) });
-  await p.goto(`${base}/findings/${fid}`, { waitUntil: 'networkidle' }); await p.waitForTimeout(1000);
+  await p.goto(`${base}/findings/${fid}`, { waitUntil: 'domcontentloaded' });
+  const addNote = p.getByRole('button', { name: /Add a note|Edit note/i }).first();
+  await addNote.waitFor({ state: 'visible', timeout: 15000 }).catch(() => {});
   await p.screenshot({ path: shot('finding'), fullPage: true });
-  const addNote = p.getByRole('button', { name: /Add a note/i }).first();
   if (await addNote.count()) { await addNote.click(); await p.waitForTimeout(300); }
   const ta = p.locator('textarea').first();
+  await ta.waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
   if (await ta.count()) {
     await ta.fill('UI smoke note: triaged, patch planned for Friday.');
     await p.getByRole('button', { name: /Save note/i }).first().click(); await p.waitForTimeout(900);
@@ -111,8 +113,8 @@ if (fid) {
 // 5. Reports: generate JSON/HTML download
 await p.goto(base + '/reports', { waitUntil: 'networkidle' }); await p.waitForTimeout(900);
 await p.screenshot({ path: shot('reports'), fullPage: true });
-const gen = p.getByRole('button', { name: /Generate|Build|Export|Preview/i }).first();
-check('reports action button exists', await gen.count() > 0);
+const gen = p.getByRole('button', { name: /Download .* as JSON/i }).first();
+check('reports JSON action button exists', await gen.count() > 0);
 if (await gen.count()) { await gen.click(); await p.waitForTimeout(1200); await p.screenshot({ path: shot('reports-after'), fullPage: true }); }
 
 // 6. Assets: add-project modal -> create new project pointing at examples/sample-app
@@ -132,4 +134,4 @@ await p.screenshot({ path: shot('assets-after'), fullPage: true });
 
 console.log(`\nUI interact: failures=${fails}, errors=${errs.length}`); errs.slice(0, 12).forEach(e => console.log('  ', e));
 await b.close();
-process.exit(fails ? 1 : 0);
+process.exit(fails > 0 || errs.length > 0 ? 1 : 0);

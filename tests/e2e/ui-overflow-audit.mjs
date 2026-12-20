@@ -28,7 +28,7 @@ const base = `${uiRoot}/#`;
 const apiRoot = (process.env.EPHEMORA_API_URL || 'http://127.0.0.1:47820').replace(/\/+$/, '').replace(/\/api$/, '');
 const api = `${apiRoot}/api`;
 const TOKEN = process.env.EPHEMORA_API_TOKEN || '';
-const ah = TOKEN ? { 'X-Ephemora-Token': TOKEN } : {};
+const ah = { 'User-Agent': 'trace/e2e', ...(TOKEN ? { 'X-Ephemora-Token': TOKEN } : {}) };
 const get = async p => (await fetch(api + p, { headers: ah })).json();
 const SHOTS = path.join(process.env.TMPDIR || '/tmp', 'ephemora-overflow-shots');
 fs.mkdirSync(SHOTS, { recursive: true });
@@ -59,12 +59,14 @@ const routes = [
   ['task-detail', tid ? `/remediation/tasks/${tid}` : '/remediation'],
   ['reports', '/reports'], ['system', '/system'], ['settings', '/settings'],
 ];
-const widths = [1440, 1100, 860];
+// The app enables rail mode automatically at <=860px; include narrow rail viewports.
+const widths = [1440, 1100, 860, 375, 320];
 
 const browser = await loadChromium().then(m => m.launch());
 let problems = 0;
 
 for (const width of widths) {
+  const railMode = width <= 860;
   const ctx = await browser.newContext({ viewport: { width, height: 940 }, deviceScaleFactor: 2 });
   if (TOKEN) await ctx.addInitScript(t => { try { sessionStorage.setItem('ephemora.apiToken', t); } catch {} }, TOKEN);
   await ctx.addInitScript(() => { try { localStorage.setItem('ephemora.onboarding', 'done'); } catch {} });
@@ -102,21 +104,38 @@ for (const width of widths) {
         const top = document.elementFromPoint(cx, cy);
         return !!top && (top === el || el.contains(top) || top.contains(el));
       };
+      // Inline elements can wrap onto several lines. Their bounding box is the
+      // union of those lines and can falsely intersect a neighbouring link;
+      // compare the actual text-node line boxes instead.
+      const textRects = el => {
+        // getClientRects preserves the individual line boxes of inline text.
+        // For block/line-clamped elements it can describe hidden overflow;
+        // their visible border box is the reliable comparison instead.
+        if (!getComputedStyle(el).display.startsWith('inline')) return [el.getBoundingClientRect()];
+        const rects = Array.from(el.getClientRects());
+        return rects.length ? rects : [el.getBoundingClientRect()];
+      };
       const pairs = [];
       for (let i = 0; i < els.length && pairs.length < 25; i++) {
         for (let j = i + 1; j < els.length && pairs.length < 25; j++) {
           const a = els[i], b = els[j];
           if (a.contains(b) || b.contains(a)) continue;
           if (!painted(a) || !painted(b)) continue;
-          const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
-          const ix = Math.min(ra.right, rb.right) - Math.max(ra.left, rb.left);
-          const iy = Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top);
-          if (ix > 8 && iy > 5) pairs.push({ a: describe(a), b: describe(b) });
+          const ra = textRects(a), rb = textRects(b);
+          const overlaps = ra.some(x => rb.some(y => {
+            const ix = Math.min(x.right, y.right) - Math.max(x.left, y.left);
+            const iy = Math.min(x.bottom, y.bottom) - Math.max(x.top, y.top);
+            return ix > 8 && iy > 5;
+          }));
+          if (overlaps) pairs.push({ a: describe(a), b: describe(b) });
         }
       }
-      return { docOverflow, pairs };
+      const railLabel = document.querySelector('.nav-item .nav-text');
+      const railActive = !!railLabel && getComputedStyle(railLabel).position === 'absolute';
+      return { docOverflow, pairs, railActive };
     });
     const flagged = [];
+    if (railMode && !res.railActive) flagged.push('rail mode not active');
     if (res.docOverflow > 2) flagged.push(`doc overflow +${res.docOverflow}px`);
     for (const p of res.pairs) {
       // Same-row neighbours that merely touch (<=12px) inside scroll
@@ -125,10 +144,10 @@ for (const width of widths) {
     }
     if (flagged.length) {
       problems++;
-      console.log(`FAIL ${width}px ${name.padEnd(20)} ${flagged.slice(0, 4).join(' | ')}`);
+      console.log(`FAIL ${railMode ? 'rail' : 'default'} ${width}px ${name.padEnd(20)} ${flagged.slice(0, 4).join(' | ')}`);
       await page.screenshot({ path: path.join(SHOTS, `${name}-${width}.png`), fullPage: false }).catch(() => {});
     } else {
-      console.log(` ok  ${width}px ${name}`);
+      console.log(` ok  ${railMode ? 'rail' : 'default'} ${width}px ${name}`);
     }
   }
   await ctx.close();
