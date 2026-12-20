@@ -8,7 +8,8 @@ use crate::models::*;
 use crate::sources::{sync_source, SyncOutcome};
 use crate::util::bool_col;
 use anyhow::Result;
-use chrono::{Duration, Utc};
+use crate::time_util::{format_rfc3339, now_utc};
+use time::{Duration, OffsetDateTime};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -274,10 +275,10 @@ impl Engine {
 
     pub async fn apply_retention(&self) -> Result<usize> {
         let days = self.db.setting_i64("retention_days", 365);
-        let cutoff = (Utc::now() - Duration::days(days)).to_rfc3339();
+        let cutoff = format_rfc3339(now_utc() - Duration::days(days));
         let c = self.db.lock();
         let n = c.execute("DELETE FROM feed_items WHERE detected_at < ?1", rusqlite::params![cutoff])?;
-        let _ = c.execute("DELETE FROM resource_samples WHERE ts < ?1", rusqlite::params![(Utc::now() - Duration::days(14)).to_rfc3339()]);
+        let _ = c.execute("DELETE FROM resource_samples WHERE ts < ?1", rusqlite::params![format_rfc3339(now_utc() - Duration::days(14))]);
         Ok(n)
     }
 
@@ -558,11 +559,11 @@ impl Engine {
         let c = self.db.lock();
         let rows: Vec<(String, f64, f64)> = c.prepare("SELECT ts, rss_mb, cpu_seconds FROM resource_samples ORDER BY ts DESC LIMIT ?1").ok().and_then(|mut s| s.query_map(rusqlite::params![limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok().map(|x| x.filter_map(|y| y.ok()).collect())).unwrap_or_default();
         let mut out: Vec<(String, f64, f64)> = Vec::new();
-        let mut prev: Option<(f64, chrono::DateTime<Utc>)> = None;
+        let mut prev: Option<(f64, OffsetDateTime)> = None;
         for (ts, rss, cpu) in rows.into_iter().rev() {
             let dt = parse_dt(&ts);
             let pct = match (prev, dt) {
-                (Some((pc, pt)), Some(d)) => { let secs = (d - pt).num_milliseconds().max(500) as f64 / 1000.0; ((cpu - pc).max(0.0) / secs * 100.0).min(100.0) }
+                (Some((pc, pt)), Some(d)) => { let secs = (d - pt).whole_milliseconds().max(500) as f64 / 1000.0; ((cpu - pc).max(0.0) / secs * 100.0).min(100.0) }
                 _ => 0.0,
             };
             if let Some(d) = dt { prev = Some((cpu, d)); }
@@ -618,14 +619,14 @@ impl Engine {
         let mut next: Option<(String, String)> = None;
         for s in &st.sources {
             if !s.enabled { continue; }
-            let due = parse_dt(s.last_run_at.as_deref().unwrap_or("")).map(|d| d + Duration::minutes(s.interval_minutes)).unwrap_or_else(Utc::now);
-            let due_s = due.to_rfc3339();
+            let due = parse_dt(s.last_run_at.as_deref().unwrap_or("")).map(|d| d + Duration::minutes(s.interval_minutes)).unwrap_or_else(now_utc);
+            let due_s = format_rfc3339(due);
             if next.as_ref().map(|(_, t)| due_s < *t).unwrap_or(true) { next = Some((s.name.clone(), due_s)); }
         }
         st.next_source = next;
         // strict gate: string values must never open the scan gate
         st.next_scan = if self.db.setting_bool_strict("auto_scans", false) { next_scan(&self.db) } else { None };
-        let up = parse_dt(&self.started_at).map(|d| (Utc::now() - d).num_seconds()).unwrap_or(0);
+        let up = parse_dt(&self.started_at).map(|d| (now_utc() - d).whole_seconds()).unwrap_or(0);
         st.uptime_seconds = up;
         st.rss_mb = rss_mb();
         st.cpu_percent = match (self.t0, cpu_times(), up) {
@@ -642,7 +643,7 @@ impl Engine {
         let prev: Option<(f64, String)> = c.query_row("SELECT cpu_seconds, ts FROM resource_samples ORDER BY ts DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).ok();
         let cpu_pct = match prev {
             Some((p, ts)) => {
-                let dt = parse_dt(&ts).map(|t| (Utc::now() - t).num_seconds().max(1) as f64).unwrap_or(1.0);
+                let dt = parse_dt(&ts).map(|t| (now_utc() - t).whole_seconds().max(1) as f64).unwrap_or(1.0);
                 ((now_cpu - p).max(0.0) / dt * 100.0).min(100.0)
             }
             None => 0.0,
@@ -1075,7 +1076,7 @@ mod tests {
     #[test]
     fn apply_retention_removes_only_old_feed_items() {
         let (_dir, eng) = engine();
-        let old_ts = (Utc::now() - Duration::days(400)).to_rfc3339();
+        let old_ts = format_rfc3339(now_utc() - Duration::days(400));
         let new_ts = now();
         {
             let c = eng.db.lock();
@@ -1151,6 +1152,15 @@ mod tests {
         let ts = now();
         let active_project = new_id();
         let stale_project = new_id();
+        // Use a real, reaped child PID instead of a hard-coded value such as
+        // u32::MAX. Different operating systems classify that value differently.
+        let mut child = if cfg!(windows) {
+            std::process::Command::new("cmd").args(["/C", "exit", "0"]).spawn().unwrap()
+        } else {
+            std::process::Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap()
+        };
+        let dead_pid = child.id();
+        child.wait().unwrap();
         {
             let c = eng.db.lock();
             for project in [&active_project, &stale_project] {
@@ -1162,7 +1172,7 @@ mod tests {
             ).unwrap();
             c.execute(
                 "INSERT INTO scan_runs (id, project_id, status, trigger, started_at, owner_id, owner_pid) VALUES ('stale-run', ?1, 'running', 'test', ?2, 'dead-engine', ?3)",
-                params![stale_project, ts, i64::from(u32::MAX)],
+                params![stale_project, ts, i64::from(dead_pid)],
             ).unwrap();
             c.execute("INSERT INTO scan_progress (project_id, run_id, step) VALUES (?1, 'active-run', 'active')", params![active_project]).unwrap();
             c.execute("INSERT INTO scan_progress (project_id, run_id, step) VALUES (?1, 'stale-run', 'stale')", params![stale_project]).unwrap();

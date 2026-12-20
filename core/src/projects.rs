@@ -610,7 +610,7 @@ pub fn due_scheduled_projects(db: &Db) -> Result<Vec<String>> {
     let rows = stmt.query_map(params![now_ts], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut due = Vec::new();
     for (pid, next) in rows {
-        let ok = next.and_then(|n| parse_dt(&n)).map(|d| d <= chrono::Utc::now()).unwrap_or(true);
+        let ok = next.and_then(|n| parse_dt(&n)).map(|d| d <= crate::time_util::now_utc()).unwrap_or(true);
         if ok { due.push(pid); }
     }
     Ok(due)

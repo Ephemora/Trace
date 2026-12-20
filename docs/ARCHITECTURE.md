@@ -54,8 +54,8 @@ TRACE by Ephemora is a single Rust workspace and a React front end. The interfac
 - `lib.rs::run()`: opens `configured_db_path()` (`EPHEMORA_DB`, then `EPHEMORA_DATA_DIR`, then the default), while `data_dir` remains the central `paths::data_dir()` rather than a custom DB parent. It creates the engine and a per-process API token. `api_startup` reserves a loopback `TcpListener`, transfers it directly to `serve_bound_listener`, and requires authenticated positive and negative readiness probes before the main window is created. The initialization script then injects `window.__EPHEMORA_API_PORT__`, `window.__EPHEMORA_API_TOKEN__` and `window.__EPHEMORA_SHELL__` before page scripts run. The setup then builds the tray menu (`O` normal / `O` new / `O!` critical states, Pause, navigation, Quit), starts `engine.run_loop()` and a `status_task` that re-renders the tray from `Status`, updates the macOS dock badge and shows native notifications for new unread notification rows.
 - Closing the window hides it (the engine keeps running in the tray); Quit exits.
 - Tray title is `O` or `O!`; the icon is a template PNG (`icons/tray-template@2x.png`) so macOS tints it for light/dark menu bars.
-- Tauri commands used by the UI through `src/lib/api.ts`: `shell_tools`, `shell_platform`, `shell_background_get`, `shell_keep_running_set`, `shell_notify_test`, `shell_window`, `shell_meta`.
-- Capabilities in `capabilities/default.json` allow only the window, dialog, opener and notification permissions the UI uses.
+- Tauri commands used by the UI through `src/lib/api.ts`: `shell_tools`, `shell_platform`, `shell_background_get`, `shell_keep_running_set`, `shell_notify_test`, `shell_window`, `shell_meta`, `shell_save_file`, `shell_preview_file` and `shell_open_external`.
+- Capabilities in `capabilities/default.json` allow only the window and dialog permissions the UI uses. External URLs and preview files use validated shell commands; no opener or notification plugin permissions are granted.
 
 ### `src/` — the interface
 

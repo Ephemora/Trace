@@ -12,21 +12,21 @@ All three read the same SQLite database, so you can scan from the CLI, fix from 
 
 ## 0. Beta distribution
 
-The source repository is public. The working-tree metadata is `0.1.1-beta.1` (beta/prerelease); this is not a stable release. Prebuilt bundles and release channels are maintained separately by the maintainer. No prebuilt `v0.1.1-beta.1` download is claimed here.
+The source repository and the `v0.1.1-beta.1` prerelease are public. The working-tree metadata is `0.1.1-beta.1` (beta/prerelease); this is not a stable release. Prebuilt bundles are distributed through that prerelease, separately from source builds.
 
-For a maintainer-provided bundle, no toolchain is needed. Use the asset names and verification steps below; otherwise continue with the source installation.
+Download the assets from [the beta prerelease](https://github.com/Ephemora/Trace/releases/tag/v0.1.1-beta.1). No toolchain is needed for a maintainer-provided bundle. Use the asset names and verification steps below; otherwise continue with the source installation.
 
 - **Assets:** `EPHEMORA-TRACE_<version>_aarch64.dmg` (macOS Apple Silicon), `…_x64.dmg` (macOS Intel), `…_x64-setup.exe` / `…_x64.msi` (Windows 10+), `…_amd64.AppImage` / `…_amd64.deb` (Linux x86_64), plus `SHA256SUMS.txt`
 - **Verify before opening (macOS/Linux):** `cd` to the download folder and run `shasum -a 256 -c SHA256SUMS.txt` — every line should report `OK`. Do this before bypassing Gatekeeper.
 - **Verify before opening (Windows PowerShell):** compare each asset with the checksum file, for example `Get-FileHash .\EPHEMORA-TRACE_<version>_x64-setup.exe -Algorithm SHA256`; the `Hash` value must equal the corresponding entry in `SHA256SUMS.txt`. Repeat for every downloaded asset.
-- **macOS:** the release pipeline requires codesign, notarization and stapling verification. For an unsigned local build only, open the app once and allow it under *System Settings → Privacy & Security* → **"Open Anyway"** if macOS blocks it.
+- **macOS beta:** prerelease bundles are unsigned/ad-hoc and are not notarized. Gatekeeper may block them or ask for explicit approval. Verify `SHA256SUMS.txt` first, and only use *System Settings → Privacy & Security* → **"Open Anyway"** for a download you trust. Stable releases require codesign, notarization, stapling and Gatekeeper verification.
 
 Prebuilt users can diagnose the installation without a separate CLI: open **System → Diagnostics** for the actual database path, engine status, source errors, scanner availability and recent errors. The update card offers **Later** and **Disable automatic checks**. To update, install the newer maintainer-provided bundle, verify `SHA256SUMS.txt`, and replace the app bundle; the prebuilt update channel is maintained separately by the maintainer. Your database is migrated forward automatically. Everything below describes building from source.
 
 ## 1. Requirements
 
 - **Rust** 1.94 or newer (candidate MSRV for desktop/workspace; `rustup` recommended) with a C compiler (`cc`, `clang` or `gcc`; MSVC build tools on Windows). SQLite is bundled — no system dependency.
-- **Node.js** 20 or newer with npm.
+- **Node.js** 22.12 or newer with npm (Vitest 5 requires Node 22.12+).
 - **Tauri 2 platform prerequisites**:
   - **macOS**: Xcode Command Line Tools (`xcode-select --install`). No extra packages.
   - **Windows**: Microsoft C++ Build Tools + WebView2 (installed by Windows 11 and recent Windows 10).
@@ -93,6 +93,8 @@ Outputs:
 - Linux: `target/release/bundle/deb/*.deb`, `target/release/bundle/appimage/*.AppImage`, `target/release/bundle/rpm/*.rpm`
 
 The CLI binary is at `target/release/trace`.
+
+For an unsigned macOS beta bundle, use `npm run tauri build -- --no-sign`. The release workflow uses this mode only for prereleases; stable macOS releases must use the normal codesign, notarization and stapling path.
 
 ## 5. Where data lives
 

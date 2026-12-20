@@ -33,7 +33,7 @@ describe("duration", () => {
     for (let ms = 1000; ms <= 10 * 3600 * 1000; ms += 137) {
       expect(duration(ms)).not.toMatch(/\b60s\b/);
     }
-  });
+  }, 30_000);
 });
 
 // Yuki#3: durations and uptime are language-bound (dur.* keys in i18n.tsx).

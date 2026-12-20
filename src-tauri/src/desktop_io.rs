@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use tauri::AppHandle;
 use tauri_plugin_dialog::DialogExt as _;
+use url::Url;
 
 const PREVIEW_DIR_PREFIX: &str = "ephemora-trace-preview-";
 
@@ -260,6 +261,28 @@ pub async fn shell_save_file(
     }))
 }
 
+fn validate_external_url(url: &str) -> Result<String, String> {
+    let lowercase = url.to_ascii_lowercase();
+    if !lowercase.starts_with("http://") && !lowercase.starts_with("https://") {
+        return Err("external URL must use HTTP or HTTPS".into());
+    }
+    let parsed = Url::parse(url).map_err(|_| "invalid external URL".to_string())?;
+    if parsed.host_str().is_none() {
+        return Err("external URL must include a host".into());
+    }
+    Ok(parsed.to_string())
+}
+
+#[tauri::command]
+pub async fn shell_open_external(url: String) -> Result<(), String> {
+    let url = validate_external_url(&url)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        open::that(&url).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| format!("external opener task failed: {error}"))?
+}
+
 /// Write authenticated HTML/PDF bytes to a private, unique temporary location
 /// and open that local file with the OS default viewer.  No `blob:` URL or
 /// unauthenticated remote URL is passed to the opener.
@@ -296,8 +319,7 @@ pub async fn shell_preview_file(filename: String, data: Vec<u8>) -> Result<Value
 
     let open_path = artifact.path.clone();
     let open_result = tauri::async_runtime::spawn_blocking(move || {
-        tauri_plugin_opener::open_path(&open_path, None::<&str>)
-            .map_err(|error| error.to_string())
+        open::that(&open_path).map_err(|error| error.to_string())
     })
     .await;
     let open_result = match open_result {
@@ -328,6 +350,22 @@ pub async fn shell_preview_file(filename: String, data: Vec<u8>) -> Result<Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_urls_are_limited_to_http_and_https() {
+        for valid in ["https://example.com/advisory", "http://127.0.0.1:47820/help"] {
+            assert!(validate_external_url(valid).is_ok(), "rejected {valid}");
+        }
+        for invalid in [
+            "blob:internal-preview",
+            "file:///etc/passwd",
+            "ftp://example.com/file",
+            "https://",
+            "http:example.com",
+        ] {
+            assert!(validate_external_url(invalid).is_err(), "accepted {invalid}");
+        }
+    }
 
     fn test_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

@@ -18,7 +18,7 @@ path = "src/bin/trace.rs"
 flate2 = "1"
 anyhow = "1"
 axum = { version = "0.8", features = ["json", "query"] }
-chrono = { version = "0.4", features = ["serde"] }
+time = { version = "0.3", features = ["formatting", "parsing", "serde", "macros"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures = "0.3"
 # glob is already in the dependency tree (via tauri); using it here adds no new package

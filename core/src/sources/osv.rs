@@ -6,6 +6,8 @@
 
 use crate::cve::{effective_severity, get_cve, merge_cve, normalize_cve_id, upsert_cve};
 use crate::db::{now, Db};
+use crate::time_util::{now_utc, parse_rfc3339};
+use time::{Duration, UtcOffset};
 use crate::feed::{ingest_batch, NewFeedItem};
 use crate::models::*;
 use crate::util::{clean_text, truncate};
@@ -183,7 +185,7 @@ pub fn parse_osv(v: &Value) -> Option<OsvVuln> {
 fn record_not_older(incoming: Option<&str>, stored: Option<&str>) -> bool {
     let Some(incoming) = incoming.map(str::trim).filter(|s| !s.is_empty()) else { return false };
     let Some(stored) = stored.map(str::trim).filter(|s| !s.is_empty()) else { return true };
-    match (chrono::DateTime::parse_from_rfc3339(incoming), chrono::DateTime::parse_from_rfc3339(stored)) {
+    match (parse_rfc3339(incoming), parse_rfc3339(stored)) {
         (Ok(a), Ok(b)) => a >= b,
         _ => incoming >= stored,
     }
@@ -346,9 +348,9 @@ pub async fn sync_structured(db: &Db, client: &reqwest::Client) -> Result<Source
         if let Some(x) = osv_eco(e) { if !stream_ecos.contains(&x) && x != "Debian" { stream_ecos.push(x); } }
     }
     if stream_ecos.is_empty() { stream_ecos = vec!["npm", "PyPI", "Go"]; }
-    let last_poll = state.get("last_poll").and_then(|v| v.as_str()).and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&chrono::Utc));
-    let window_end = chrono::Utc::now() - chrono::Duration::minutes(2);
-    let poll_start = last_poll.unwrap_or_else(|| window_end - chrono::Duration::hours(if had_state { 2 } else { 6 }));
+    let last_poll = state.get("last_poll").and_then(|v| v.as_str()).and_then(|s| parse_rfc3339(s).ok()).map(|d| d.to_offset(UtcOffset::UTC));
+    let window_end = now_utc() - Duration::minutes(2);
+    let poll_start = last_poll.unwrap_or_else(|| window_end - Duration::hours(if had_state { 2 } else { 6 }));
     if window_end > poll_start {
         for eco in &stream_ecos {
             let after = format_nvd_time(poll_start).replace(".000Z", "Z");

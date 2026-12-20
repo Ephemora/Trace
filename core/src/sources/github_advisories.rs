@@ -2,6 +2,7 @@
 
 use crate::cve::{merge_cve, normalize_cve_id, upsert_cve, get_cve};
 use crate::db::{now, to_json, Db};
+use crate::time_util::{format_datetime_seconds_utc, format_rfc3339, now_utc};
 use crate::feed::{ingest_batch, NewFeedItem};
 use crate::models::*;
 use crate::util::{clean_text, truncate};
@@ -14,7 +15,7 @@ pub async fn sync_structured(db: &Db, client: &reqwest::Client) -> Result<Source
     let mut since = state.get("last_updated").and_then(|v| v.as_str()).map(|s| s.to_string());
     let had_state = state.get("initialized").and_then(|v| v.as_bool()).unwrap_or(false);
     if !had_state && since.is_none() {
-        since = Some((chrono::Utc::now() - chrono::Duration::hours(48)).format("%Y-%m-%dT%H:%M:%SZ").to_string());
+        since = Some(format_datetime_seconds_utc(now_utc() - time::Duration::hours(48)));
     }
     let mut fetched = 0i64;
     let mut items: Vec<NewFeedItem> = Vec::new();
@@ -91,7 +92,7 @@ pub async fn sync_structured(db: &Db, client: &reqwest::Client) -> Result<Source
                     cve_id: cve.clone(), other_id: Some(ghsa.clone()),
                     title: format!("{} — advisory updated on GitHub", cve.clone().unwrap_or_else(|| ghsa.clone())),
                     summary: truncate(&advisory.body.clone().unwrap_or_default(), 300), severity: Some(sev.clone()),
-                    affected_products: products.clone(), original_link: Some(link.clone()), published_at: Some(chrono::Utc::now().to_rfc3339()),
+                    affected_products: products.clone(), original_link: Some(link.clone()), published_at: Some(format_rfc3339(now_utc())),
                     ..Default::default()
                 });
             }

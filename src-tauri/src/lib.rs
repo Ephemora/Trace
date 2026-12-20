@@ -15,7 +15,6 @@ use std::sync::Arc;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
-use tauri_plugin_notification::NotificationExt as _;
 
 mod api_startup;
 mod desktop_io;
@@ -23,9 +22,8 @@ mod notifications;
 #[cfg(debug_assertions)]
 mod native_e2e;
 
-// tauri-plugin-opener is initialized below for the webview's JS `open_url`
-// command, which enforces the plugin scope. No Rust code calls the unchecked
-// `Opener` methods (`OpenerExt` is deliberately not imported) — see audit M-04.
+// External URLs and preview files are opened through the validated shell
+// commands below. No unchecked opener plugin scope is exposed to the webview.
 
 struct Shell {
     db: Arc<Db>,
@@ -361,15 +359,24 @@ fn shell_keep_running_set(db_state: State<'_, Arc<Shell>>, enabled: bool) -> Res
     Ok(json!({"keep_running_on_close": enabled}))
 }
 
+fn show_native_notification(title: &str, body: &str) -> Result<(), String> {
+    notify_rust::Notification::new()
+        .summary(title)
+        .body(body)
+        .show()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
-async fn shell_notify_test(app: AppHandle, db_state: State<'_, Arc<Shell>>) -> Result<(), String> {
+async fn shell_notify_test(db_state: State<'_, Arc<Shell>>) -> Result<(), String> {
     let lang = db_state.db.get_setting("ui_lang").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "en".into());
     let body = match lang.as_str() {
         "de" => "Native Benachrichtigungen funktionieren. Du hörst nur dann von mir, wenn es wichtig ist.",
         "ja" => "ネイティブ通知は正常に動作しています。重要なときだけお知らせします。",
         _ => "Native notifications are working. You will only hear from me when it matters.",
     };
-    app.notification().builder().title("EPHEMORA TRACE").body(body).show().map_err(|e| e.to_string())
+    show_native_notification("EPHEMORA TRACE", body)
 }
 
 #[tauri::command]
@@ -405,12 +412,7 @@ async fn status_task(app: AppHandle, shell: Arc<Shell>) {
         let st = shell.engine.refresh_status();
         apply_tray(&app, &shell, &st);
         if let Err(error) = notifications::dispatch(&shell.db, &shell.last_notified_id, |title, body| {
-            app.notification()
-                .builder()
-                .title(title)
-                .body(body)
-                .show()
-                .map_err(|error| error.to_string())
+            show_native_notification(title, body)
         }) {
             // Keep polling: a transient DB or OS error must not permanently
             // disable notifications.  The dispatcher has not advanced the
@@ -511,8 +513,6 @@ pub fn run() {
     let context = native_e2e::configure_context(context);
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_notification::init())
         .manage(shell.clone())
         .on_window_event(|window, ev| {
             if let WindowEvent::CloseRequested { api, .. } = ev {
@@ -539,7 +539,7 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![shell_tools, shell_platform, shell_notify_test, shell_window, shell_meta, shell_background_get, shell_keep_running_set, desktop_io::shell_save_file, desktop_io::shell_preview_file])
+        .invoke_handler(tauri::generate_handler![shell_tools, shell_platform, shell_notify_test, shell_window, shell_meta, shell_background_get, shell_keep_running_set, desktop_io::shell_save_file, desktop_io::shell_preview_file, desktop_io::shell_open_external])
         .setup(move |app| {
             let handle = app.handle().clone();
             // Per-process session token: the webview gets it through the injected

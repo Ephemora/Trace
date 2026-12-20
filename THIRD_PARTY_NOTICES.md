@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-TRACE by Ephemora (the application, CLI and bundled assets) is licensed under the Functional Source License, Version 1.1, ALv2 Future License (see [LICENSE.md](LICENSE.md)). This file lists the third-party components bundled with or compiled into TRACE by Ephemora and their licenses. It was generated on 2026-12-17.
+TRACE by Ephemora (the application, CLI and bundled assets) is licensed under the Functional Source License, Version 1.1, ALv2 Future License (see [LICENSE.md](LICENSE.md)). This file lists the third-party components bundled with or compiled into TRACE by Ephemora and their licenses. It was generated on 2026-12-20.
 
 This is an inventory of bundled components, not legal advice. Full license texts for Rust crates and npm packages ship with their source distributions (crates.io / npm) and are also present in `~/.cargo/registry/src/` and `node_modules/` after a local build.
 
@@ -40,23 +40,22 @@ These packages are declared in `devDependencies` (Tauri APIs) but are imported b
 | --- | --- | --- |
 | `@tauri-apps/api` | 2.13.0 | Apache-2.0 OR MIT |
 | `@tauri-apps/plugin-dialog` | 2.9.0 | MIT OR Apache-2.0 |
-| `@tauri-apps/plugin-opener` | 2.7.3 | MIT OR Apache-2.0 |
 
 The remaining devDependencies (`typescript`, `vite`, `@vitejs/plugin-react`, `@types/react`, `@types/react-dom`, `@tauri-apps/cli`) are build tools only and are not redistributed in the application bundles. License texts for all npm packages are in each package's directory under `node_modules/`.
 
 ## Rust crates
 
-TRACE by Ephemora links **529 third-party Rust crates** into the engine, CLI and desktop shell (workspace members `ephemora-core` and `ephemora-trace` are first-party and excluded). The list covers every crate reachable from the workspace in `Cargo.lock` and `cargo metadata` across all supported targets (macOS, Windows, Linux); platform-specific crates are only linked on their respective targets (`sqlite-wasm-rs` and `rsqlite-vfs` are only built for wasm32 targets and are not linked on desktop platforms).
+TRACE by Ephemora links **494 third-party Rust crates** into the engine, CLI and desktop shell (workspace members `ephemora-core` and `ephemora-trace` are first-party and excluded). The list covers every crate reachable from the workspace in `Cargo.lock` and `cargo metadata` across all supported targets (macOS, Windows, Linux); platform-specific crates are only linked on their respective targets (`sqlite-wasm-rs` and `rsqlite-vfs` are only built for wasm32 targets and are not linked on desktop platforms).
 
 ### License summary
 
 | Crates | SPDX license expression |
 | ---: | --- |
-| 235 | `MIT OR Apache-2.0` |
-| 134 | `MIT` |
-| 52 | `Apache-2.0 OR MIT` |
-| 20 | `Zlib OR Apache-2.0 OR MIT` |
+| 223 | `MIT OR Apache-2.0` |
+| 124 | `MIT` |
+| 41 | `Apache-2.0 OR MIT` |
 | 18 | `Unicode-3.0` |
+| 18 | `Zlib OR Apache-2.0 OR MIT` |
 | 15 | `MIT/Apache-2.0` |
 | 5 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` |
 | 5 | `MPL-2.0` |
@@ -102,27 +101,17 @@ TRACE by Ephemora links **529 third-party Rust crates** into the engine, CLI and
 | `aho-corasick` | 1.1.5 | Unlicense OR MIT |
 | `alloc-no-stdlib` | 3.0.0 | BSD-3-Clause |
 | `alloc-stdlib` | 0.3.0 | BSD-3-Clause |
-| `android_system_properties` | 0.1.7 | MIT OR Apache-2.0 |
 | `anstream` | 1.0.1 | MIT OR Apache-2.0 |
 | `anstyle` | 1.0.15 | MIT OR Apache-2.0 |
 | `anstyle-parse` | 1.0.1 | MIT OR Apache-2.0 |
 | `anstyle-query` | 1.1.6 | MIT OR Apache-2.0 |
 | `anstyle-wincon` | 3.0.12 | MIT OR Apache-2.0 |
 | `anyhow` | 1.0.105 | MIT OR Apache-2.0 |
-| `async-broadcast` | 0.7.2 | MIT OR Apache-2.0 |
 | `async-channel` | 2.5.0 | Apache-2.0 OR MIT |
-| `async-executor` | 1.14.1 | Apache-2.0 OR MIT |
-| `async-io` | 2.6.0 | Apache-2.0 OR MIT |
-| `async-lock` | 3.5.0 | Apache-2.0 OR MIT |
-| `async-process` | 2.6.0 | Apache-2.0 OR MIT |
-| `async-recursion` | 1.2.0 | MIT OR Apache-2.0 |
-| `async-signal` | 0.2.15 | Apache-2.0 OR MIT |
-| `async-task` | 4.8.0 | Apache-2.0 OR MIT |
 | `async-trait` | 0.1.92 | MIT OR Apache-2.0 |
 | `atk` | 0.19.0 | MIT |
 | `atk-sys` | 0.19.0 | MIT |
 | `atomic-waker` | 1.1.2 | Apache-2.0 OR MIT |
-| `auto-launch` | 0.6.1 | MIT |
 | `autocfg` | 1.5.2 | Apache-2.0 OR MIT |
 | `axum` | 0.8.9 | MIT |
 | `axum-core` | 0.5.6 | MIT |
@@ -135,7 +124,6 @@ TRACE by Ephemora links **529 third-party Rust crates** into the engine, CLI and
 | `block-buffer` | 0.10.4 | MIT OR Apache-2.0 |
 | `block-buffer` | 0.12.2 | MIT OR Apache-2.0 |
 | `block2` | 0.6.2 | MIT |
-| `blocking` | 1.7.0 | Apache-2.0 OR MIT |
 | `brotli` | 9.1.5 | BSD-3-Clause AND MIT |
 | `brotli-decompressor` | 6.4.2 | BSD-3-Clause/MIT |
 | `bumpalo` | 3.20.4 | MIT OR Apache-2.0 |
@@ -156,7 +144,6 @@ TRACE by Ephemora links **529 third-party Rust crates** into the engine, CLI and
 | `cfg-if` | 1.0.5 | MIT OR Apache-2.0 |
 | `cfg_aliases` | 0.2.2 | MIT |
 | `chacha20` | 0.10.2 | MIT OR Apache-2.0 |
-| `chrono` | 0.4.46 | MIT OR Apache-2.0 |
 | `clap` | 4.6.10 | MIT OR Apache-2.0 |
 | `clap_builder` | 4.6.10 | MIT OR Apache-2.0 |
 | `clap_derive` | 4.6.9 | MIT OR Apache-2.0 |
@@ -189,7 +176,6 @@ TRACE by Ephemora links **529 third-party Rust crates** into the engine, CLI and
 | `derive_more-impl` | 2.1.1 | MIT |
 | `digest` | 0.10.7 | MIT OR Apache-2.0 |
 | `digest` | 0.11.3 | MIT OR Apache-2.0 |
-| `dirs` | 6.0.0 | MIT OR Apache-2.0 |
 | `dirs` | 7.0.0 | MIT OR Apache-2.0 |
 | `dirs-sys` | 0.5.0 | MIT OR Apache-2.0 |
 | `dispatch2` | 0.3.1 | Zlib OR Apache-2.0 OR MIT |
@@ -205,8 +191,6 @@ TRACE by Ephemora links **529 third-party Rust crates** into the engine, CLI and
 | `embed-resource` | 3.0.12 | MIT |
 | `embed_plist` | 1.2.2 | MIT OR Apache-2.0 |
 | `endi` | 1.1.1 | MIT |
-| `enumflags2` | 0.7.12 | MIT OR Apache-2.0 |
-| `enumflags2_derive` | 0.7.12 | MIT OR Apache-2.0 |
 | `equivalent` | 1.0.3 | Apache-2.0 OR MIT |
 | `erased-serde` | 0.4.12 | MIT OR Apache-2.0 |
 | `errno` | 0.3.15 | MIT OR Apache-2.0 |
@@ -260,7 +244,6 @@ TRACE by Ephemora links **529 third-party Rust crates** into the engine, CLI and
 | `hashbrown` | 0.17.2 | MIT OR Apache-2.0 |
 | `hashlink` | 0.12.3 | MIT OR Apache-2.0 |
 | `heck` | 0.5.0 | MIT OR Apache-2.0 |
-| `hermit-abi` | 0.5.3 | MIT OR Apache-2.0 |
 | `hex` | 0.4.3 | MIT OR Apache-2.0 |
 | `html5ever` | 0.40.1 | MIT OR Apache-2.0 |
 | `http` | 1.6.0 | MIT OR Apache-2.0 |
@@ -272,8 +255,6 @@ TRACE by Ephemora links **529 third-party Rust crates** into the engine, CLI and
 | `hyper` | 1.13.1 | MIT |
 | `hyper-rustls` | 0.27.11 | Apache-2.0 OR ISC OR MIT |
 | `hyper-util` | 0.1.22 | MIT |
-| `iana-time-zone` | 0.1.65 | MIT OR Apache-2.0 |
-| `iana-time-zone-haiku` | 0.1.2 | MIT OR Apache-2.0 |
 | `ico` | 0.6.0 | MIT |
 | `icu_collections` | 2.4.0 | Unicode-3.0 |
 | `icu_locale_core` | 2.4.0 | Unicode-3.0 |
@@ -334,7 +315,6 @@ TRACE by Ephemora links **529 third-party Rust crates** into the engine, CLI and
 | `ndk-context` | 0.1.1 | MIT OR Apache-2.0 |
 | `ndk-sys` | 0.6.0+11769913 | MIT OR Apache-2.0 |
 | `new_debug_unreachable` | 1.0.6 | MIT |
-| `nix` | 0.31.4 | MIT |
 | `notify-rust` | 4.19.0 | MIT OR Apache-2.0 |
 | `nu-ansi-term` | 0.50.3 | MIT |
 | `num-conv` | 0.2.2 | MIT OR Apache-2.0 |
@@ -355,8 +335,6 @@ TRACE by Ephemora links **529 third-party Rust crates** into the engine, CLI and
 | `objc2-foundation` | 0.3.2 | MIT |
 | `objc2-io-surface` | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | `objc2-quartz-core` | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
-| `objc2-security` | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
-| `objc2-service-management` | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | `objc2-ui-kit` | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | `objc2-uniform-type-identifiers` | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | `objc2-user-notifications` | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
@@ -366,7 +344,6 @@ TRACE by Ephemora links **529 third-party Rust crates** into the engine, CLI and
 | `open` | 5.4.5 | MIT |
 | `option-ext` | 0.2.0 | MPL-2.0 |
 | `ordered-stream` | 0.2.0 | MIT OR Apache-2.0 |
-| `os_info` | 3.15.0 | MIT |
 | `pango` | 0.22.9 | MIT |
 | `pango-sys` | 0.22.11 | MIT |
 | `parking` | 2.2.1 | Apache-2.0 OR MIT |
@@ -379,11 +356,9 @@ TRACE by Ephemora links **529 third-party Rust crates** into the engine, CLI and
 | `phf_macros` | 0.14.0 | MIT |
 | `phf_shared` | 0.14.0 | MIT |
 | `pin-project-lite` | 0.2.19 | Apache-2.0 OR MIT |
-| `piper` | 0.2.5 | MIT OR Apache-2.0 |
 | `pkg-config` | 0.3.34 | MIT OR Apache-2.0 |
 | `plist` | 1.10.5 | MIT |
 | `png` | 0.18.1 | MIT OR Apache-2.0 |
-| `polling` | 3.12.0 | Apache-2.0 OR MIT |
 | `potential_utf` | 0.1.6 | Unicode-3.0 |
 | `powerfmt` | 0.2.1 | MIT OR Apache-2.0 |
 | `precomputed-hash` | 0.1.1 | MIT |
@@ -450,7 +425,6 @@ TRACE by Ephemora links **529 third-party Rust crates** into the engine, CLI and
 | `siphasher` | 1.0.5 | MIT OR Apache-2.0 |
 | `slab` | 0.4.12 | MIT |
 | `smallvec` | 1.16.6 | MIT OR Apache-2.0 |
-| `smappservice-rs` | 0.1.3 | MIT |
 | `socket2` | 0.6.7 | MIT OR Apache-2.0 |
 | `soup3` | 0.9.0 | MIT |
 | `soup3-sys` | 0.9.0 | MIT |
@@ -476,11 +450,8 @@ TRACE by Ephemora links **529 third-party Rust crates** into the engine, CLI and
 | `tauri-codegen` | 2.8.1 | Apache-2.0 OR MIT |
 | `tauri-macros` | 2.8.1 | Apache-2.0 OR MIT |
 | `tauri-plugin` | 2.8.1 | Apache-2.0 OR MIT |
-| `tauri-plugin-autostart` | 2.7.0 | Apache-2.0 OR MIT |
 | `tauri-plugin-dialog` | 2.9.0 | Apache-2.0 OR MIT |
 | `tauri-plugin-fs` | 2.8.0 | Apache-2.0 OR MIT |
-| `tauri-plugin-notification` | 2.8.1 | Apache-2.0 OR MIT |
-| `tauri-plugin-opener` | 2.7.3 | Apache-2.0 OR MIT |
 | `tauri-runtime` | 2.13.1 | Apache-2.0 OR MIT |
 | `tauri-runtime-wry` | 2.14.0 | Apache-2.0 OR MIT |
 | `tauri-utils` | 2.11.1 | Apache-2.0 OR MIT |
@@ -572,7 +543,6 @@ TRACE by Ephemora links **529 third-party Rust crates** into the engine, CLI and
 | `windows-link` | 0.101.0 | MIT OR Apache-2.0 |
 | `windows-link` | 0.2.1 | MIT OR Apache-2.0 |
 | `windows-numerics` | 0.3.1 | MIT OR Apache-2.0 |
-| `windows-registry` | 0.6.1 | MIT OR Apache-2.0 |
 | `windows-result` | 0.4.1 | MIT OR Apache-2.0 |
 | `windows-strings` | 0.5.1 | MIT OR Apache-2.0 |
 | `windows-sys` | 0.101.0 | MIT OR Apache-2.0 |
@@ -607,11 +577,8 @@ TRACE by Ephemora links **529 third-party Rust crates** into the engine, CLI and
 | `x11-dl` | 2.21.0 | MIT |
 | `yoke` | 0.8.4 | Unicode-3.0 |
 | `yoke-derive` | 0.8.4 | Unicode-3.0 |
-| `zbus` | 5.19.0 | MIT |
 | `zbus` | 6.6.0 | MIT |
-| `zbus_macros` | 5.19.0 | MIT |
 | `zbus_macros` | 6.6.0 | MIT |
-| `zbus_names` | 4.3.5 | MIT |
 | `zbus_utils` | 6.2.0 | MIT |
 | `zcheapstr` | 1.4.0 | MIT |
 | `zerofrom` | 0.1.8 | Unicode-3.0 |
@@ -624,7 +591,3 @@ TRACE by Ephemora links **529 third-party Rust crates** into the engine, CLI and
 | `zmij` | 1.0.23 | MIT |
 | `zocket` | 0.2.1 | MIT |
 | `zruntime` | 0.2.5 | MIT |
-| `zvariant` | 5.15.1 | MIT |
-| `zvariant_derive` | 5.15.1 | MIT |
-| `zvariant_utils` | 4.2.0 | MIT |
-

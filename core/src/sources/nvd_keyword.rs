@@ -7,7 +7,8 @@ use crate::db::{now, parse_dt, Db};
 use crate::feed::{ingest_batch, NewFeedItem};
 use crate::util::truncate;
 use anyhow::{anyhow, Result};
-use chrono::{Duration, Utc};
+use crate::time_util::now_utc;
+use time::Duration;
 use serde_json::{json, Value};
 
 use super::nvd::{format_nvd_time, parse_nvd_cve};
@@ -15,7 +16,7 @@ use super::SourceSyncResult;
 
 pub async fn sync_structured(db: &Db, client: &reqwest::Client) -> Result<SourceSyncResult> {
     let state = db.get_source_state("nvd_keyword");
-    let now_dt = Utc::now();
+    let now_dt = now_utc();
     let last = state.get("last").and_then(|v| v.as_str()).and_then(parse_dt).unwrap_or(now_dt - Duration::hours(24));
     let start = (last - Duration::minutes(2)).max(now_dt - Duration::days(7));
     let params = vec![

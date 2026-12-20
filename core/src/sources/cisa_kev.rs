@@ -2,6 +2,7 @@
 
 use crate::cve::{get_cve, merge_cve, upsert_cve};
 use crate::db::{now, Db};
+use crate::time_util::{format_date, now_utc};
 use crate::feed::{ingest_batch, NewFeedItem};
 use crate::models::Cve;
 use anyhow::{anyhow, Result};
@@ -69,7 +70,7 @@ pub async fn sync_structured(db: &Db, client: &reqwest::Client) -> Result<Source
             upsert_cve(db, &cve)?;
             let announce = if !had_state {
                 // Initial run: announce entries added within the last 30 days only.
-                date_added.as_str() >= (chrono::Utc::now() - chrono::Duration::days(30)).format("%Y-%m-%d").to_string().as_str()
+                date_added.as_str() >= format_date((now_utc() - time::Duration::days(30)).date()).as_str()
             } else {
                 !already_kev
             };

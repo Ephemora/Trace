@@ -8,6 +8,7 @@ pub mod sbom;
 pub mod trivy;
 
 use crate::db::Db;
+use crate::time_util::{format_rfc3339, now_utc};
 use crate::models::*;
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
@@ -472,7 +473,7 @@ pub async fn check_latest_versions(db: &Db, limit: usize) -> Result<usize> {
     let client = crate::util::http_client()?;
     let comps: Vec<(String, String, String, Option<String>, Option<String>)> = db.tx(|tx| {
         let mut stmt = tx.prepare("SELECT id, ecosystem, name, version, latest_check_at FROM components WHERE is_container = 0 AND version IS NOT NULL AND (latest_check_at IS NULL OR latest_check_at < ?1) LIMIT ?2")?;
-        let cutoff = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+        let cutoff = format_rfc3339(now_utc() - time::Duration::days(1));
         let rows = stmt.query_map(rusqlite::params![cutoff, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     })?;

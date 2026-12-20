@@ -72,4 +72,23 @@ describe("desktop file integration", () => {
     expect(event.type).toBe(EXTERNAL_URL_ERROR_EVENT);
     expect(event.detail).toBe("blob:internal-preview");
   });
+
+  it("uses the validated shell command for external links in Tauri", async () => {
+    invokeMock.mockResolvedValue(undefined);
+    await expect(openExternal("https://example.com/advisory")).resolves.toBe(true);
+    expect(invokeMock).toHaveBeenCalledWith("shell_open_external", {
+      url: "https://example.com/advisory",
+    });
+    expect(window.open).not.toHaveBeenCalled();
+  });
+
+  it("falls back to a noopener browser window when the shell opener fails", async () => {
+    invokeMock.mockRejectedValue(new Error("opener unavailable"));
+    const opened = { opener: {} as unknown };
+    const open = vi.fn(() => opened);
+    window.open = open as unknown as typeof window.open;
+    await expect(openExternal("https://example.com/advisory")).resolves.toBe(true);
+    expect(open).toHaveBeenCalledWith("https://example.com/advisory", "_blank", "noopener,noreferrer");
+    expect(opened.opener).toBeNull();
+  });
 });

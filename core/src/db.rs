@@ -3,7 +3,8 @@
 //! inside SQL transactions.
 
 use anyhow::{Context, Result};
-use chrono::{Duration, Utc};
+use crate::time_util::{format_rfc3339_millis_utc, now_utc, parse_datetime};
+use time::{Duration, OffsetDateTime};
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::Value;
@@ -368,24 +369,19 @@ CREATE TABLE IF NOT EXISTS resource_samples (
 "#;
 
 pub fn now() -> String {
-    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    format_rfc3339_millis_utc(now_utc())
 }
 
-pub fn now_dt() -> chrono::DateTime<Utc> {
-    Utc::now()
+pub fn now_dt() -> OffsetDateTime {
+    now_utc()
 }
 
-pub fn parse_dt(s: &str) -> Option<chrono::DateTime<Utc>> {
-    chrono::DateTime::parse_from_rfc3339(s).ok().map(|d| d.with_timezone(&Utc)).or_else(|| {
-        // tolerate timestamps without timezone (treated as UTC)
-        chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
-            .ok()
-            .map(|n| n.and_utc())
-    })
+pub fn parse_dt(s: &str) -> Option<OffsetDateTime> {
+    parse_datetime(s)
 }
 
 pub fn add_minutes(minutes: i64) -> String {
-    (Utc::now() + Duration::minutes(minutes)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    format_rfc3339_millis_utc(now_utc() + Duration::minutes(minutes))
 }
 
 pub fn new_id() -> String {
@@ -1004,7 +1000,7 @@ impl Db {
                 None => Some(interval),
                 Some(dt) => {
                     let due = dt + Duration::minutes(interval);
-                    if Utc::now() >= due {
+                    if now_utc() >= due {
                         Some(interval)
                     } else {
                         None
@@ -1034,7 +1030,7 @@ impl Db {
             Some(l) => match l.and_then(|ts| parse_dt(&ts)) {
                 None => None,
                 Some(dt) => {
-                    let mins = (dt + Duration::minutes(interval) - Utc::now()).num_minutes();
+                    let mins = (dt + Duration::minutes(interval) - now_utc()).whole_minutes();
                     if mins > 0 { Some(mins) } else { None }
                 }
             },
@@ -1274,7 +1270,7 @@ mod tests {
         // backdate the last run beyond the caller's interval → due again
         {
             let c = db.lock();
-            let old = (Utc::now() - Duration::minutes(16)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let old = format_rfc3339_millis_utc(now_utc() - Duration::minutes(16));
             c.execute("UPDATE engine_timers SET last_run_at = ?1 WHERE name = 'source:osv'", params![old]).unwrap();
         }
         assert_eq!(db.timer_due("source:osv", 15), Some(15));
