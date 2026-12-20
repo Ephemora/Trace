@@ -9,7 +9,13 @@ API="http://127.0.0.1:${PORT}/api"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/ephemora-smoke.XXXXXX")"
 DB="${TMP}/trace.db"
 PID=""
-TOKEN=""
+# The server deliberately does not print credentials. Pass a throwaway token
+# through the environment so this test can authenticate without reading logs.
+TOKEN="${EPHEMORA_API_TOKEN:-}"
+if [[ -z "$TOKEN" ]]; then
+  TOKEN="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+fi
+export EPHEMORA_API_TOKEN="$TOKEN"
 
 cleanup() {
   if [[ -n "$PID" ]]; then kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; fi
@@ -40,13 +46,8 @@ echo "▸ starting engine on 127.0.0.1:${PORT} (db ${TMP}/trace.db)"
 PID=$!
 READY=0
 for _ in $(seq 1 100); do
-  if [[ -z "$TOKEN" && -f "${TMP}/serve.log" ]]; then
-    TOKEN=$(grep "API token:" "${TMP}/serve.log" 2>/dev/null | awk '{print $3}' | head -1 || true)
-  fi
-  if [[ -n "$TOKEN" ]]; then
-    auth=(-H "X-Ephemora-Token: ${TOKEN}")
-    if curl -fsS -m 2 "${auth[@]}" "$API/status" 2>/dev/null | grep -q '"online":true'; then READY=1; break; fi
-  fi
+  auth=(-H "X-Ephemora-Token: ${TOKEN}")
+  if curl -fsS -m 2 "${auth[@]}" "$API/status" 2>/dev/null | grep -q '"online":true'; then READY=1; break; fi
   if ! kill -0 "$PID" 2>/dev/null; then echo "server exited:"; cat "${TMP}/serve.log" | tail -20; exit 1; fi
   sleep 0.3
 done
