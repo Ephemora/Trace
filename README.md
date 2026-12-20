@@ -42,13 +42,23 @@ Detailed behavior is documented in [docs/SCANNERS.md](docs/SCANNERS.md), [docs/C
 
 ## Screenshots
 
-*Current beta UI (`0.1.1-beta.1`) with local demo data.*
+*Current beta UI (`0.1.1-beta.1`) with local demo data, in both color themes.*
+
+### Light
 
 | | |
 | --- | --- |
-| ![Overview](docs/images/overview.jpg) **Overview** — current exposure and feed activity | ![Live CVE Feed](docs/images/feed.jpg) **Live CVE Feed** — incoming vulnerability intelligence |
-| ![My Exposure](docs/images/exposure.jpg) **My Exposure** — affected components | ![Verified finding](docs/images/finding-verified.jpg) **Verified fix** — before/after evidence |
-| ![Dependency graph](docs/images/graph.jpg) **Dependency graph** — components and vulnerabilities | ![Reports](docs/images/reports.jpg) **Reports** — HTML, PDF, JSON and CSV |
+| ![Overview — light theme](docs/images/overview.jpg) **Overview** — current exposure and feed activity | ![Live CVE Feed — light theme](docs/images/feed.jpg) **Live CVE Feed** — incoming vulnerability intelligence |
+| ![My Exposure — light theme](docs/images/exposure.jpg) **My Exposure** — affected components | ![Verified finding — light theme](docs/images/finding-verified.jpg) **Verified fix** — before/after evidence |
+| ![Dependency graph — light theme](docs/images/graph.jpg) **Dependency graph** — components and vulnerabilities | ![Reports — light theme](docs/images/reports.jpg) **Reports** — HTML, PDF, JSON and CSV |
+
+### Dark
+
+| | |
+| --- | --- |
+| ![Overview — dark theme](docs/images/overview-dark.jpg) **Overview** — current exposure and feed activity | ![Live CVE Feed — dark theme](docs/images/feed-dark.jpg) **Live CVE Feed** — incoming vulnerability intelligence |
+| ![My Exposure — dark theme](docs/images/exposure-dark.jpg) **My Exposure** — affected components | ![Verified finding — dark theme](docs/images/finding-verified-dark.jpg) **Verified fix** — before/after evidence |
+| ![Dependency graph — dark theme](docs/images/graph-dark.jpg) **Dependency graph** — components and vulnerabilities | ![Reports — dark theme](docs/images/reports-dark.jpg) **Reports** — HTML, PDF, JSON and CSV |
 
 ## How it works
 
