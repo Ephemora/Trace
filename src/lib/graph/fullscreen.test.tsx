@@ -27,5 +27,6 @@ describe("GraphView fullscreen preservation", () => {
     expect(html).toContain("graph3d-stage");
     expect(html).toContain("graph-fullscreen-button");
     expect(html).toContain('aria-pressed="false"');
+    expect(html).not.toContain("graph-fullscreen-zoom");
   });
 });

@@ -335,6 +335,15 @@ export function GraphView({ graph, projectId, stats, loading = false, error = nu
     .sort((a, b) => severityRank(b.severity) - severityRank(a.severity) || b.vulnCount - a.vulnCount || a.name.localeCompare(b.name))
     .slice(0, 4);
 
+  const zoomControls = (className: string) => (
+    <span className={className}>
+      <Button size="xs" icon={<Minus />} onClick={() => zoomBy(0.8)} aria-label={t("gv.zoomOut")} />
+      <span className="mono" style={{ width: 42, textAlign: "center" }}>{zoomPct}%</span>
+      <Button size="xs" icon={<Plus />} onClick={() => zoomBy(1.25)} aria-label={t("gv.zoomIn")} />
+      <Button size="xs" icon={<Maximize2 />} onClick={() => fit(true)}>{t("gv.fit")}</Button>
+    </span>
+  );
+
   return (
     <div>
       {/* Toolbar row 1: view + counts + zoom */}
@@ -360,12 +369,7 @@ export function GraphView({ graph, projectId, stats, loading = false, error = nu
           <b className="red">{affectedCount}</b> {t("gv.riskyWord")}
         </span>
         <span className="grow" />
-        <span className="row gap-6">
-          <Button size="xs" icon={<Minus />} onClick={() => zoomBy(0.8)} aria-label={t("gv.zoomOut")} />
-          <span className="mono" style={{ width: 42, textAlign: "center" }}>{zoomPct}%</span>
-          <Button size="xs" icon={<Plus />} onClick={() => zoomBy(1.25)} aria-label={t("gv.zoomIn")} />
-          <Button size="xs" icon={<Maximize2 />} onClick={() => fit(true)}>{t("gv.fit")}</Button>
-        </span>
+        {!isFullscreen ? zoomControls("row gap-6") : null}
       </div>
 
       {/* Toolbar row 2: faceted filter chips */}
@@ -498,6 +502,7 @@ export function GraphView({ graph, projectId, stats, loading = false, error = nu
           <span><svg width={12} height={12}><circle cx={6} cy={6} r={4} fill="none" stroke="var(--ink-3)" strokeWidth={2} /></svg>{t("gv.legendRing")}</span>
           <span><span className="mono">3·9.1</span> {t("gv.legendBadge")}</span>
         </div>
+        {isFullscreen ? zoomControls("graph-fullscreen-zoom") : null}
         <Button
           type="button"
           size="xs"
