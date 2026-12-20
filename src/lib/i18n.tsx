@@ -1466,8 +1466,9 @@ const en = {
   "set.up.insecureConfirm": "The update manifest URL uses plain http on a non-loopback host — update metadata would travel unencrypted and a network attacker could feed a fake manifest. Save anyway?",
 
   /* ---- Settings: about tab ---- */
-  "set.about.tagline": "Local-first vulnerability intelligence. No account, no cloud, no telemetry.",  "set.about.p1": "EPHEMORA TRACE watches public vulnerability intelligence (NVD, CISA KEV, EPSS, OSV, GitHub advisories, exploit intelligence and patch updates), builds a software bill of materials for your projects, correlates the two in both directions and helps you fix what actually matters — verifying each fix with a fresh scan instead of trusting a checkbox.",
-  "set.about.p2": "All data stays in a local SQLite database. Network access is limited to fetching the public sources you enable and checking package registries for newer versions.",
+  "set.about.tagline": "Local-first vulnerability intelligence. No account required. Your project data stays on your device.",
+  "set.about.p1": "TRACE by Ephemora inventories your software, correlates it with vulnerability feeds, and helps you prioritize and verify fixes with a fresh scan.",
+  "set.about.p2": "Project data is stored in a local SQLite database. Network access is limited to the feeds, registries and optional endpoints you enable.",
   "set.ai.keyStored": "•••••••• (stored — type to replace)",
   "set.ai.keyOptional": "Optional API key",
   "set.ai.keyAria": "AI API key",

@@ -10,9 +10,9 @@ TRACE by Ephemora consists of three parts that share one codebase:
 
 All three read the same SQLite database, so you can scan from the CLI, fix from the desktop app, and verify from either.
 
-## 0. Private beta distribution (optional)
+## 0. Beta distribution
 
-TRACE by Ephemora starts privately. The working-tree metadata is `0.1.1-beta.1` (beta/prerelease); no public prebuilt download, stable `latest` channel or publication of `v0.1.1-beta.1` is claimed. The private distribution channel and any download location are **to be confirmed** by the maintainer.
+The source repository is public. The working-tree metadata is `0.1.1-beta.1` (beta/prerelease); this is not a stable release. Prebuilt bundles and release channels are maintained separately by the maintainer. No prebuilt `v0.1.1-beta.1` download is claimed here.
 
 For a maintainer-provided bundle, no toolchain is needed. Use the asset names and verification steps below; otherwise continue with the source installation.
 
@@ -21,7 +21,7 @@ For a maintainer-provided bundle, no toolchain is needed. Use the asset names an
 - **Verify before opening (Windows PowerShell):** compare each asset with the checksum file, for example `Get-FileHash .\EPHEMORA-TRACE_<version>_x64-setup.exe -Algorithm SHA256`; the `Hash` value must equal the corresponding entry in `SHA256SUMS.txt`. Repeat for every downloaded asset.
 - **macOS:** the release pipeline requires codesign, notarization and stapling verification. For an unsigned local build only, open the app once and allow it under *System Settings → Privacy & Security* → **"Open Anyway"** if macOS blocks it.
 
-Prebuilt users can diagnose the installation without a separate CLI: open **System → Diagnostics** for the actual database path, engine status, source errors, scanner availability and recent errors. The update card offers **Later** and **Disable automatic checks**. To update, install the newer maintainer-provided bundle, verify `SHA256SUMS.txt`, and replace the app bundle; the private update channel remains to be confirmed. Your database is migrated forward automatically. Everything below describes building from source.
+Prebuilt users can diagnose the installation without a separate CLI: open **System → Diagnostics** for the actual database path, engine status, source errors, scanner availability and recent errors. The update card offers **Later** and **Disable automatic checks**. To update, install the newer maintainer-provided bundle, verify `SHA256SUMS.txt`, and replace the app bundle; the prebuilt update channel is maintained separately by the maintainer. Your database is migrated forward automatically. Everything below describes building from source.
 
 ## 1. Requirements
 
@@ -152,7 +152,7 @@ Environment variables read by the engine:
 
 ## 8. Updating
 
-For a prebuilt installation, the update card uses the authenticated local `GET /api/update-check` proxy and the SQLite setting `update_manifest_url`; it does not fetch an absolute manifest URL directly from the browser or localStorage. Install the newer maintainer-provided bundle, verify its checksums and replace the app bundle; the private update/download channel remains to be confirmed. Use **Later** or **Disable automatic checks** in the update card if you do not want to update now. For a source installation, pull the source and re-run `npm install && npm run tauri build`. The database schema migrates forward automatically on writable startup (`Db::open`); existing projects and findings are kept. The read-only MCP opener does not perform that migration. Source sync state is stored per adapter so restarts resume where they stopped.
+For a prebuilt installation, the update card uses the authenticated local `GET /api/update-check` proxy and the SQLite setting `update_manifest_url`; it does not fetch an absolute manifest URL directly from the browser or localStorage. Install the newer maintainer-provided bundle, verify its checksums and replace the app bundle; the prebuilt update/download channel is maintained separately by the maintainer. Use **Later** or **Disable automatic checks** in the update card if you do not want to update now. For a source installation, pull the source and re-run `npm install && npm run tauri build`. The database schema migrates forward automatically on writable startup (`Db::open`); existing projects and findings are kept. The read-only MCP opener does not perform that migration. Source sync state is stored per adapter so restarts resume where they stopped.
 
 ## 9. Troubleshooting
 

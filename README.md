@@ -9,13 +9,15 @@
 **Local-first vulnerability intelligence for developers.**  
 **Discover. Correlate. Remediate. Verify.**
 
-**Private beta · `0.1.1-beta.1`**
+**Public beta · `0.1.1-beta.1`**
 
 [License: FSL-1.1-ALv2](LICENSE.md) · [Installation](docs/INSTALL.md) · [Security](docs/SECURITY.md)
 
-</div>
+> **Beta status:** TRACE by Ephemora is currently a **public beta**. The source repository is public and the current source version is `0.1.1-beta.1`. This is not a stable release. Prebuilt downloads and release channels are maintained separately. See [docs/INSTALL.md](docs/INSTALL.md) for source and bundle instructions.
 
-> **Beta status:** TRACE by Ephemora starts as a **private beta**. The working-tree metadata is `0.1.1-beta.1` and the product release channel is `beta`. This is not a stable release. No public download, `latest` channel or public release process is claimed here; the maintainer-provided distribution channel is **to be confirmed**. See [docs/INSTALL.md](docs/INSTALL.md) for source and bundle instructions.
+> **Know which vulnerabilities affect your projects — and verify fixes locally.**
+>
+> Add a project, scan your software, prioritize findings, and confirm fixes with a rescan. Your project data stays on your device.
 
 ## Purpose
 
@@ -81,13 +83,13 @@ Source builds target macOS, Windows and Linux. The built-in engine works without
 
 ## Installation and quickstart
 
-### Private beta distribution
+### Beta distribution
 
-Use a private checkout or a bundle provided by the maintainer. This README does not provide a public download or release-process instructions. For bundle names, checksum verification and platform notes, see [docs/INSTALL.md](docs/INSTALL.md).
+The source repository is public on [GitHub](https://github.com/Ephemora/Trace). Prebuilt bundles, when provided, are distributed separately by the maintainer. For bundle names, checksum verification and platform notes, see [docs/INSTALL.md](docs/INSTALL.md).
 
 ### From source
 
-Clone or copy the private checkout, then run from its root:
+Clone the public repository or copy the source, then run from its root:
 
 ```bash
 npm install
@@ -204,7 +206,7 @@ The `examples/` folder contains a deliberately outdated npm project and a Cyclon
 
 ## Known beta limitations
 
-- **Private distribution:** no public download, stable release or public support channel is claimed. The private distribution and update channel remains to be confirmed.
+- **Beta distribution:** prebuilt downloads and update channels are maintained separately. No stable release is claimed.
 - **Coverage depends on setup:** external scanners are optional, and feed results depend on enabled sources and network access. The first `grype` run can download a large vulnerability database and take considerable time; partial scans are reported explicitly.
 - **Evidence is not exploitability proof:** inventory, reachability and other metadata can be incomplete. Unknown values remain unknown, and a finding does not by itself prove that a vulnerability is exploitable.
 - **Remediation is bounded:** only supported lockfiles inside the local project folder are edited, after preview and explicit apply. Other formats need the documented manual command. Applying a fix does not automatically verify it; run a rescan afterwards.

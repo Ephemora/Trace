@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" role="img" aria-labelledby="title desc">
+  <title id="title">TRACE by Ephemora social preview</title>
+  <desc id="desc">Know what affects your software. Local-first vulnerability intelligence for developers.</desc>
+  <rect width="1200" height="630" fill="#f2efe7"/>
+
+  <g transform="translate(72 64) scale(0.35)">
+    <rect x="8" y="8" width="144" height="144" rx="34" fill="#faf8f3" stroke="#1a1814" stroke-width="3"/>
+    <circle cx="48" cy="116" r="7.5" fill="#1a1814"/>
+    <path d="M 48 116 L 48 86 Q 48 78 56 78 L 104 78 Q 112 78 112 70 L 112 70" fill="none" stroke="#1a1814" stroke-width="9.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="112" cy="48" r="10.5" fill="#cf3421"/>
+    <circle cx="112" cy="48" r="19.5" fill="none" stroke="#cf3421" stroke-width="3"/>
+  </g>
+  <text x="144" y="100" fill="#1a1814" font-family="Inter Variable" font-size="28" font-weight="700">TRACE by Ephemora</text>
+
+  <text x="72" y="238" fill="#1a1814" font-family="Inter Variable" font-size="64" font-weight="700">Know what affects</text>
+  <text x="72" y="314" fill="#1a1814" font-family="Inter Variable" font-size="64" font-weight="700">your software.</text>
+  <text x="72" y="424" fill="#45413a" font-family="Inter Variable" font-size="24">Local-first vulnerability intelligence for developers.</text>
+  <text x="72" y="460" fill="#45413a" font-family="Inter Variable" font-size="20">Inventory, correlate and verify fixes on your device.</text>
+
+  <g fill="none" stroke="#736d62" stroke-width="3" stroke-linecap="round">
+    <path d="M830 190 L940 300 L1080 180 M940 300 L1100 400 M940 300 L830 440"/>
+  </g>
+  <circle cx="940" cy="300" r="34" fill="#1a1814"/>
+  <circle cx="830" cy="190" r="18" fill="#faf8f3" stroke="#1a1814" stroke-width="4"/>
+  <circle cx="1080" cy="180" r="18" fill="#cf3421" stroke="#cf3421" stroke-width="4"/>
+  <circle cx="1100" cy="400" r="18" fill="#faf8f3" stroke="#1a1814" stroke-width="4"/>
+  <circle cx="830" cy="440" r="18" fill="#1e7b52" stroke="#1e7b52" stroke-width="4"/>
+
+  <line x1="72" y1="510" x2="1128" y2="510" stroke="#1a1814" stroke-opacity="0.16"/>
+  <text x="72" y="552" fill="#736d62" font-family="Inter Variable" font-size="18">Local-first scanning, correlation and verified remediation.</text>
+</svg>
