@@ -30,6 +30,11 @@
     "shortDescription": "Local-first vulnerability intelligence",
     "longDescription": "TRACE by Ephemora watches live vulnerability intelligence, scans your software projects, correlates findings with your own assets and tracks remediation \u2014 fully local, no account required.",
     "copyright": "© 2026 Michael Soppa",
+    "windows": {
+      "wix": {
+        "version": "0.1.1.1"
+      }
+    },
     "macOS": {
       "minimumSystemVersion": "10.15"
     }

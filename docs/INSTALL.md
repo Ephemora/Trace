@@ -20,6 +20,7 @@ Download the assets from [the beta prerelease](https://github.com/Ephemora/Trace
 - **Verify before opening (macOS/Linux):** `cd` to the download folder and run `shasum -a 256 -c SHA256SUMS.txt` — every line should report `OK`. Do this before bypassing Gatekeeper.
 - **Verify before opening (Windows PowerShell):** compare each asset with the checksum file, for example `Get-FileHash .\EPHEMORA-TRACE_<version>_x64-setup.exe -Algorithm SHA256`; the `Hash` value must equal the corresponding entry in `SHA256SUMS.txt`. Repeat for every downloaded asset.
 - **macOS beta:** prerelease bundles are unsigned/ad-hoc and are not notarized. Gatekeeper may block them or ask for explicit approval. Verify `SHA256SUMS.txt` first, and only use *System Settings → Privacy & Security* → **"Open Anyway"** for a download you trust. Stable releases require codesign, notarization, stapling and Gatekeeper verification.
+- **Windows beta MSI:** WiX requires a numeric installer version. This beta uses the internal MSI version `0.1.1.1` through `bundle.windows.wix.version`; the app version and download asset name remain `0.1.1-beta.1`. This setting affects MSI installer metadata only.
 
 Prebuilt users can diagnose the installation without a separate CLI: open **System → Diagnostics** for the actual database path, engine status, source errors, scanner availability and recent errors. The update card offers **Later** and **Disable automatic checks**. To update, install the newer maintainer-provided bundle, verify `SHA256SUMS.txt`, and replace the app bundle; the prebuilt update channel is maintained separately by the maintainer. Your database is migrated forward automatically. Everything below describes building from source.
 
@@ -66,7 +67,7 @@ npm run api      # terminal 1  → http://127.0.0.1:47820  (HTTP API + SSE + bac
 npm run dev      # terminal 2  → http://127.0.0.1:5178  (Vite dev UI talking to the API)
 ```
 
-Useful when developing the UI or running on a headless box. `trace serve` accepts `--addr 127.0.0.1:PORT` and `--db PATH`; `--addr` must resolve to loopback and non-loopback addresses are rejected. At startup it prints a per-process session token (or uses `EPHEMORA_API_TOKEN`), which the browser UI reads once from the URL.
+Useful when developing the UI or running on a headless box. `trace serve` accepts `--addr 127.0.0.1:PORT` and `--db PATH`; `--addr` must resolve to loopback and non-loopback addresses are rejected. At startup it uses `EPHEMORA_API_TOKEN` when set or generates a per-process session token. The token is not printed to the terminal; browser-based development and test harnesses must provide the same token through `EPHEMORA_API_TOKEN`.
 
 ### CLI only
 
@@ -118,7 +119,7 @@ Settings live in the `settings` table and are editable from **Settings** in the 
 | `data_dir` | derived from `EPHEMORA_DATA_DIR` | Central application data/cache directory; a different value cannot be set independently through settings |
 | `service_paused` | `false` | Pause source syncs and scheduled scans |
 | `api_enabled` | `false` | Informational — the desktop shell always runs its private loopback API |
-| `api_token` | generated per process | Session token the HTTP API requires (`X-Ephemora-Token`); `trace serve` generates, prints and stores it at startup. Read-back is masked; rotation requires a server restart |
+| `api_token` | generated per process or supplied through `EPHEMORA_API_TOKEN` | Session token the HTTP API requires (`X-Ephemora-Token`); `trace serve` stores it at startup without printing it. Read-back is masked; rotation requires a server restart |
 | `initial_backfill_days` | `7` | How far back the first NVD sync starts |
 | `retention_days` | `365` | Feed / advisory retention |
 | `notify_new_feed_items` | `true` | Notify when new intelligence affects an asset |
