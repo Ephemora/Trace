@@ -70,9 +70,9 @@ const TEXTS: Record<Lang, TourCopy> = {
     steps: [
       {
         title: "Welcome",
-        body: `${PRODUCT_NAME} checks your projects against vulnerability databases — entirely on your machine.`,
+        body: `${PRODUCT_NAME} checks your projects against vulnerability databases using your local project data.`,
         bullets: [
-          { text: "No account, no cloud, no telemetry." },
+          { text: "No account required. Your project data stays on your device." },
           { text: "Scans start explicitly by default. Scheduled rescans run only when you enable them." },
           { text: "Switch the tour language anytime — top right of this window." },
         ],
