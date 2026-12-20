@@ -365,8 +365,13 @@ export const Graph3D = forwardRef<Graph3DHandle, Graph3DProps>(function Graph3D(
       const size = box.getSize(new THREE.Vector3());
       const maxDimension = Math.max(1, size.x, size.y, size.z);
       const aspect = camera.aspect || 1;
-      const distance = Math.min(2500, Math.max(45, (maxDimension / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)))) * 1.3 / Math.min(1, aspect)));
+      const distance = Math.max(45, (maxDimension / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)))) * 1.3 / Math.min(1, aspect));
       fitDistance = distance;
+      // Large graphs must be able to fit and then zoom out below 100%. A fixed
+      // maxDistance would clamp all three operations at the initial fit distance.
+      controls.maxDistance = Math.max(2500, distance * 4);
+      camera.far = Math.max(5000, controls.maxDistance * 1.5);
+      camera.updateProjectionMatrix();
       const direction = camera.position.clone().sub(controls.target);
       if (direction.lengthSq() < 1e-6) direction.set(0, 0, 1);
       direction.normalize();
