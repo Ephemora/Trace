@@ -99,6 +99,16 @@ describe("GraphView fullscreen fallback dialog integration", () => {
     expect(calls[calls.length - 1]?.[2]).toBe(true);
   });
 
+  it("keeps zoom controls inside the fullscreen graph dialog", () => {
+    const html = renderToStaticMarkup(
+      createElement(I18nProvider, null, createElement(GraphView, { graph: edgelessGraph, projectId: "project:root" })),
+    );
+    const wrapStart = html.indexOf('class="graph-wrap is-fullscreen"');
+    const zoomStart = html.indexOf("graph-fullscreen-zoom");
+    expect(wrapStart).toBeGreaterThanOrEqual(0);
+    expect(zoomStart).toBeGreaterThan(wrapStart);
+  });
+
   it("routes the dialog close callback back to the fullscreen state", () => {
     renderToStaticMarkup(
       createElement(I18nProvider, null, createElement(GraphView, { graph: edgelessGraph, projectId: "project:root" })),
