@@ -835,7 +835,7 @@ pub fn derive_version_flags(f: &Finding) -> (Option<bool>, Option<bool>) {
     // Keep the public finding derivation and the detail/AI-pack contract on
     // exactly the same strict parser. In particular, trailing junk, malformed
     // candidates and ambiguous values must never become a false version flag.
-    crate::version::derive_version_flags_strict(f.component_version.as_deref(), &f.fix_versions)
+    crate::version::derive_version_flags_strict(&f.ecosystem, f.component_version.as_deref(), &f.fix_versions)
 }
 
 fn score_matches(score: f64, candidate: Option<f64>) -> bool {

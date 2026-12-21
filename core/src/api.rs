@@ -3044,7 +3044,7 @@ async fn finding_detail(State(st): State<AppState>, Path(id): Path<String>) -> A
     // Version flags use the STRICT derivation: a fix version that is not
     // strict SemVer (e.g. "latest", trailing junk, non-numeric segments)
     // yields null (unknown), never a false Some(true)/Some(false).
-    let (affects, satisfies) = crate::version::derive_version_flags_strict(f.component_version.as_deref(), &f.fix_versions);
+    let (affects, satisfies) = crate::version::derive_version_flags_strict(&f.ecosystem, f.component_version.as_deref(), &f.fix_versions);
     f.affects_installed_version = affects;
     f.installed_satisfies_fix = satisfies;
     f.corroborated_by = crate::findings::derive_corroborated_by(&f);

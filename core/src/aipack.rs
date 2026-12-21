@@ -153,7 +153,7 @@ pub fn finding_pack(db: &Db, finding_id: &str) -> Result<String> {
 /// pack uses the same sources as the API detail response, with no new facts.
 fn enrich_finding(db: &Db, f: &mut crate::models::Finding, cve: Option<&crate::models::Cve>) -> Result<()> {
     crate::findings::apply_component_metadata(db, f);
-    let (affects, satisfies) = crate::version::derive_version_flags_strict(f.component_version.as_deref(), &f.fix_versions);
+    let (affects, satisfies) = crate::version::derive_version_flags_strict(&f.ecosystem, f.component_version.as_deref(), &f.fix_versions);
     if f.affects_installed_version.is_none() { f.affects_installed_version = affects; }
     if f.installed_satisfies_fix.is_none() { f.installed_satisfies_fix = satisfies; }
     f.corroborated_by = corroboration_for_pack(f);
