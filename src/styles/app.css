@@ -611,7 +611,7 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .proj-card .pc-path { font-family: var(--font-mono); font-size: 11px; color: var(--ink-muted); margin-top: 2px; }
 .proj-card .pc-stats { display: flex; gap: 14px; align-items: center; font-size: 12.5px; color: var(--ink-3); flex-wrap: wrap; }
 .proj-card .pc-stats b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
-.proj-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 14px; }
+.proj-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
 /* Grid items must be allowed to shrink below their long-path min-content width. */
 .proj-grid > * { min-width: 0; }
 .proj-card .pc-path { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
