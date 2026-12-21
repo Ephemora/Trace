@@ -1527,7 +1527,7 @@ mod tests {
         let correlated = crate::scan::trace_engine_matches(&db, &p.id, &comps).unwrap();
         assert_eq!(correlated.len(), 1, "trace-engine must match minimist 1.2.0 against CVE-2020-7598");
         assert_eq!(correlated[0].component_id, comps.iter().find(|c| c.name == "minimist").unwrap().id);
-        let stats = crate::scan::reconcile_findings(&db, &p.id, &run.id, &correlated).unwrap();
+        let stats = crate::scan::reconcile_findings(&db, &p.id, &run.id, &correlated, &["trace-engine"]).unwrap();
         assert!(stats.new >= 1, "the correlated match must become a recorded finding");
 
         // (2) grype-shaped purl correlation: the purl below is exactly what the

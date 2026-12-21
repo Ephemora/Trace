@@ -18,7 +18,7 @@ A project scan combines a **built-in inventory/advisory engine** (always availab
    - **osv-scanner**: `osv-scanner scan source -r --format json` (recursive) on the folder, or `scan source --sbom <file>` for an SBOM (or its offline database when `osv_offline` is set). Reports OSV advisories, aliases (CVE/GHSA) and fixed versions.
    - **trivy**: `trivy fs` / `trivy image -f json` for OS packages and additional language findings.
 6. **Correlation**: matches from different engines are deduplicated per component and vulnerability, so each component × vulnerability yields one finding.
-7. **Lifecycle**: new findings are created (evidence captured), existing ones updated, findings no longer reported by any engine are set to `resolved`, and those with before-evidence become `verified` when the fix is satisfied.
+7. **Lifecycle**: new findings are created (evidence captured), existing ones updated, findings no longer reported by an engine that ran to completion are set to `resolved`, and those with before-evidence become `verified` when the fix is satisfied. A finding whose reporting engine errored, was skipped, is switched off or is not installed stays `open` and is carried over: silence from an engine that produced no complete report is not evidence of a fix.
 8. **After**: outdated check (registry metadata for components with `outdated_check_enabled`), scan row with per-engine outcomes and durations, activity log, SSE events.
 
 ## Engine outcomes
