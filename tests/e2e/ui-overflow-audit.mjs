@@ -72,7 +72,7 @@ for (const width of widths) {
   await ctx.addInitScript(() => { try { localStorage.setItem('ephemora.onboarding', 'done'); } catch {} });
   const page = await ctx.newPage();
   for (const [name, route] of routes) {
-    await page.goto(base + route, { waitUntil: 'networkidle', timeout: 30000 }).catch(() => {});
+    await page.goto(base + route, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
     await page.waitForTimeout(500);
     const res = await page.evaluate(() => {
       const doc = document.documentElement;

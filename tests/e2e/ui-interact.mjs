@@ -51,7 +51,7 @@ let fails = 0;
 const check = (name, ok, extra = '') => { if (!ok) fails++; console.log(`${ok ? ' ok ' : 'FAIL'} ${name} ${extra}`); };
 
 // 1. Watchlists: create
-await p.goto(base + '/watchlists', { waitUntil: 'networkidle' }); await p.waitForTimeout(700);
+await p.goto(base + '/watchlists', { waitUntil: 'domcontentloaded' }); await p.waitForTimeout(700);
 await p.screenshot({ path: shot('watchlists') });
 const addW = p.getByRole('button', { name: /New watchlist/i }).first();
 check('watchlist new button exists', await addW.count() > 0);
@@ -70,7 +70,7 @@ if (await addW.count()) {
 await p.screenshot({ path: shot('watchlists-after') });
 
 // 2. Settings: toggle notify_scan_complete
-await p.goto(base + '/settings?tab=notifications', { waitUntil: 'networkidle' }); await p.waitForTimeout(800);
+await p.goto(base + '/settings?tab=notifications', { waitUntil: 'domcontentloaded' }); await p.waitForTimeout(800);
 await p.screenshot({ path: shot('settings'), fullPage: true });
 const before = (await get('/settings'))['notify_scan_complete'];
 const sw = p.locator('button[role="switch"][aria-label="Notify for finished scans"]');
@@ -80,9 +80,9 @@ const beforeS = (await get('/settings'))['notify_scan_complete'];
 check('settings toggle persisted', beforeS !== before, `${before} -> ${beforeS}`);
 
 // 3. System: sources tab
-await p.goto(base + '/system', { waitUntil: 'networkidle' }); await p.waitForTimeout(900);
+await p.goto(base + '/system', { waitUntil: 'domcontentloaded' }); await p.waitForTimeout(900);
 await p.screenshot({ path: shot('system'), fullPage: true });
-await p.goto(base + '/system?tab=sources', { waitUntil: 'networkidle' }); await p.waitForTimeout(1100);
+await p.goto(base + '/system?tab=sources', { waitUntil: 'domcontentloaded' }); await p.waitForTimeout(1100);
 const syncBtn = p.getByRole('button', { name: /Sync all enabled/i }).first();
 check('system sync button exists', await syncBtn.count() > 0);
 await p.screenshot({ path: shot('system-sources'), fullPage: true });
@@ -111,14 +111,14 @@ if (fid) {
 }
 
 // 5. Reports: generate JSON/HTML download
-await p.goto(base + '/reports', { waitUntil: 'networkidle' }); await p.waitForTimeout(900);
+await p.goto(base + '/reports', { waitUntil: 'domcontentloaded' }); await p.waitForTimeout(900);
 await p.screenshot({ path: shot('reports'), fullPage: true });
 const gen = p.getByRole('button', { name: /Download .* as JSON/i }).first();
 check('reports JSON action button exists', await gen.count() > 0);
 if (await gen.count()) { await gen.click(); await p.waitForTimeout(1200); await p.screenshot({ path: shot('reports-after'), fullPage: true }); }
 
 // 6. Assets: add-project modal -> create new project pointing at examples/sample-app
-await p.goto(base + '/assets', { waitUntil: 'networkidle' }); await p.waitForTimeout(700);
+await p.goto(base + '/assets', { waitUntil: 'domcontentloaded' }); await p.waitForTimeout(700);
 await p.screenshot({ path: shot('assets'), fullPage: true });
 const addBtn = p.getByRole('button', { name: /Add project|Add asset/i }).first();
 await addBtn.click(); await p.waitForTimeout(500);
