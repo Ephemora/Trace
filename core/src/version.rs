@@ -254,7 +254,7 @@ pub(crate) fn is_version_like(value: &str) -> bool {
     };
     let core_parts: Vec<&str> = core.split('.').collect();
     if core.is_empty()
-        || core_parts.len() > 3
+        || core_parts.len() > 5
         || !core_parts.iter().all(|part| {
             !part.is_empty()
                 && part.chars().all(|c| c.is_ascii_digit())
@@ -541,7 +541,7 @@ mod tests {
     #[test]
     fn fix_targets_reject_unknown_installed_versions() {
         let fixes = vec!["0.0.1".to_string()];
-        for installed in ["latest", "1.0.0junk", "1.0.0.0", "not-a-version", " 1.0.0 ", "1.0.0 "] {
+        for installed in ["latest", "1.0.0junk", "not-a-version", " 1.0.0 ", "1.0.0 "] {
             assert!(
                 validate_fix_target("0.0.1", Some(installed)).is_err(),
                 "unknown installed version {installed:?} must reject the target"
@@ -552,12 +552,14 @@ mod tests {
                 "unknown installed version {installed:?} must not produce a fix target"
             );
         }
-        assert!(validate_fix_target("2.0.0", Some("1.0.0.0")).is_err());
+        // Four-part versions are valid (Java/Maven, CalVer, etc.)
+        assert!(validate_fix_target("2.0.0", Some("1.0.0.0")).is_ok());
         assert!(validate_fix_target("1.0.1", None).is_err());
         assert!(validate_fix_target("1.0.1", Some("")).is_err());
+        // Four-part installed versions now produce flags
         assert_eq!(
             derive_version_flags_strict(Some("1.0.0.0"), &["2.0.0".to_string()]),
-            (None, None)
+            (Some(true), Some(false))
         );
         assert!(validate_fix_target("1.0.1", Some("1.0.0")).is_ok());
     }
