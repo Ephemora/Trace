@@ -131,6 +131,23 @@ trace project add "Storefront" --path ~/code/storefront --scan
 trace finding list --status open
 ```
 
+## Connect your AI (MCP)
+
+`trace mcp` exposes the local database as a read-only MCP server over stdio, so any MCP-capable AI client can query projects, findings and advisories without a network listener. The desktop bundles do not ship the CLI: prebuilt users take the `trace` CLI from the `EPHEMORA-TRACE_CLI_*` release asset for their platform, or build it from source. Point your client at the binary, for example:
+
+```json
+{
+  "mcpServers": {
+    "trace": {
+      "command": "trace",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+No further configuration is needed: the server opens the same database as the app (`~/.ephemora-trace/trace.db`, overridable with `EPHEMORA_DATA_DIR` or `EPHEMORA_DB`) in read-only mode. Full tool list and startup guarantees: [docs/CLI.md](docs/CLI.md#mcp-server-ai-assistants).
+
 ## Configuration
 
 Settings are stored in the SQLite `settings` table and can be edited in **Settings** or with `trace settings set <key> <value>`. The complete list is in [docs/INSTALL.md](docs/INSTALL.md).

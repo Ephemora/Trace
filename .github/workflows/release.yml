@@ -11,7 +11,10 @@
 #      checks, core tests and frontend checks must pass.
 #   2. Renames every asset to a canonical, space-free name
 #      (EPHEMORA-TRACE_<version>_<arch>.<ext>) — these exact names are what
-#      the GitHub Release asset list uses.
+#      the GitHub Release asset list uses. The `trace` CLI (used by
+#      `trace mcp` for AI assistants) ships per platform as
+#      EPHEMORA-TRACE_CLI_<version>_<os>_<arch>.<ext> assets, so prebuilt
+#      users can connect AI clients without building from source.
 #   3. When ALL platform jobs and tag gates are green, one release job downloads the
 #      bundles, generates SHA256SUMS.txt over every asset and attaches
 #      everything to the GitHub Release for the tag.
@@ -198,6 +201,18 @@ jobs:
           done
           npm run tauri build -- --target ${{ matrix.rust-target }} --no-sign
 
+      # The Tauri bundle ships only the app binary; the `trace` CLI is built
+      # separately so every platform can publish it as a release asset.
+      - name: Build CLI release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${{ matrix.rust-target }}" ]; then
+            cargo build -p ephemora-core --bin trace --release --locked --target "${{ matrix.rust-target }}"
+          else
+            cargo build -p ephemora-core --bin trace --release --locked
+          fi
+
       - name: Stage canonical macOS app and DMG (macOS only)
         if: runner.os == 'macOS'
         run: |
@@ -205,13 +220,15 @@ jobs:
           BUNDLE_ROOT="target/${{ matrix.rust-target }}/release/bundle"
           PRODUCT_NAME="$(python3 -B -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["productName"])')"
           VERSION="$(jq -r .version src-tauri/tauri.conf.json)"
-          python3 -B - "$BUNDLE_ROOT" "$PRODUCT_NAME" "$VERSION" "${{ matrix.asset-arch }}" <<'PY'
+          python3 -B - "$BUNDLE_ROOT" "$PRODUCT_NAME" "$VERSION" "${{ matrix.asset-arch }}" "target/${{ matrix.rust-target }}/release/trace" <<'PY'
           import shutil
           import sys
+          import tarfile
           from pathlib import Path
 
           bundle_root = Path(sys.argv[1])
           product_name, version, arch = sys.argv[2:5]
+          cli_path = Path(sys.argv[5])
           apps = [p for p in bundle_root.rglob(f"{product_name}.app") if p.is_dir() and not p.is_symlink()]
           dmgs = [p for p in (bundle_root / "dmg").glob("*.dmg") if p.is_file() and not p.is_symlink() and not p.name.startswith("rw.")]
           if len(apps) != 1 or len(dmgs) != 1:
@@ -222,16 +239,22 @@ jobs:
           output.mkdir(exist_ok=True)
           staged_app = staging / f"{product_name}.app"
           canonical_dmg = output / f"EPHEMORA-TRACE_{version}_{arch}.dmg"
-          if staged_app.exists() or canonical_dmg.exists():
+          cli_asset = output / f"EPHEMORA-TRACE_CLI_{version}_macos_{arch}.tar.gz"
+          if staged_app.exists() or canonical_dmg.exists() or cli_asset.exists():
               raise SystemExit("Refusing to overwrite existing macOS staging")
+          if not cli_path.is_file():
+              raise SystemExit(f"CLI release binary is missing: {cli_path}")
           shutil.copytree(apps[0], staged_app, symlinks=True)
           shutil.copy2(dmgs[0], canonical_dmg)
+          with tarfile.open(cli_asset, "w:gz") as archive:
+              archive.add(cli_path, arcname="trace")
           if {p.name for p in staging.iterdir()} != {staged_app.name}:
               raise SystemExit("Unexpected content in macOS staging directory")
-          if {p.name for p in output.iterdir()} != {canonical_dmg.name}:
-              raise SystemExit("bundle-out does not exactly match the canonical DMG")
+          if {p.name for p in output.iterdir()} != {canonical_dmg.name, cli_asset.name}:
+              raise SystemExit("bundle-out does not exactly match the canonical DMG and CLI asset")
           print(f"Staged app: {staged_app}")
           print(f"Staged canonical DMG: {canonical_dmg}")
+          print(f"Staged CLI asset: {cli_asset}")
           PY
 
       - name: Verify staged macOS app and canonical DMG
@@ -429,11 +452,18 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="$(jq -r .version src-tauri/tauri.conf.json)"
-          EXPECTED_NAME="EPHEMORA-TRACE_${VERSION}_${{ matrix.asset-arch }}.dmg"
-          EXPECTED="bundle-out/$EXPECTED_NAME"
+          DMG_NAME="EPHEMORA-TRACE_${VERSION}_${{ matrix.asset-arch }}.dmg"
+          CLI_NAME="EPHEMORA-TRACE_CLI_${VERSION}_${{ matrix.asset-arch }}.tar.gz"
+          EXPECTED_LIST="$(printf '%s\n' "$DMG_NAME" "$CLI_NAME" | sort)"
           ACTUAL="$(ls -A bundle-out | sort)"
-          if [ ! -f "$EXPECTED" ] || [ -L "$EXPECTED" ] || [ "$ACTUAL" != "$EXPECTED_NAME" ]; then
-            echo "::error::Expected exactly $EXPECTED_NAME; found: $ACTUAL"
+          for name in "$DMG_NAME" "$CLI_NAME"; do
+            if [ ! -f "bundle-out/$name" ] || [ -L "bundle-out/$name" ]; then
+              echo "::error::Expected regular file bundle-out/$name; found: $ACTUAL"
+              exit 1
+            fi
+          done
+          if [ "$ACTUAL" != "$EXPECTED_LIST" ]; then
+            echo "::error::Expected exactly $EXPECTED_LIST; found: $ACTUAL"
             exit 1
           fi
           ls -l bundle-out
@@ -452,9 +482,13 @@ jobs:
           New-Item -ItemType Directory -Force -Path bundle-out | Out-Null
           Copy-Item $msi[0].FullName "bundle-out/EPHEMORA-TRACE_${version}_x64.msi"
           Copy-Item $nsis[0].FullName "bundle-out/EPHEMORA-TRACE_${version}_x64-setup.exe"
+          $cli = "target/release/trace.exe"
+          if (-not (Test-Path -LiteralPath $cli -PathType Leaf)) { throw "CLI release binary is missing: $cli" }
+          Compress-Archive -Path $cli -DestinationPath "bundle-out/EPHEMORA-TRACE_CLI_${version}_windows_x64.zip"
           $expectedNames = @(
             "EPHEMORA-TRACE_${version}_x64.msi",
-            "EPHEMORA-TRACE_${version}_x64-setup.exe"
+            "EPHEMORA-TRACE_${version}_x64-setup.exe",
+            "EPHEMORA-TRACE_CLI_${version}_windows_x64.zip"
           ) | Sort-Object
           $actualNames = @(Get-ChildItem -LiteralPath bundle-out -Force | Select-Object -ExpandProperty Name | Sort-Object)
           if ($actualNames.Count -ne $expectedNames.Count -or ($actualNames -join "`n") -cne ($expectedNames -join "`n")) {
@@ -479,7 +513,13 @@ jobs:
              "bundle-out/EPHEMORA-TRACE_${VERSION}_amd64.AppImage"
           cp "$(find target/release/bundle/deb -maxdepth 1 -type f -name '*.deb' -print -quit)" \
              "bundle-out/EPHEMORA-TRACE_${VERSION}_amd64.deb"
-          EXPECTED="$(printf '%s\n' "bundle-out/EPHEMORA-TRACE_${VERSION}_amd64.AppImage" "bundle-out/EPHEMORA-TRACE_${VERSION}_amd64.deb" | sort)"
+          CLI_ASSET="bundle-out/EPHEMORA-TRACE_CLI_${VERSION}_linux_amd64.tar.gz"
+          if [ ! -f target/release/trace ]; then
+            echo "::error::CLI release binary is missing: target/release/trace"
+            exit 1
+          fi
+          tar -czf "$CLI_ASSET" -C target/release trace
+          EXPECTED="$(printf '%s\n' "bundle-out/EPHEMORA-TRACE_${VERSION}_amd64.AppImage" "bundle-out/EPHEMORA-TRACE_${VERSION}_amd64.deb" "$CLI_ASSET" | sort)"
           ACTUAL="$(find bundle-out -mindepth 1 -maxdepth 1 -print | sort)"
           if [ "$ACTUAL" != "$EXPECTED" ]; then
             echo "::error::bundle-out does not exactly match the expected Linux asset list: $ACTUAL"
@@ -669,6 +709,10 @@ jobs:
             echo "windows_nsis=EPHEMORA-TRACE_${version}_x64-setup.exe"
             echo "linux_appimage=EPHEMORA-TRACE_${version}_amd64.AppImage"
             echo "linux_deb=EPHEMORA-TRACE_${version}_amd64.deb"
+            echo "cli_macos_aarch64=EPHEMORA-TRACE_CLI_${version}_macos_aarch64.tar.gz"
+            echo "cli_macos_x64=EPHEMORA-TRACE_CLI_${version}_macos_x64.tar.gz"
+            echo "cli_windows_x64=EPHEMORA-TRACE_CLI_${version}_windows_x64.zip"
+            echo "cli_linux_amd64=EPHEMORA-TRACE_CLI_${version}_linux_amd64.tar.gz"
           } >> "$GITHUB_OUTPUT"
           # RPM is deliberately not exported: its expected-set contract is open.
 
@@ -704,6 +748,10 @@ jobs:
           WINDOWS_NSIS: ${{ steps.release-assets.outputs.windows_nsis }}
           LINUX_APPIMAGE: ${{ steps.release-assets.outputs.linux_appimage }}
           LINUX_DEB: ${{ steps.release-assets.outputs.linux_deb }}
+          CLI_MACOS_AARCH64: ${{ steps.release-assets.outputs.cli_macos_aarch64 }}
+          CLI_MACOS_X64: ${{ steps.release-assets.outputs.cli_macos_x64 }}
+          CLI_WINDOWS_X64: ${{ steps.release-assets.outputs.cli_windows_x64 }}
+          CLI_LINUX_AMD64: ${{ steps.release-assets.outputs.cli_linux_amd64 }}
         run: |
           python3 -B - <<'PY'
           import os
@@ -711,10 +759,10 @@ jobs:
           from pathlib import Path
 
           expected_by_artifact = {
-              "bundles-macos-aarch64": [os.environ["MACOS_AARCH64"]],
-              "bundles-macos-x64": [os.environ["MACOS_X64"]],
-              "bundles-windows-x64": [os.environ["WINDOWS_MSI"], os.environ["WINDOWS_NSIS"]],
-              "bundles-linux-amd64": [os.environ["LINUX_APPIMAGE"], os.environ["LINUX_DEB"]],
+              "bundles-macos-aarch64": [os.environ["MACOS_AARCH64"], os.environ["CLI_MACOS_AARCH64"]],
+              "bundles-macos-x64": [os.environ["MACOS_X64"], os.environ["CLI_MACOS_X64"]],
+              "bundles-windows-x64": [os.environ["WINDOWS_MSI"], os.environ["WINDOWS_NSIS"], os.environ["CLI_WINDOWS_X64"]],
+              "bundles-linux-amd64": [os.environ["LINUX_APPIMAGE"], os.environ["LINUX_DEB"], os.environ["CLI_LINUX_AMD64"]],
           }
           dist = Path("dist")
           if dist.exists() and any(dist.iterdir()):
@@ -766,10 +814,14 @@ jobs:
           WINDOWS_NSIS: ${{ steps.release-assets.outputs.windows_nsis }}
           LINUX_APPIMAGE: ${{ steps.release-assets.outputs.linux_appimage }}
           LINUX_DEB: ${{ steps.release-assets.outputs.linux_deb }}
+          CLI_MACOS_AARCH64: ${{ steps.release-assets.outputs.cli_macos_aarch64 }}
+          CLI_MACOS_X64: ${{ steps.release-assets.outputs.cli_macos_x64 }}
+          CLI_WINDOWS_X64: ${{ steps.release-assets.outputs.cli_windows_x64 }}
+          CLI_LINUX_AMD64: ${{ steps.release-assets.outputs.cli_linux_amd64 }}
         run: |
           set -euo pipefail
           cd dist
-          assets=("$MACOS_AARCH64" "$MACOS_X64" "$WINDOWS_MSI" "$WINDOWS_NSIS" "$LINUX_APPIMAGE" "$LINUX_DEB")
+          assets=("$MACOS_AARCH64" "$MACOS_X64" "$WINDOWS_MSI" "$WINDOWS_NSIS" "$LINUX_APPIMAGE" "$LINUX_DEB" "$CLI_MACOS_AARCH64" "$CLI_MACOS_X64" "$CLI_WINDOWS_X64" "$CLI_LINUX_AMD64")
           expected="$(printf '%s\n' "${assets[@]}" | sort)"
           actual="$(find . -mindepth 1 -maxdepth 1 ! -name SHA256SUMS.txt -print | sed 's#^\./##' | sort)"
           if [ "$actual" != "$expected" ]; then
@@ -803,6 +855,10 @@ jobs:
               f"EPHEMORA-TRACE_{version}_x64-setup.exe",
               f"EPHEMORA-TRACE_{version}_amd64.AppImage",
               f"EPHEMORA-TRACE_{version}_amd64.deb",
+              f"EPHEMORA-TRACE_CLI_{version}_macos_aarch64.tar.gz",
+              f"EPHEMORA-TRACE_CLI_{version}_macos_x64.tar.gz",
+              f"EPHEMORA-TRACE_CLI_{version}_windows_x64.zip",
+              f"EPHEMORA-TRACE_CLI_{version}_linux_amd64.tar.gz",
           }
           checksum_name = "SHA256SUMS.txt"
           dist = Path("dist")
@@ -924,6 +980,8 @@ jobs:
           body: |
             **Download:** pick the file for your platform below. Prereleases use tag-specific download URLs; stable releases use `releases/latest`.
 
+            **CLI for AI assistants:** the `trace` CLI (used by `trace mcp`) ships per platform as the `EPHEMORA-TRACE_CLI_*` assets; the desktop bundles do not include it.
+
             **macOS:** ${{ steps.release-metadata.outputs.macos_note }} Workflow artifacts are maintainer evidence, not a substitute for checking the downloaded bundle.
 
             **Verify your download:** `SHA256SUMS.txt` contains the SHA-256 checksum of every asset (for example `shasum -a 256 -c SHA256SUMS.txt` on macOS/Linux). On Windows PowerShell, use `Get-FileHash <asset> -Algorithm SHA256` and compare the value with the checksum file.
@@ -934,6 +992,10 @@ jobs:
             dist/${{ steps.release-assets.outputs.windows_nsis }}
             dist/${{ steps.release-assets.outputs.linux_appimage }}
             dist/${{ steps.release-assets.outputs.linux_deb }}
+            dist/${{ steps.release-assets.outputs.cli_macos_aarch64 }}
+            dist/${{ steps.release-assets.outputs.cli_macos_x64 }}
+            dist/${{ steps.release-assets.outputs.cli_windows_x64 }}
+            dist/${{ steps.release-assets.outputs.cli_linux_amd64 }}
             dist/SHA256SUMS.txt
 
   # The release environment must be configured with required reviewers.

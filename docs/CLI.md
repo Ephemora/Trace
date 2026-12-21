@@ -253,6 +253,24 @@ trace mcp
 
 All tool data stays on this machine and the four tools perform reads only. **Startup is read-only too:** `trace mcp` opens an existing database with `Db::open_read_only` (`SQLITE_OPEN_READ_ONLY`); it does not create a missing database, run schema migrations, seed settings, write `data_dir`/`installed_at`, or change WAL/permission state. A missing database fails instead of being created, and an existing uninitialized database is not migrated or seeded—run `trace init` or another writable command first when setup is needed. The JSON-RPC `initialize` method is only a protocol handshake and does not write; no MCP tool scans, fetches or mutates findings, and there is no network listener or background engine loop.
 
+### Connect an AI client
+
+Any MCP client that speaks stdio servers can be pointed at the binary, for example with the common `mcpServers` JSON:
+
+```json
+{
+  "mcpServers": {
+    "trace": {
+      "command": "trace",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+- `command` may be an absolute path when `trace` is not on the `PATH`. The prebuilt desktop bundles do not ship the CLI: use the `EPHEMORA-TRACE_CLI_*` release asset for your platform, or build it from source with `cargo build -p ephemora-core --bin trace --release`.
+- The server opens the default database (`~/.ephemora-trace/trace.db`; override with `EPHEMORA_DATA_DIR` or `EPHEMORA_DB`) read-only and never creates, migrates or seeds it — run `trace init` first when setup is needed.
+
 ## Examples
 
 ```bash
