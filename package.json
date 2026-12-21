@@ -1,7 +1,7 @@
 {
   "name": "ephemora-trace",
   "private": true,
-  "version": "0.1.1-beta.1",
+  "version": "0.1.2-beta",
   "description": "TRACE by Ephemora — local-first vulnerability intelligence desktop app",
   "license": "SEE LICENSE IN LICENSE.md",
   "author": "Michael Soppa",

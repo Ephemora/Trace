@@ -6,8 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.2-beta] - 2026-12-21
+
 ### Added
 
+- Release: the `trace` CLI ships per platform as `EPHEMORA-TRACE_CLI_<version>_<os>_<arch>` assets next to the desktop bundles, and the docs describe wiring AI assistants to it (`trace mcp`) — prebuilt users no longer need a source build for the CLI path.
 - Scanner: per-project **exclude patterns** scope every scan of a project — directories/files (e.g. `examples`, `examples/**`, `*.spec.js`) are taken out of manifest discovery, standalone-SBOM ingestion, the Cargo direct-flag walk and the Syft catalog, so example apps and test fixtures no longer distort a project's findings. Set in the UI (Edit project), `PATCH /api/projects/{id}` or the CLI (`trace project add --exclude …`, `trace project exclude <id> --set/--clear`); max 64 patterns of 200 chars, normalized and validated. Components under a newly excluded path vanish on the next rescan; removing the patterns restores them.
 - Scanner: standalone SBOM files in a project tree are ingested as inventory during local/git scans — CycloneDX (`*.cdx.json`) and SPDX (`*.spdx.json`) JSON up to 10 MB per file, content-validated (never trusted by extension), symlink-safe. Components merge into the inventory by ecosystem+name+version: existing lockfile components are kept (missing purl/license/cpe enriched), new ones are recorded with `direct=0` and `found_by` "CycloneDX SBOM"/"SPDX SBOM" and are vulnerability-matched like lockfile components via the generated SBOM (OSV-Scanner/Grype).
 - Findings record advisory aliases (JSON `aliases` column, filled from grype `relatedVulnerabilities` and OSV record aliases); CLI and UI show the canonical id (CVE preferred, otherwise GHSA/RUSTSEC) with the other ids secondary, and an `unknown` severity is presented as "Informational" (stored value unchanged).
@@ -21,6 +24,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Scan lifecycle: a rescan closes findings only through engines that ran to completion in that scan. An engine that errored, timed out, was skipped, is switched off or is not installed keeps its findings open (`carried_over`), counted on the run row behind one non-degrading `reconcile` note naming those engines plus a single explaining event per finding; an engine that ran and stayed silent still closes its findings. Previously silence from a broken engine resolved — with before-evidence even verified — its own findings.
+- UI: project cards no longer overlap their text in the grid at narrow widths, and the scan status chip stays visible on project cards.
 - Verification: RubyGems fix versions with four numeric segments (e.g. `3.0.1.1` for `stringio`, CVE-2024-27280) are now accepted by the strict fix-version validation, so a resolved finding whose installed version satisfies the recorded fix (e.g. `3.1.1` ≥ `3.0.1.1`) reaches `verified` instead of looping `resolved` → `verification_failed` (issue #16). Fix candidates are validated per ecosystem: `gem`/`ruby`/`rubygems` accept three or four pure-numeric segments, every other ecosystem keeps strict three-part SemVer, and malformed, ranged or free-text candidates still fail closed as unknown.
 - Feed quality: when an OSV advisory record republishes, its fix-branch list now **replaces** the stored list instead of unioning — stale branches that a newer release superseded (e.g. a leftover 6.4.2 next to 6.4.6) no longer survive syncs; older snapshots of the same record never roll the list back, and genuinely different records still union.
 - CLI: `feed list --severity` validates every comma-separated value against the allowed list (exit 2 with the value list) instead of silently returning nothing on a typo; `project exclude` accepts id prefixes like every other project command.

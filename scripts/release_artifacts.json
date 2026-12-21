@@ -1,47 +1,47 @@
 {
   "schema_version": 1,
   "asset_prefix": "EPHEMORA-TRACE",
-  "version": "0.1.1-beta.1",
+  "version": "0.1.2-beta",
   "asset_count": 6,
   "checksum_file": "SHA256SUMS.txt",
   "assets": [
     {
-      "name": "EPHEMORA-TRACE_0.1.1-beta.1_aarch64.dmg",
+      "name": "EPHEMORA-TRACE_0.1.2-beta_aarch64.dmg",
       "platform": "macos",
       "architecture": "aarch64",
       "extension": ".dmg",
       "suffix": ""
     },
     {
-      "name": "EPHEMORA-TRACE_0.1.1-beta.1_x64.dmg",
+      "name": "EPHEMORA-TRACE_0.1.2-beta_x64.dmg",
       "platform": "macos",
       "architecture": "x64",
       "extension": ".dmg",
       "suffix": ""
     },
     {
-      "name": "EPHEMORA-TRACE_0.1.1-beta.1_x64.msi",
+      "name": "EPHEMORA-TRACE_0.1.2-beta_x64.msi",
       "platform": "windows",
       "architecture": "x64",
       "extension": ".msi",
       "suffix": ""
     },
     {
-      "name": "EPHEMORA-TRACE_0.1.1-beta.1_x64-setup.exe",
+      "name": "EPHEMORA-TRACE_0.1.2-beta_x64-setup.exe",
       "platform": "windows",
       "architecture": "x64",
       "extension": ".exe",
       "suffix": "-setup"
     },
     {
-      "name": "EPHEMORA-TRACE_0.1.1-beta.1_amd64.AppImage",
+      "name": "EPHEMORA-TRACE_0.1.2-beta_amd64.AppImage",
       "platform": "linux",
       "architecture": "amd64",
       "extension": ".AppImage",
       "suffix": ""
     },
     {
-      "name": "EPHEMORA-TRACE_0.1.1-beta.1_amd64.deb",
+      "name": "EPHEMORA-TRACE_0.1.2-beta_amd64.deb",
       "platform": "linux",
       "architecture": "amd64",
       "extension": ".deb",
