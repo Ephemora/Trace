@@ -388,6 +388,10 @@ export const Graph3D = forwardRef<Graph3DHandle, Graph3DProps>(function Graph3D(
     };
 
     const zoomBy = (factor: number) => {
+      // A manual zoom wins over an in-flight fit animation. Otherwise the next
+      // animation frame restores the old camera position and the button appears
+      // to do nothing, especially in the native WebView.
+      transition = null;
       const offset = camera.position.clone().sub(controls.target);
       const distance = THREE.MathUtils.clamp(offset.length() / Math.max(0.01, factor), controls.minDistance, controls.maxDistance);
       camera.position.copy(controls.target).add(offset.normalize().multiplyScalar(distance));
@@ -397,6 +401,7 @@ export const Graph3D = forwardRef<Graph3DHandle, Graph3DProps>(function Graph3D(
 
     const centerOn = (id: string | null) => {
       if (!id) return;
+      transition = null;
       const record = allRecords.get(id);
       if (!record || !visibleRecords.includes(record)) return;
       controls.target.copy(record.position);
@@ -413,6 +418,9 @@ export const Graph3D = forwardRef<Graph3DHandle, Graph3DProps>(function Graph3D(
 
     const onPointerDown = (event: PointerEvent) => {
       if (event.button !== 0) return;
+      // Rotating, panning or dragging a node is also a manual camera/graph
+      // interaction and must not be overwritten by a pending fit transition.
+      transition = null;
       activePointers.add(event.pointerId);
       suppressClick = false;
       pointerStart = { x: event.clientX, y: event.clientY, id: event.pointerId };
@@ -496,6 +504,11 @@ export const Graph3D = forwardRef<Graph3DHandle, Graph3DProps>(function Graph3D(
     const onPointerLeave = () => {
       if (!drag) callbacksRef.current.onHover(null, null);
     };
+    const onWheel = () => {
+      // OrbitControls handles the wheel zoom; cancel our fit transition first
+      // so wheel-out remains effective during and after the initial fit.
+      transition = null;
+    };
 
     const onContextLost = (event: Event) => {
       event.preventDefault();
@@ -509,6 +522,7 @@ export const Graph3D = forwardRef<Graph3DHandle, Graph3DProps>(function Graph3D(
     renderer.domElement.addEventListener("pointerup", onPointerUp, { capture: true });
     renderer.domElement.addEventListener("pointercancel", onPointerUp, { capture: true });
     renderer.domElement.addEventListener("pointerleave", onPointerLeave);
+    renderer.domElement.addEventListener("wheel", onWheel, { capture: true, passive: true });
     renderer.domElement.addEventListener("click", onClick);
     renderer.domElement.addEventListener("dblclick", onDoubleClick);
 
@@ -569,6 +583,7 @@ export const Graph3D = forwardRef<Graph3DHandle, Graph3DProps>(function Graph3D(
       renderer.domElement.removeEventListener("pointerup", onPointerUp, { capture: true });
       renderer.domElement.removeEventListener("pointercancel", onPointerUp, { capture: true });
       renderer.domElement.removeEventListener("pointerleave", onPointerLeave);
+      renderer.domElement.removeEventListener("wheel", onWheel, { capture: true });
       renderer.domElement.removeEventListener("click", onClick);
       renderer.domElement.removeEventListener("dblclick", onDoubleClick);
       controls.dispose();
