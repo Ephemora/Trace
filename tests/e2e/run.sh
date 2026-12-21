@@ -108,6 +108,30 @@ else
     echo "ERROR: trace serve did not become ready:" >&2
     exit 1
   fi
+  # The osv source ships disabled on a fresh database. That fail-closes
+  # network.osv(), so osv-scanner runs with --offline-vulnerabilities against
+  # an empty local database, matches zero packages and still reports status ok.
+  # The seed then has no findings and every findings-dependent check fails on
+  # empty state instead of on the behaviour it is meant to cover.
+  curl -fsS -m 10 -X PATCH \
+    -H "X-Ephemora-Token: ${TOKEN}" \
+    -H 'Content-Type: application/json' \
+    -d '{"enabled":true}' \
+    "${API_URL}/api/sources/osv" >/dev/null
+  OSV_ENABLED=$(curl -fsS -m 10 -H "X-Ephemora-Token: ${TOKEN}" "${API_URL}/api/sources" \
+    | python3 -c 'import json,sys
+d = json.load(sys.stdin)
+items = d if isinstance(d, list) else (d.get("sources") or [])
+for s in items:
+    if (s.get("key") or s.get("id")) == "osv":
+        print("true" if s.get("enabled") else "false"); break
+else:
+    print("missing")' 2>/dev/null || echo "error")
+  if [[ "$OSV_ENABLED" != "true" ]]; then
+    echo "ERROR: could not enable the osv source (enabled=${OSV_ENABLED}); the seeded scan would match zero packages" >&2
+    exit 1
+  fi
+  echo "▸ osv source enabled (online advisory matching)"
   echo "▸ seed project (SBOM import + scan)"
   SEED_BODY=$(python3 - "${ROOT}/examples/sample-sbom.cdx.json" <<'PY'
 import json, sys
