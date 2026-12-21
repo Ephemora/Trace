@@ -30,7 +30,7 @@ const flows = [
   ['new task', '/remediation', /New task/i],
 ];
 for (const [name, route, open] of flows) {
-  await p.goto(base + route, { waitUntil: 'networkidle' }); await p.waitForTimeout(600);
+  await p.goto(base + route, { waitUntil: 'domcontentloaded' }); await p.waitForTimeout(600);
   const btn = p.getByRole('button', { name: open }).first();
   if (!(await btn.count())) { rep(`escape closes ${name} modal`, false, 'open button not found'); continue; }
   await btn.click(); await p.waitForTimeout(400);
@@ -57,7 +57,7 @@ if (await rowLink.count()) {
 }
 
 // 3. Form validation: empty project name / empty watchlist / bad numbers
-await p.goto(base + '/assets', { waitUntil: 'networkidle' }); await p.waitForTimeout(600);
+await p.goto(base + '/assets', { waitUntil: 'domcontentloaded' }); await p.waitForTimeout(600);
 await p.getByRole('button', { name: /Add project|Add another project/i }).first().click(); await p.waitForTimeout(400);
 await p.locator('.modal button, [role="dialog"] button').filter({ hasText: /^Add$|Add project|Save|Create/i }).first().click().catch(() => {});
 await p.waitForTimeout(500);
@@ -66,7 +66,7 @@ const projList = await (await fetch(api + '/projects', { headers: ah })).json();
 rep('empty project form does not create project', projList.every(x => x.name !== ''), `modal still open: ${stillOpen > 0}`);
 await p.keyboard.press('Escape');
 
-await p.goto(base + '/settings', { waitUntil: 'networkidle' }); await p.waitForTimeout(500);
+await p.goto(base + '/settings', { waitUntil: 'domcontentloaded' }); await p.waitForTimeout(500);
 // EPSS threshold with invalid values — Notifications is a group button with aria-pressed
 await p.getByRole('group').locator('button[aria-pressed]', { hasText: /Notifications/i }).first().click().catch(() => {}); await p.waitForTimeout(400);
 const numInput = p.locator('input[type="number"][aria-label="Minimum EPSS for feed alerts"]').first();
@@ -87,14 +87,14 @@ if (await numInput.count()) {
 } else rep('numeric settings input exists', false, 'no EPSS number input on notifications tab');
 
 // 4. 401 mid-session: clear token, page should show auth hint, error requests bounded
-await p.goto(base + '/feed', { waitUntil: 'networkidle' }); await p.waitForTimeout(500);
+await p.goto(base + '/feed', { waitUntil: 'domcontentloaded' }); await p.waitForTimeout(500);
 let http401 = 0;
 p.on('response', (r) => { if (r.status() === 401) http401++; });
 await p.evaluate(() => sessionStorage.removeItem('ephemora.apiToken'));
 // A hash-only goto does NOT reload the document, so the api module's in-memory
 // token would survive and no 401 would ever happen. Reload for a true
 // mid-session token loss (fresh modules, no token anywhere).
-await p.reload({ waitUntil: 'networkidle' }); await p.waitForTimeout(1500);
+await p.reload({ waitUntil: 'domcontentloaded' }); await p.waitForTimeout(1500);
 const bodyTxt = await p.locator('body').innerText();
 // The login was removed on purpose (desktop app, no account): a mid-session
 // token loss must show the neutral "no account needed — start the app" hint,

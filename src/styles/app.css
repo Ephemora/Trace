@@ -612,6 +612,9 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .proj-card .pc-stats { display: flex; gap: 14px; align-items: center; font-size: 12.5px; color: var(--ink-3); flex-wrap: wrap; }
 .proj-card .pc-stats b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
 .proj-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 14px; }
+/* Grid items must be allowed to shrink below their long-path min-content width. */
+.proj-grid > * { min-width: 0; }
+.proj-card .pc-path { max-width: 100%; }
 .add-card { border: 1px dashed var(--rule-strong); border-radius: 4px; padding: 16px 18px; display: flex; align-items: center; gap: 12px; cursor: pointer; background: none; color: var(--ink-2); font-size: 13.5px; font-weight: 550; text-align: left; min-height: 120px; }
 .add-card:hover { background: var(--paper-2); color: var(--ink); }
 .add-card .ac-ic { width: 32px; height: 32px; border-radius: 50%; border: 1px solid var(--rule-2); display: grid; place-items: center; flex: none; }

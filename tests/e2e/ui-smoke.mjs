@@ -77,7 +77,7 @@ let failures = 0;
 let handoffChecks = 0;
 for (const [name, route] of routes) {
   const before = errs.length;
-  await page.goto(base + route, { waitUntil: 'networkidle', timeout: 30000 }).catch(e => { errs.push(`GOTO ${name}: ${e.message}`); });
+  await page.goto(base + route, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(e => { errs.push(`GOTO ${name}: ${e.message}`); });
   await page.waitForTimeout(700);
   const body = await page.evaluate(() => document.body.innerText.slice(0, 200).replace(/\n/g, ' | '));
   const newErrs = errs.slice(before);
@@ -118,7 +118,7 @@ if (fullscreenAvailable) {
 }
 
 // interactions on overview
-await page.goto(base + '/', { waitUntil: 'networkidle' });
+await page.goto(base + '/', { waitUntil: 'domcontentloaded' });
 await page.waitForTimeout(700);
 // theme toggle (cycles system -> light -> dark via the topbar button)
 const themeBtn = page.locator('button[aria-label^="Theme"]').first();
@@ -159,12 +159,12 @@ if (searchTerm) {
 const bell = page.locator('button[aria-label*="otification"], button[title*="otification"]').first();
 if (await bell.count()) { await bell.click(); await page.waitForTimeout(600); const pop = await page.evaluate(() => !!document.querySelector('.popover, .notif-pop, [data-popover]')); console.log('notifications popover:', pop ? 'ok' : 'FAIL'); if (!pop) failures++; await page.keyboard.press('Escape'); }
 // feed drawer
-await page.goto(base + '/feed', { waitUntil: 'networkidle' }); await page.waitForTimeout(800);
+await page.goto(base + '/feed', { waitUntil: 'domcontentloaded' }); await page.waitForTimeout(800);
 const row = page.locator('.feed-row').first();
 if (await row.count()) { await row.click(); await page.waitForTimeout(900); const drawer = await page.evaluate(() => !!document.querySelector('.drawer, .feed-drawer, [role="dialog"]')); console.log('feed drawer opens:', drawer ? 'ok' : 'FAIL'); if (!drawer) failures++; await page.screenshot({ path: shot('feed-drawer') }); }
 else { console.log('feed drawer opens: skipped (no feed items in database)'); }
 // add project modal
-await page.goto(base + '/assets', { waitUntil: 'networkidle' }); await page.waitForTimeout(800);
+await page.goto(base + '/assets', { waitUntil: 'domcontentloaded' }); await page.waitForTimeout(800);
 const addBtn = page.getByRole('button', { name: /Add project|Add asset/i }).first();
 if (await addBtn.count()) { await addBtn.click(); await page.waitForTimeout(700); const modal = await page.evaluate(() => !!document.querySelector('.modal, [role="dialog"]')); console.log('add project modal:', modal ? 'ok' : 'FAIL'); if (!modal) failures++; await page.screenshot({ path: shot('add-project') }); }
 // Structured handoff/metadata regression: use a local, synthetic API response
@@ -227,7 +227,7 @@ async function structuredHandoffSmoke() {
     await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(mockDetail) });
   });
   try {
-    await page.goto(base + `/findings/${fid}`, { waitUntil: 'networkidle', timeout: 30000 });
+    await page.goto(base + `/findings/${fid}`, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await page.waitForTimeout(700);
     const text = await page.locator('body').innerText();
     const expected = [
@@ -254,7 +254,7 @@ async function structuredHandoffSmoke() {
     // Legacy fallback: nested is absent/null, so the documented top-level
     // value must become visible instead of being discarded.
     finding.component_context.reachability = null;
-    await page.reload({ waitUntil: 'networkidle', timeout: 30000 });
+    await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
     await page.waitForTimeout(700);
     const legacyText = await page.locator('body').innerText();
     handoffChecks++;
