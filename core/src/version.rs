@@ -143,6 +143,35 @@ pub fn is_semver(v: &str) -> bool {
     }
 }
 
+/// RubyGems advisory fix versions legitimately carry four numeric segments
+/// (`3.0.1.1` — the official Ruby advisory for CVE-2024-27280 recommends
+/// `stringio 3.0.1.1`); the ecosystem string varies by scanner ("gem", "ruby",
+/// "rubygems"). Every other ecosystem keeps strict three-part SemVer.
+fn is_rubygems_ecosystem(ecosystem: &str) -> bool {
+    matches!(ecosystem, "gem" | "ruby" | "rubygems")
+}
+
+/// A RubyGems fix candidate: three or four dot-separated pure-numeric segments,
+/// each following the strict SemVer per-segment rule (non-empty, ASCII digits,
+/// no leading zero unless the segment is exactly `0`). Whitespace, newlines,
+/// ranges, free strings and 5+ segments stay rejected so a malformed advisory
+/// value still fails closed.
+fn is_rubygems_fix_version(v: &str) -> bool {
+    if v != v.trim() || v.contains(['\n', '\r']) { return false; }
+    let parts: Vec<&str> = v.split('.').collect();
+    if parts.len() != 3 && parts.len() != 4 { return false; }
+    parts.iter().all(|p| {
+        !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) && (*p == "0" || !p.starts_with('0'))
+    })
+}
+
+/// Whether `v` is an acceptable fix-version candidate for `ecosystem`. Strict
+/// SemVer everywhere; RubyGems additionally accepts four-segment numeric
+/// versions (`3.0.1.1`). Malformed, ranged or free-text values fail closed.
+pub fn is_fix_version(ecosystem: &str, v: &str) -> bool {
+    is_semver(v) || (is_rubygems_ecosystem(ecosystem) && is_rubygems_fix_version(v))
+}
+
 /// Normalize an accepted fix target for its ecosystem before it reaches a
 /// fixer or a package-manager command. The input remains strict SemVer (with
 /// at most one optional leading `v`); surrounding whitespace and all other
@@ -352,10 +381,13 @@ pub fn component_fix_target_conservative(
 
 /// Strict version flags for the API remediation contract, shared with
 /// `findings::derive_version_flags`. It returns `None` (unknown) whenever any
-/// fix version is not strict SemVer or the installed version is not
-/// version-like. Unknown/ambiguity must surface as `null`, never as a false
-/// `Some(true)`/`Some(false)`.
+/// fix version is not acceptable for the component's ecosystem or the installed
+/// version is not version-like. Unknown/ambiguity must surface as `null`, never
+/// as a false `Some(true)`/`Some(false)`. Fix candidates are validated with
+/// `is_fix_version`, so RubyGems four-segment versions (`3.0.1.1`) are accepted
+/// while every other ecosystem keeps strict three-part SemVer.
 pub fn derive_version_flags_strict(
+    ecosystem: &str,
     installed: Option<&str>,
     fix_versions: &[String],
 ) -> (Option<bool>, Option<bool>) {
@@ -377,7 +409,7 @@ pub fn derive_version_flags_strict(
         return (None, None);
     }
     // A malformed fix version makes the candidate set ambiguous: unknown.
-    if fixes.iter().any(|f| !is_semver(f)) {
+    if fixes.iter().any(|f| !is_fix_version(ecosystem, f)) {
         return (None, None);
     }
     let satisfies = fixes.iter().any(|fix| {
@@ -532,7 +564,7 @@ mod tests {
         assert_eq!(pick_applicable_fix(Some("1.0.0-alpha.10"), &fixes, &[]), None, "a downgrade is not an applicable fix");
         assert!(validate_fix_target("1.0.0-alpha.2", Some("1.0.0-alpha.10")).is_err());
         assert_eq!(
-            derive_version_flags_strict(Some("1.0.0-alpha.10"), &fixes),
+            derive_version_flags_strict("npm", Some("1.0.0-alpha.10"), &fixes),
             (Some(false), Some(true)),
             "the newer numeric prerelease identifier satisfies the fix"
         );
@@ -558,7 +590,7 @@ mod tests {
         assert!(validate_fix_target("1.0.1", Some("")).is_err());
         // Four-part installed versions now produce flags
         assert_eq!(
-            derive_version_flags_strict(Some("1.0.0.0"), &["2.0.0".to_string()]),
+            derive_version_flags_strict("npm", Some("1.0.0.0"), &["2.0.0".to_string()]),
             (Some(true), Some(false))
         );
         assert!(validate_fix_target("1.0.1", Some("1.0.0")).is_ok());
@@ -567,15 +599,15 @@ mod tests {
     #[test]
     fn strict_flags_accept_numeric_build_zeroes_but_reject_prerelease_zeroes() {
         assert_eq!(
-            derive_version_flags_strict(Some("1.2.3"), &["1.2.3+build.01".to_string()]),
+            derive_version_flags_strict("npm", Some("1.2.3"), &["1.2.3+build.01".to_string()]),
             (Some(false), Some(true)),
         );
         assert_eq!(
-            derive_version_flags_strict(Some("1.2.3"), &["1.2.3-alpha.01".to_string()]),
+            derive_version_flags_strict("npm", Some("1.2.3"), &["1.2.3-alpha.01".to_string()]),
             (None, None),
         );
         assert_eq!(
-            derive_version_flags_strict(Some(" 1.2.3 "), &["1.2.4".to_string()]),
+            derive_version_flags_strict("npm", Some(" 1.2.3 "), &["1.2.4".to_string()]),
             (None, None),
         );
     }
@@ -686,44 +718,94 @@ mod tests {
         let fixes = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
         // Valid semver fixes behave like the lenient derivation.
         assert_eq!(
-            derive_version_flags_strict(Some("1.3.0"), &fixes(&["1.3.17"])),
+            derive_version_flags_strict("npm", Some("1.3.0"), &fixes(&["1.3.17"])),
             (Some(true), Some(false)),
             "installed 1.3.0 < fix 1.3.17 → affected, not satisfied"
         );
         assert_eq!(
-            derive_version_flags_strict(Some("1.3.17"), &fixes(&["1.3.17"])),
+            derive_version_flags_strict("npm", Some("1.3.17"), &fixes(&["1.3.17"])),
             (Some(false), Some(true)),
             "installed 1.3.17 >= fix 1.3.17 → not affected, satisfied"
         );
         // `latest` is not a version: unknown, never "satisfied".
         assert_eq!(
-            derive_version_flags_strict(Some("1.3.0"), &fixes(&["latest"])),
+            derive_version_flags_strict("npm", Some("1.3.0"), &fixes(&["latest"])),
             (None, None),
             "latest must yield null, not Some(true)"
         );
         // Trailing junk: unknown.
         assert_eq!(
-            derive_version_flags_strict(Some("1.3.0"), &fixes(&["1.3.17\ninjected==1"])),
+            derive_version_flags_strict("npm", Some("1.3.0"), &fixes(&["1.3.17\ninjected==1"])),
             (None, None)
         );
         // Non-numeric segments: unknown.
         assert_eq!(
-            derive_version_flags_strict(Some("1.3.0"), &fixes(&["1.3.x"])),
+            derive_version_flags_strict("npm", Some("1.3.0"), &fixes(&["1.3.x"])),
             (None, None)
         );
         // Mixed valid + malformed: the whole set is ambiguous → unknown.
         assert_eq!(
-            derive_version_flags_strict(Some("1.3.0"), &fixes(&["1.3.17", "latest"])),
+            derive_version_flags_strict("npm", Some("1.3.0"), &fixes(&["1.3.17", "latest"])),
             (None, None)
         );
         // No installed version or no fixes: unknown.
-        assert_eq!(derive_version_flags_strict(None, &fixes(&["1.3.17"])), (None, None));
-        assert_eq!(derive_version_flags_strict(Some(""), &fixes(&["1.3.17"])), (None, None));
-        assert_eq!(derive_version_flags_strict(Some("1.3.0"), &fixes(&[])), (None, None));
-        assert_eq!(derive_version_flags_strict(Some("1.3.0"), &fixes(&["*"])), (None, None));
+        assert_eq!(derive_version_flags_strict("npm", None, &fixes(&["1.3.17"])), (None, None));
+        assert_eq!(derive_version_flags_strict("npm", Some(""), &fixes(&["1.3.17"])), (None, None));
+        assert_eq!(derive_version_flags_strict("npm", Some("1.3.0"), &fixes(&[])), (None, None));
+        assert_eq!(derive_version_flags_strict("npm", Some("1.3.0"), &fixes(&["*"])), (None, None));
         // Non-version-like installed version: unknown.
-        assert_eq!(derive_version_flags_strict(Some("unknown"), &fixes(&["1.3.17"])), (None, None));
-        assert_eq!(derive_version_flags_strict(Some("latest"), &fixes(&["1.3.17"])), (None, None));
+        assert_eq!(derive_version_flags_strict("npm", Some("unknown"), &fixes(&["1.3.17"])), (None, None));
+        assert_eq!(derive_version_flags_strict("npm", Some("latest"), &fixes(&["1.3.17"])), (None, None));
+    }
+
+    /// Issue #16: a RubyGems finding whose advisory fix version has four numeric
+    /// components (`3.0.1.1`) must satisfy strict verification once the installed
+    /// version is newer (`3.1.1`), while malformed/ambiguous candidates still fail
+    /// closed and non-RubyGems ecosystems keep strict three-part SemVer.
+    #[test]
+    fn rubygems_four_part_fix_versions_verify() {
+        // The reported case: installed 3.1.1 satisfies recorded fix 3.0.1.1.
+        assert_eq!(
+            derive_version_flags_strict("rubygems", Some("3.1.1"), &["3.0.1.1".to_string()]),
+            (Some(false), Some(true)),
+            "3.1.1 >= 3.0.1.1 → not affected, fix satisfied"
+        );
+        // Below the fix → affected, not satisfied.
+        assert_eq!(
+            derive_version_flags_strict("gem", Some("3.0.1"), &["3.0.1.1".to_string()]),
+            (Some(true), Some(false)),
+            "3.0.1 < 3.0.1.1 → affected"
+        );
+        // The "ruby" ecosystem alias behaves the same.
+        assert_eq!(
+            derive_version_flags_strict("ruby", Some("3.1.1"), &["3.0.1.1".to_string()]),
+            (Some(false), Some(true))
+        );
+        // Three-part RubyGems fixes still work.
+        assert_eq!(
+            derive_version_flags_strict("rubygems", Some("1.3.17"), &["1.3.0".to_string()]),
+            (Some(false), Some(true))
+        );
+        // Fail closed: malformed/ambiguous candidates stay unknown even for gem.
+        for bad in ["latest", "3.0.1.1.1", "3.0.x", "03.0.1.1", " 3.0.1.1 ", "3.0.1.1\ninjected", ">=3.0.1.1"] {
+            assert_eq!(
+                derive_version_flags_strict("rubygems", Some("3.1.1"), &[bad.to_string()]),
+                (None, None),
+                "malformed gem candidate {bad:?} must stay unknown"
+            );
+        }
+        // A valid four-part candidate mixed with a malformed one is ambiguous.
+        assert_eq!(
+            derive_version_flags_strict("rubygems", Some("3.1.1"), &["3.0.1.1".to_string(), "latest".to_string()]),
+            (None, None)
+        );
+        // Non-RubyGems ecosystems keep strict three-part SemVer: a four-part fix
+        // is malformed there → unknown, never a false satisfied.
+        assert_eq!(
+            derive_version_flags_strict("npm", Some("3.1.1"), &["3.0.1.1".to_string()]),
+            (None, None),
+            "four-part fix is not strict SemVer for npm"
+        );
     }
 
     /// Package names from scanner/SBOM data must never inject shell

@@ -172,7 +172,7 @@ pub fn unchanged_still_vulnerable(ev: &FindingEvidence, finding: &Finding) -> bo
     // its fix list are available. Keep the tri-state result here: `None` is
     // unknown and is never treated as proof that a fix is absent or that a
     // finding is still vulnerable.
-    let current_fix = fix_ok(finding.component_version.as_deref(), &finding.fix_versions);
+    let current_fix = fix_ok(&finding.ecosystem, finding.component_version.as_deref(), &finding.fix_versions);
     // A known component version alone is not a fix comparison. An empty or
     // placeholder-only fix list means there is no candidate to compare; the
     // unchanged presence verdict may still be made from the two scan records.
@@ -218,8 +218,8 @@ fn open_ids(c: &rusqlite::Connection, component_id: &str, ids: &BTreeSet<String>
 
 /// Tri-state fix comparison for verdict logic. `None` is unknown and must not
 /// be collapsed into either a satisfied or an unsatisfied fix.
-fn fix_ok(version: Option<&str>, fixes: &[String]) -> Option<bool> {
-    crate::version::derive_version_flags_strict(version, fixes).1
+fn fix_ok(ecosystem: &str, version: Option<&str>, fixes: &[String]) -> Option<bool> {
+    crate::version::derive_version_flags_strict(ecosystem, version, fixes).1
 }
 
 /// Capture the "before" state of a finding the first time it is touched
@@ -238,7 +238,7 @@ pub fn capture_before(db: &Db, f: &Finding) {
             cve_id: f.cve_id.clone(),
             raw_vid: f.vuln_id.clone(),
             before_version: version.clone(),
-            before_fix_ok: fix_ok(version.as_deref(), &fixes),
+            before_fix_ok: fix_ok(&f.ecosystem, version.as_deref(), &fixes),
             before_ids: before,
             ..Default::default()
         };
@@ -262,11 +262,12 @@ pub fn capture_after(db: &Db, project_id: &str, scan_id: &str) -> Result<usize> 
         let Some(cid) = ev.component_id.clone() else { continue };
         let c = db.lock();
         let version: Option<String> = c.query_row("SELECT version FROM components WHERE id = ?1", params![cid], |r| r.get(0)).optional().ok().flatten();
+        let eco: String = c.query_row("SELECT COALESCE(ecosystem, '') FROM components WHERE id = ?1", params![cid], |r| r.get::<_, String>(0)).unwrap_or_default();
         let fixes: Vec<String> = c.query_row("SELECT fix_versions FROM findings WHERE id = ?1", params![fid], |r| r.get::<_, String>(0)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let ids: BTreeSet<String> = [ev.cve_id.clone(), Some(ev.raw_vid.clone())].into_iter().flatten().collect();
         let after = open_ids(&c, &cid, &ids);
         ev.after_version = version.clone();
-        ev.after_fix_ok = fix_ok(version.as_deref(), &fixes);
+        ev.after_fix_ok = fix_ok(&eco, version.as_deref(), &fixes);
         ev.new_ids = after.iter().filter(|x| !ev.before_ids.contains(x)).cloned().collect();
         ev.gone_ids = ev.before_ids.iter().filter(|x| !after.contains(x)).cloned().collect();
         ev.after_ids = after;
@@ -361,14 +362,14 @@ mod tests {
     #[test]
     fn fix_ok_uses_conservative_any_applicable_fix_semantics() {
         let branch = vec!["2.0.0".to_string(), "1.0.1".to_string()];
-        assert_eq!(fix_ok(Some("1.0.5"), &branch), Some(true), "any satisfied fix must count, not only the first");
-        assert_eq!(fix_ok(Some("1.0.0"), &branch), Some(false), "an upgrade target is not yet a satisfied installed fix");
-        assert_eq!(fix_ok(Some("1.0.0"), &["*".to_string()]), None, "* is a placeholder, never proof of a fix");
-        assert_eq!(fix_ok(Some("1.0.0"), &["  *  ".to_string(), " ".to_string()]), None, "whitespace placeholders are ignored too");
-        assert_eq!(fix_ok(Some("1.0.0"), &["latest".to_string(), "1.0.1".to_string()]), None, "malformed candidates stay unknown");
-        assert_eq!(fix_ok(Some("1.0.0"), &["1.0.1\ninjected".to_string()]), None, "newline-bearing candidates are not valid fixes");
-        assert_eq!(fix_ok(Some("1.0.1junk"), &["1.0.1".to_string()]), None, "trailing junk in the installed version is unknown");
-        assert_eq!(fix_ok(None, &branch), None);
+        assert_eq!(fix_ok("npm", Some("1.0.5"), &branch), Some(true), "any satisfied fix must count, not only the first");
+        assert_eq!(fix_ok("npm", Some("1.0.0"), &branch), Some(false), "an upgrade target is not yet a satisfied installed fix");
+        assert_eq!(fix_ok("npm", Some("1.0.0"), &["*".to_string()]), None, "* is a placeholder, never proof of a fix");
+        assert_eq!(fix_ok("npm", Some("1.0.0"), &["  *  ".to_string(), " ".to_string()]), None, "whitespace placeholders are ignored too");
+        assert_eq!(fix_ok("npm", Some("1.0.0"), &["latest".to_string(), "1.0.1".to_string()]), None, "malformed candidates stay unknown");
+        assert_eq!(fix_ok("npm", Some("1.0.0"), &["1.0.1\ninjected".to_string()]), None, "newline-bearing candidates are not valid fixes");
+        assert_eq!(fix_ok("npm", Some("1.0.1junk"), &["1.0.1".to_string()]), None, "trailing junk in the installed version is unknown");
+        assert_eq!(fix_ok("npm", None, &branch), None);
     }
 
     #[test]
@@ -506,7 +507,7 @@ mod tests {
         assert!(!has_real_changes(&ev, "open"));
         assert!(!unchanged_still_vulnerable(&ev, &finding));
         assert_eq!(
-            crate::version::derive_version_flags_strict(finding.component_version.as_deref(), &finding.fix_versions),
+            crate::version::derive_version_flags_strict(&finding.ecosystem, finding.component_version.as_deref(), &finding.fix_versions),
             (None, None),
             "detail flags must remain unknown"
         );

@@ -1712,12 +1712,14 @@ pub struct ReconcileStats {
 /// Return only syntactically valid, strictly comparable fix versions that the
 /// installed version satisfies. An empty result means that verification is not
 /// proven: this includes missing/malformed installed versions, empty or
-/// placeholder-only fix lists, malformed candidates and unsatisfied fixes.
-fn strict_satisfied_fixes(installed: Option<&str>, fixes: &[String]) -> Vec<String> {
+/// placeholder-only fix lists, malformed candidates and unsatisfied fixes. Fix
+/// candidates are validated ecosystem-aware (`is_fix_version`), so a RubyGems
+/// four-segment fix (`3.0.1.1`) can verify while malformed values fail closed.
+fn strict_satisfied_fixes(ecosystem: &str, installed: Option<&str>, fixes: &[String]) -> Vec<String> {
     let Some(installed) = installed.filter(|v| !v.is_empty()) else {
         return Vec::new();
     };
-    if crate::version::derive_version_flags_strict(Some(installed), fixes).1 != Some(true) {
+    if crate::version::derive_version_flags_strict(ecosystem, Some(installed), fixes).1 != Some(true) {
         return Vec::new();
     }
     fixes
@@ -1726,7 +1728,7 @@ fn strict_satisfied_fixes(installed: Option<&str>, fixes: &[String]) -> Vec<Stri
             let candidate = raw.trim();
             !candidate.is_empty()
                 && candidate != "*"
-                && crate::version::is_semver(candidate)
+                && crate::version::is_fix_version(ecosystem, candidate)
                 && crate::version::compare_version_like(installed, candidate)
                     .is_some_and(|ordering| ordering != std::cmp::Ordering::Less)
         })
@@ -1877,8 +1879,9 @@ pub fn reconcile_findings(db: &Db, project_id: &str, run_id: &str, correlated: &
             if status != "open" && status != "in_progress" { continue; }
             // The engine that reported the finding no longer reports it.
             let comp_version: Option<String> = tx.query_row("SELECT version FROM components WHERE id = ?1", params![cid], |r| r.get(0)).ok().flatten();
+            let comp_eco: String = tx.query_row("SELECT COALESCE(ecosystem, '') FROM components WHERE id = ?1", params![cid], |r| r.get::<_, String>(0)).unwrap_or_default();
             let fixes: Vec<String> = json_vec(tx.query_row("SELECT fix_versions FROM findings WHERE id = ?1", params![fid], |r| r.get(0))?);
-            let satisfied = strict_satisfied_fixes(comp_version.as_deref(), &fixes);
+            let satisfied = strict_satisfied_fixes(&comp_eco, comp_version.as_deref(), &fixes);
             let engine_ran = true; // engine list checked by caller through outcomes
             let _ = engine_ran;
             if !satisfied.is_empty() {
@@ -3535,5 +3538,18 @@ mod tests {
             &[(component_id, serde_json::Map::from_iter([("location".into(), json!("/third"))]))],
         );
         assert!(rejected.is_err(), "the persistence layer must return the write error to its caller");
+    }
+
+    /// Issue #16 regression: a four-part RubyGems fix version must satisfy
+    /// verification, while the same version under a strict-semver ecosystem
+    /// must not. `strict_satisfied_fixes` is the gate `reconcile_findings`
+    /// uses to mark a finding verified.
+    #[test]
+    fn strict_satisfied_fixes_accepts_four_part_rubygems_versions() {
+        let fixes = vec!["3.0.1.1".to_string()];
+        let gem = strict_satisfied_fixes("rubygems", Some("3.1.1"), &fixes);
+        assert_eq!(gem, fixes, "a recorded four-part gem fix must verify");
+        let npm = strict_satisfied_fixes("npm", Some("3.1.1"), &fixes);
+        assert!(npm.is_empty(), "npm must stay strict-semver and reject 3.0.1.1");
     }
 }
