@@ -1,10 +1,12 @@
 // Compact behaviour checks: Escape closes every modal, form validation, 401 mid-session.
+import { loadChromium } from './playwright-module.mjs';
+
 const base = 'http://127.0.0.1:5178/' + (process.env.EPHEMORA_API_TOKEN ? `?token=${process.env.EPHEMORA_API_TOKEN}` : '') + '#';
 const api = 'http://127.0.0.1:47820/api';
 const TOKEN = process.env.EPHEMORA_API_TOKEN || '';
 const ah = { 'User-Agent': 'trace/e2e', ...(TOKEN ? { 'X-Ephemora-Token': TOKEN } : {}) };
 const get = async path => (await fetch(api + path, { headers: ah })).json();
-const chromium = (await import('/Users/mimiai/.local/lib/node_modules/playwright/index.mjs')).chromium;
+const chromium = await loadChromium();
 const b = await chromium.launch();
 const ctx = await b.newContext();
 // Token enters via ?token= on the first goto (same path a real user takes from
