@@ -54,7 +54,13 @@ pub async fn sync_structured_with_url(db: &Db, client: &reqwest::Client, url: &s
         return Ok(SourceSyncResult { detail: "No known CVEs yet".into(), ..Default::default() });
     }
 
-    let res = client
+    // Use a client that follows redirects — FIRST.org may redirect the bulk dump URL
+    let redirect_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .context("build EPSS redirect client")?;
+
+    let res = redirect_client
         .get(url)
         .timeout(Duration::from_secs(300))
         .send()
