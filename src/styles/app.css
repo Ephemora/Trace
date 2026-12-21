@@ -605,7 +605,7 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .bars .b.alert { background: var(--red); }
 
 /* ---------- Assets / projects ---------- */
-.proj-card { background: var(--surface); border: 1px solid var(--rule); border-radius: 4px; padding: 16px 18px 14px; cursor: pointer; display: flex; flex-direction: column; gap: 10px; text-align: left; transition: border-color 0.12s, box-shadow 0.12s; min-width: 0; }
+.proj-card { background: var(--surface); border: 1px solid var(--rule); border-radius: 4px; padding: 16px 18px 14px; cursor: pointer; display: flex; flex-direction: column; gap: 10px; text-align: left; transition: border-color 0.12s, box-shadow 0.12s; min-width: 0; overflow: hidden; }
 .proj-card:hover { border-color: var(--rule-strong); box-shadow: 0 2px 10px -4px rgba(26, 24, 20, 0.15); }
 .proj-card .pc-name { font-size: 15.5px; font-weight: 620; letter-spacing: -0.01em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .proj-card .pc-path { font-family: var(--font-mono); font-size: 11px; color: var(--ink-muted); margin-top: 2px; }
