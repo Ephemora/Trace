@@ -162,6 +162,14 @@ jobs:
       - name: Test frontend (tsc + vite build)
         run: npm run build
 
+      # On the already-acquired Apple Silicon runner: a separate macos-latest job cost a second arm64 queue slot per tag push.
+      - name: Check Tauri crate (Apple Silicon)
+        if: matrix.rust-target == 'aarch64-apple-darwin'
+        run: cargo check -p ephemora-trace --locked
+      - name: Test Tauri crate (Apple Silicon)
+        if: matrix.rust-target == 'aarch64-apple-darwin'
+        run: cargo test -p ephemora-trace --locked
+
       # ---- Apple code signing (stable macOS releases only) ---------------------
       # Stable releases require Apple credentials. Beta prereleases explicitly
       # use an unsigned build and never need Apple secrets.
@@ -596,26 +604,6 @@ jobs:
           PLAYWRIGHT_MODULE: playwright
         run: bash tests/e2e/run.sh
 
-  desktop-gate:
-    name: Tag desktop check (Tauri)
-    runs-on: macos-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: npm run build
-      - name: Check Tauri crate
-        run: cargo check -p ephemora-trace --locked
-      - name: Test Tauri crate
-        run: cargo test -p ephemora-trace --locked
-
   security-gates:
     name: Tag security audits
     runs-on: ubuntu-22.04
@@ -673,7 +661,7 @@ jobs:
   # Only runs when every platform job and all tag gates above are green.
   release:
     name: Stage draft GitHub Release
-    needs: [bundle, tag-gates, desktop-gate, security-gates, msrv-gate]
+    needs: [bundle, tag-gates, security-gates, msrv-gate]
     runs-on: ubuntu-22.04
     permissions:
       contents: write # create the release and upload assets
