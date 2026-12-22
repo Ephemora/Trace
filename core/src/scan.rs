@@ -1153,6 +1153,26 @@ fn condense_stderr(stderr: &str) -> String {
     if line.chars().count() > 200 { format!("{}…", line.chars().take(199).collect::<String>()) } else { line }
 }
 
+/// Decide whether a non-zero osv-scanner exit still produced a complete,
+/// reconcilable report (GitHub Issue #17). The documented return-code table
+/// (google.github.io/osv-scanner/output/#return-codes, read 2026-12-22) names
+/// exactly one result signal: `1` = packages were found and there are
+/// vulnerabilities or findings. `0` means nothing matched (`res.success`
+/// already covers it), `127` is a general error, `128` means no packages were
+/// found and `129-255` are reserved for non-result errors; the band `1-126` is
+/// itself *reserved for vulnerability result related errors*, so every code
+/// above `1` is an error signal and must not be read as a result.
+///
+/// The exit code alone is still not enough: a report only counts as complete
+/// when it carries the findings shape, a non-empty top-level `results` array.
+/// Exit `1` next to an empty or result-less document contradicts itself and
+/// proves nothing. Everything else fails closed, so engine silence cannot close
+/// findings. A signal-killed process reports `code: None` and also fails closed.
+fn osv_nonzero_exit_is_complete_report(code: Option<i32>, report: &Value) -> bool {
+    if code != Some(1) { return false; }
+    report.get("results").and_then(|r| r.as_array()).is_some_and(|a| !a.is_empty())
+}
+
 async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRequest, owner_id: &str, owner_pid: u32) -> Result<ScanRun, (ScanRun, anyhow::Error)> {
     let effective_req = req.effective_for_db(db);
     let req = &effective_req;
@@ -1201,11 +1221,14 @@ async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRe
                     match serde_json::from_str::<Value>(&text) {
                         Ok(v) => {
                             let n = ingest_osv_output(db, &v, &mut raw_items);
-                            // A non-zero exit with parseable JSON is still an
-                            // incomplete report: the run stays `ok`, but this
-                            // engine may not close findings.
-                            if !res.success { incomplete.push(ENGINE_OSV.to_string()); }
-                            run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: "ok".into(), version: scanners::tool_version(ENGINE_OSV), detail: format!("{n} package vulnerabilities matched (source scan, {})", if res.success {"complete"} else {"partial"}), findings: n, duration_ms: t0.elapsed().as_millis() as i64 });
+                            // Issue #17: osv-scanner exits 1 when it *reports
+                            // findings*. With a findings-shaped report that is a
+                            // complete result, not an error; every other non-zero
+                            // exit (including the documented error band above 1)
+                            // stays fail closed and may not close findings.
+                            let complete = res.success || osv_nonzero_exit_is_complete_report(res.code, &v);
+                            if !complete { incomplete.push(ENGINE_OSV.to_string()); }
+                            run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: "ok".into(), version: scanners::tool_version(ENGINE_OSV), detail: format!("{n} package vulnerabilities matched (source scan, {})", if complete {"complete"} else {"partial"}), findings: n, duration_ms: t0.elapsed().as_millis() as i64 });
                         }
                         Err(_) => run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: if res.success { "ok".into() } else { "error".into() }, version: scanners::tool_version(ENGINE_OSV), detail: if res.stderr.trim().is_empty() { "No OSV output (no supported lockfiles found)".into() } else { format!("OSV-Scanner: {}", condense_stderr(&res.stderr)) }, findings: 0, duration_ms: t0.elapsed().as_millis() as i64 }),
                     }
@@ -1223,8 +1246,13 @@ async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRe
                     match serde_json::from_str::<Value>(&text) {
                         Ok(v) => {
                             let n = ingest_osv_output(db, &v, &mut raw_items);
-                            if !res.success { incomplete.push(ENGINE_OSV.to_string()); }
-                            run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: "ok".into(), version: scanners::tool_version(ENGINE_OSV), detail: format!("{n} package vulnerabilities matched (SBOM scan{})", if res.success {""} else {", partial"}), findings: n, duration_ms: t0.elapsed().as_millis() as i64 });
+                            // Issue #17, SBOM branch: same exit semantics as the
+                            // source-scan branch above — exit 1 with a findings-
+                            // shaped report is complete, everything else fails
+                            // closed and may not close findings.
+                            let complete = res.success || osv_nonzero_exit_is_complete_report(res.code, &v);
+                            if !complete { incomplete.push(ENGINE_OSV.to_string()); }
+                            run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: "ok".into(), version: scanners::tool_version(ENGINE_OSV), detail: format!("{n} package vulnerabilities matched (SBOM scan{})", if complete {""} else {", partial"}), findings: n, duration_ms: t0.elapsed().as_millis() as i64 });
                         }
                         // Bug B1: a failed engine run (osv-scanner exits non-zero,
                         // e.g. on a tree with no package sources) must never
@@ -1924,7 +1952,16 @@ pub fn reconcile_findings(db: &Db, project_id: &str, run_id: &str, correlated: &
         let present: Vec<(String, String)> = correlated.iter().map(|c| (c.component_id.clone(), c.raw.primary_cve().unwrap_or_else(|| c.raw.vuln_id.clone()))).collect();
         for (fid, cid, _vid, eng, status, cve_id, raw_vid) in &existing {
             if present.iter().any(|(c, canon)| c == cid && (canon == raw_vid || (!cve_id.is_empty() && canon == cve_id))) { continue; }
-            if status != "open" && status != "in_progress" { continue; }
+            // Thread #16: `resolved` means "fixed but not verified". A complete
+            // report that no longer mentions it must be able to promote it to
+            // `verified` when the installed version satisfies a recorded fix —
+            // otherwise `resolved` was a dead end and old findings never healed.
+            // Any other state (`ignored` and beyond) is terminal and stays
+            // untouched; an incomplete engine leaves a resolved finding exactly
+            // as it is instead of counting it as carried over (it is already
+            // closed — its verification simply waits for a complete report).
+            if status == "resolved" && !ran_complete.contains(&eng.as_str()) { continue; }
+            if status != "open" && status != "in_progress" && status != "resolved" { continue; }
             if !ran_complete.contains(&eng.as_str()) {
                 // The engine that reported this finding produced no complete
                 // report in this scan, so its silence cannot close anything.
@@ -1952,12 +1989,23 @@ pub fn reconcile_findings(db: &Db, project_id: &str, run_id: &str, correlated: &
                 // verification end event carries the scan reference.
                 let installed = comp_version.as_deref().unwrap_or("unknown");
                 let detail = format!("No longer reported by {eng} after rescan · installed version {installed} satisfies fix {} · scan {run_id}", satisfied.join(" / "));
-                tx.execute("UPDATE findings SET status = 'verified', resolved_at = ?2, verified_at = ?2, resolved_in_scan = ?3, verified_in_scan = ?3, status_changed_at = ?2 WHERE id = ?1", params![fid, ts, run_id])?;
+                // COALESCE keeps the original resolution stamps when an already
+                // `resolved` finding is promoted (thread #16): resolving and
+                // verifying are two different moments, and the CSV export plus
+                // the scan-diff fallback read these columns. For an `open`
+                // finding both are NULL, so this is unchanged from before.
+                tx.execute("UPDATE findings SET status = 'verified', resolved_at = COALESCE(resolved_at, ?2), verified_at = ?2, resolved_in_scan = COALESCE(resolved_in_scan, ?3), verified_in_scan = ?3, status_changed_at = ?2 WHERE id = ?1", params![fid, ts, run_id])?;
                 tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'verified', ?2, 'engine', ?3)", params![fid, detail.clone(), ts])?;
                 crate::findings::audit_for_finding(tx, fid, "verified", "engine", Some(&detail))?;
                 // Evidence is captured separately (capture_after) from the recorded "before" state.
                 stats.verified += 1;
                 stats.resolved += 1;
+            } else if status == "resolved" {
+                // Already closed without verification and still no recorded fix
+                // satisfied by the installed version: leave it exactly as it is.
+                // No new event and no new resolved count on every rescan — the
+                // finding waits for a report that proves a fix, nothing more.
+                continue;
             } else {
                 // Diana#9: same clean formatting — no {:?} on the Option.
                 let installed = comp_version.as_deref().unwrap_or("unknown");
@@ -3751,5 +3799,261 @@ mod tests {
         assert_eq!(gem, fixes, "a recorded four-part gem fix must verify");
         let npm = strict_satisfied_fixes("npm", Some("3.1.1"), &fixes);
         assert!(npm.is_empty(), "npm must stay strict-semver and reject 3.0.1.1");
+    }
+
+    // --- Issue #17 / thread #16: finding reconciliation --------------------
+
+    /// Seed a project, one component with an explicit ecosystem and a single
+    /// finding in `status` carrying `fixes` as recorded fix versions. Used for
+    /// the `resolved`-state dead end reported in thread #16 (stringio 3.1.1
+    /// installed, recorded RubyGems fix 3.0.1.1).
+    fn seed_component_with_finding(db: &Db, name: &str, version: &str, ecosystem: &str, status: &str, fixes: &str) -> String {
+        let ts = now();
+        let c = db.lock();
+        let pid = new_id();
+        c.execute("INSERT INTO projects (id, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)", params![pid, "SeedLab", ts, ts]).unwrap();
+        let cid = new_id();
+        c.execute("INSERT INTO components (id, project_id, name, version, ecosystem, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", params![cid, pid, name, version, ecosystem, ts, ts]).unwrap();
+        c.execute("INSERT INTO findings (id, project_id, component_id, vuln_id, engine, severity, status, fix_versions, resolved_at, first_seen, last_seen, status_changed_at) VALUES ('f-seed',?1,?2,'CVE-2024-27280','osv-scanner','high',?3,?4,?5,?5,?5,?5)", params![pid, cid, status, fixes, ts]).unwrap();
+        pid
+    }
+
+    /// Thread #16: a finding that landed as `resolved` (fixed but unverified —
+    /// e.g. while the four-part RubyGems fix was still rejected by the strict
+    /// comparison) must be promotable to `verified` by a later complete rescan
+    /// whose report no longer mentions it and whose installed version satisfies
+    /// the recorded fix. Before this, the absent-finding loop skipped every
+    /// status other than `open`/`in_progress`, so `resolved` was a dead end:
+    /// old findings could never heal even after the fix landed.
+    #[test]
+    fn resolved_finding_absent_from_complete_report_is_promoted_to_verified() {
+        let db = Db::open_in_memory().unwrap();
+        let pid = seed_component_with_finding(&db, "stringio", "3.1.1", "rubygems", "resolved", r#"["3.0.1.1"]"#);
+        // The resolution happened in an earlier scan: promoting it must add the
+        // verification without rewriting when and where it was resolved.
+        {
+            let c = db.lock();
+            c.execute("UPDATE findings SET resolved_at = '2026-01-01T00:00:00.000Z', resolved_in_scan = 'scan-old' WHERE id = 'f-seed'", []).unwrap();
+        }
+        let run_id = new_id();
+        let stats = reconcile_findings(&db, &pid, &run_id, &[], &["osv-scanner"]).unwrap();
+        assert_eq!(stats.verified, 1, "a complete silent report plus a satisfied recorded fix must verify a resolved finding");
+        let c = db.lock();
+        let (status, verified_at, verified_in_scan, resolved_at, resolved_in_scan): (String, Option<String>, Option<String>, Option<String>, Option<String>) = c
+            .query_row("SELECT status, verified_at, verified_in_scan, resolved_at, resolved_in_scan FROM findings WHERE id = 'f-seed'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap();
+        assert_eq!(status, "verified", "resolved must not be a dead end for verification");
+        assert!(verified_at.is_some(), "verified_at must be set on promotion");
+        assert_eq!(verified_in_scan.as_deref(), Some(run_id.as_str()), "verified_in_scan must name the verifying scan");
+        assert_eq!(resolved_at.as_deref(), Some("2026-01-01T00:00:00.000Z"), "promotion keeps the original resolution moment");
+        assert_eq!(resolved_in_scan.as_deref(), Some("scan-old"), "promotion keeps the scan that resolved the finding");
+        let events: i64 = c.query_row("SELECT COUNT(*) FROM finding_events WHERE finding_id = 'f-seed' AND action = 'verified'", [], |r| r.get(0)).unwrap();
+        assert_eq!(events, 1, "the verified end event is written exactly like the open-path one");
+    }
+
+    /// Counter-guard for the promotion: a `resolved` finding whose installed
+    /// version satisfies no recorded fix stays resolved and unverified —
+    /// absence from a report alone never fabricates verification.
+    #[test]
+    fn resolved_finding_without_satisfied_fix_stays_resolved_unverified() {
+        let db = Db::open_in_memory().unwrap();
+        let pid = seed_component_with_finding(&db, "stringio", "2.0.0", "rubygems", "resolved", "[]");
+        let stats = reconcile_findings(&db, &pid, &new_id(), &[], &["osv-scanner"]).unwrap();
+        assert_eq!(stats.verified, 0, "no recorded fix satisfied by the installed version means no verified claim");
+        let c = db.lock();
+        let (status, verified_at): (String, Option<String>) = c
+            .query_row("SELECT status, verified_at FROM findings WHERE id = 'f-seed'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(status, "resolved");
+        assert!(verified_at.is_none(), "an unproven promotion must never stamp verified_at");
+    }
+
+    /// Terminal, intentional states stay terminal: an `ignored` finding with a
+    /// satisfied fix must not be reopened, resolved or verified by a complete
+    /// silent report.
+    #[test]
+    fn ignored_finding_is_never_rewritten_by_a_complete_silent_report() {
+        let db = Db::open_in_memory().unwrap();
+        let pid = seed_component_with_finding(&db, "stringio", "3.1.1", "rubygems", "ignored", r#"["3.0.1.1"]"#);
+        let stats = reconcile_findings(&db, &pid, &new_id(), &[], &["osv-scanner"]).unwrap();
+        assert_eq!(stats.verified, 0);
+        assert_eq!(stats.resolved, 0);
+        assert_eq!(stats.carried_over, 0);
+        let c = db.lock();
+        let status: String = c.query_row("SELECT status FROM findings WHERE id = 'f-seed'", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "ignored", "an intentional state is never rewritten by absence");
+    }
+
+    /// A test double for `osv-scanner` (GitHub Issue #17). Behaviour comes from
+    /// a marker file `.fake-osv` found next to any scan-target argument: first
+    /// line = exit code, remaining lines = the report written to
+    /// `--output-file`. Without a marker it emulates the real tool on a tree
+    /// with no package sources (no output file, stderr diagnostic, documented
+    /// exit 128), so a concurrently running test that resolves the override
+    /// still sees honest behaviour instead of a canned report.
+    fn fake_osv_scanner(dir: &Path) -> String {
+        let script = dir.join("fake-osv-scanner");
+        std::fs::write(&script, "#!/bin/sh\n\
+if [ \"$1\" = \"--version\" ]; then\n  echo \"osv-scanner version: 2.8.0-testdouble\"\n  exit 0\nfi\n\
+out=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"--output-file\" ]; then out=\"$a\"; fi\n  prev=\"$a\"\ndone\n\
+marker=\"\"\nfor a in \"$@\"; do\n  if [ -f \"$a/.fake-osv\" ]; then marker=\"$a/.fake-osv\"; break; fi\n  d=$(dirname \"$a\")\n  if [ -f \"$d/.fake-osv\" ]; then marker=\"$d/.fake-osv\"; break; fi\ndone\n\
+if [ -z \"$marker\" ]; then\n  echo \"No package sources found, --help for usage information.\" >&2\n  exit 128\nfi\n\
+code=$(head -n 1 \"$marker\")\nif [ -n \"$out\" ]; then tail -n +2 \"$marker\" > \"$out\"; fi\nexit \"$code\"\n")
+            .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            perms.set_mode(0o755);
+        }
+        std::fs::set_permissions(&script, perms).unwrap();
+        script.to_string_lossy().to_string()
+    }
+
+    /// One OSV report body: pillow 10.0.1 with a fixed-in-10.0.2 advisory.
+    const FAKE_OSV_PILLOW_REPORT: &str = r#"{"results":[{"source":{"path":"/fake/requirements.txt"},"packages":[{"package":{"name":"pillow","version":"10.0.1","ecosystem":"PyPI","purl":"pkg:pypi/pillow@10.0.1"},"vulnerabilities":[{"id":"GHSA-fake-pillow","summary":"Fake pillow advisory for tests","affected":[{"package":{"name":"pillow","ecosystem":"PyPI"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"10.0.2"}]}]}]}]}]}]}"#;
+
+    /// `EPHEMORA_OSV_SCANNER_PATH` is process-global while these tests run on
+    /// parallel threads, so the override is taken under one lock and removed by
+    /// the guard even when an assertion panics: a leaked override pointing at a
+    /// deleted tempdir would make every later scan spawn a missing binary.
+    static OSV_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct OsvOverrideGuard;
+    impl Drop for OsvOverrideGuard {
+        fn drop(&mut self) { std::env::remove_var("EPHEMORA_OSV_SCANNER_PATH"); }
+    }
+
+    /// Run one full pipeline scan of an imported SBOM project (pillow 10.0.1 +
+    /// transformers 5.27.1) against the fake osv-scanner whose behaviour the
+    /// `.fake-osv` marker prescribes. Returns the run.
+    ///
+    /// `second_scan_engine` replaces the engine path for the scan under test:
+    /// `None` keeps the test double, a path that does not exist reproduces an
+    /// execution failure (the spawn error of a missing or broken install).
+    async fn scan_with_fake_osv(dir: &Path, marker_body: &str, second_scan_engine: Option<&Path>) -> ScanRun {
+        let _lock = OSV_OVERRIDE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let db_path = dir.join("t.db");
+        std::fs::write(
+            dir.join("app.cdx.json"),
+            r#"{"bomFormat":"CycloneDX","specVersion":"1.5","version":1,"components":[
+                {"type":"library","name":"pillow","version":"10.0.1","purl":"pkg:pypi/pillow@10.0.1"},
+                {"type":"library","name":"transformers","version":"5.27.1","purl":"pkg:pypi/transformers@5.27.1"}]}"#,
+        ).unwrap();
+        let db = Db::open(&db_path).unwrap();
+        db.set_setting("engines", &json!({"syft": false, "osv": true, "grype": false, "trivy": false})).unwrap();
+        let p = create_project(&db, &NewProject {
+            name: "fake-osv".into(), source_type: "sbom".into(),
+            local_path: Some(dir.join("app.cdx.json").to_string_lossy().to_string()), ..Default::default()
+        }).unwrap();
+        // Point the engine override at the test double for both scans, so the
+        // real osv-scanner (installed on dev machines) never runs here.
+        std::env::set_var("EPHEMORA_OSV_SCANNER_PATH", fake_osv_scanner(dir));
+        let _osv_override = OsvOverrideGuard;
+        // First scan with an empty, successful report: stores the components
+        // without findings so the seeded finding below can reference them.
+        std::fs::write(dir.join(".fake-osv"), "0\n{\"results\":[]}\n").unwrap();
+        let _ = run_scan(&db, &p.id, &ScanRequest { trigger: "test".into(), use_network: false }).await.unwrap();
+        // Seed the already-fixed-but-open finding (Issue #17 case): recorded fix
+        // 5.25.0 is satisfied by the installed transformers 5.27.1.
+        {
+            let c = db.lock();
+            let cid: String = c.query_row("SELECT id FROM components WHERE project_id = ?1 AND name = 'transformers'", params![p.id], |r| r.get(0)).unwrap();
+            let ts = now();
+            c.execute("INSERT INTO findings (id, project_id, component_id, vuln_id, engine, severity, status, fix_versions, first_seen, last_seen, status_changed_at) VALUES ('f-trans',?1,?2,'GHSA-fake-transformers','osv-scanner','high','open',?3,?4,?4,?4)", params![p.id, cid, r#"["5.25.0"]"#, ts]).unwrap();
+        }
+        // The scan under test: the marker now prescribes the real behaviour.
+        std::fs::write(dir.join(".fake-osv"), marker_body).unwrap();
+        if let Some(engine) = second_scan_engine {
+            std::env::set_var("EPHEMORA_OSV_SCANNER_PATH", engine.to_string_lossy().as_ref());
+        }
+        let run = run_scan(&db, &p.id, &ScanRequest { trigger: "test".into(), use_network: false }).await.unwrap();
+        run
+    }
+
+    /// Issue #17, the core case: osv-scanner exits 1 when it *reports findings*
+    /// (documented return code), while writing a well-formed JSON report. That
+    /// is a complete report, not an error — the absent transformers finding
+    /// with a satisfied recorded fix must reconcile to `verified` instead of
+    /// being carried over forever. Before the fix every non-zero exit pushed
+    /// osv-scanner into `incomplete`, so no OSV finding could ever verify.
+    #[tokio::test]
+    async fn osv_exit_one_with_findings_report_is_a_complete_reconcilable_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = scan_with_fake_osv(dir.path(), &format!("1\n{FAKE_OSV_PILLOW_REPORT}\n"), None).await;
+        assert_eq!(run.verified_now, 1, "exit 1 + findings-shaped report must reconcile like exit 0");
+        assert_eq!(run.resolved_now, 1, "verification counts as closure, exactly like the exit-0 path");
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let c = db.lock();
+        let (status, verified_in_scan): (String, Option<String>) = c
+            .query_row("SELECT status, verified_in_scan FROM findings WHERE id = 'f-trans'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(status, "verified", "the already-fixed finding must verify on an exit-1 report (Issue #17)");
+        assert!(verified_in_scan.is_some(), "the verifying scan is recorded");
+        let carried: i64 = c.query_row("SELECT COUNT(*) FROM finding_events WHERE finding_id = 'f-trans' AND action = 'carried_over'", [], |r| r.get(0)).unwrap();
+        assert_eq!(carried, 0, "a complete exit-1 report is evidence, not silence");
+        let pillow: i64 = c.query_row("SELECT COUNT(*) FROM findings WHERE vuln_id = 'GHSA-fake-pillow' AND status = 'open'", [], |r| r.get(0)).unwrap();
+        assert_eq!(pillow, 1, "the reported foreign finding is ingested and stays open");
+        let osv = run.engines.iter().find(|e| e.engine == ENGINE_OSV).expect("osv outcome recorded");
+        assert_eq!(osv.status, "ok");
+    }
+
+    /// Fail-closed guard: exit 1 with a parseable JSON document that proves
+    /// nothing — no `results` array at all, or an empty one, which contradicts
+    /// the exit code that claims findings were reported. In both cases the
+    /// finding stays open and counted as carried over.
+    #[tokio::test]
+    async fn osv_exit_one_without_results_shape_stays_fail_closed() {
+        for body in ["{\"error\":\"scanner internal problem\"}", "{\"results\":[]}"] {
+            let dir = tempfile::tempdir().unwrap();
+            let run = scan_with_fake_osv(dir.path(), &format!("1\n{body}\n"), None).await;
+            assert_eq!(run.verified_now, 0, "exit 1 with `{body}` must never verify");
+            let db = Db::open(&dir.path().join("t.db")).unwrap();
+            let c = db.lock();
+            let status: String = c.query_row("SELECT status FROM findings WHERE id = 'f-trans'", [], |r| r.get(0)).unwrap();
+            assert_eq!(status, "open", "fail closed: the finding stays open");
+            let carried: i64 = c.query_row("SELECT COUNT(*) FROM finding_events WHERE finding_id = 'f-trans' AND action = 'carried_over'", [], |r| r.get(0)).unwrap();
+            assert_eq!(carried, 1, "the carry-over is explained once");
+        }
+    }
+
+    /// Fail-closed guard for every non-result exit: `2` sits in the documented
+    /// band reserved for vulnerability result related *errors*, `127` is a
+    /// general error and `128` means no packages were found. All three stay
+    /// closed even when the output document happens to be well formed — only
+    /// exit `1` with a findings-shaped report may close anything.
+    #[tokio::test]
+    async fn osv_error_exit_codes_stay_fail_closed_even_with_wellformed_report() {
+        for code in [2, 127, 128] {
+            let dir = tempfile::tempdir().unwrap();
+            let run = scan_with_fake_osv(dir.path(), &format!("{code}\n{FAKE_OSV_PILLOW_REPORT}\n"), None).await;
+            assert_eq!(run.verified_now, 0, "exit {code} must never verify");
+            let db = Db::open(&dir.path().join("t.db")).unwrap();
+            let c = db.lock();
+            let status: String = c.query_row("SELECT status FROM findings WHERE id = 'f-trans'", [], |r| r.get(0)).unwrap();
+            assert_eq!(status, "open", "exit {code} stays fail closed");
+        }
+    }
+
+    /// Issue #17, the reporter's second coverage item: an execution failure must
+    /// keep existing findings open end to end. Here the engine path points at
+    /// nothing, so the spawn fails exactly like a missing or broken osv-scanner
+    /// install; a timeout takes the same `Err` branch in `run_cmd`, records the
+    /// outcome as `error` and is therefore absent from `ran_complete`.
+    #[tokio::test]
+    async fn osv_execution_failure_keeps_the_finding_open_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-osv-scanner");
+        let run = scan_with_fake_osv(dir.path(), &format!("1\n{FAKE_OSV_PILLOW_REPORT}\n"), Some(&missing)).await;
+        assert_eq!(run.verified_now, 0, "a scanner that never ran produces no evidence");
+        assert_eq!(run.resolved_now, 0);
+        let osv = run.engines.iter().find(|e| e.engine == ENGINE_OSV).expect("osv outcome recorded");
+        assert_eq!(osv.status, "error", "the failed engine stays visible in the engine list");
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let c = db.lock();
+        let status: String = c.query_row("SELECT status FROM findings WHERE id = 'f-trans'", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "open", "the finding survives a scanner that never ran");
+        let carried: i64 = c.query_row("SELECT COUNT(*) FROM finding_events WHERE finding_id = 'f-trans' AND action = 'carried_over'", [], |r| r.get(0)).unwrap();
+        assert_eq!(carried, 1, "the carry-over is explained once");
     }
 }
