@@ -453,7 +453,7 @@ jobs:
           set -euo pipefail
           VERSION="$(jq -r .version src-tauri/tauri.conf.json)"
           DMG_NAME="EPHEMORA-TRACE_${VERSION}_${{ matrix.asset-arch }}.dmg"
-          CLI_NAME="EPHEMORA-TRACE_CLI_${VERSION}_${{ matrix.asset-arch }}.tar.gz"
+          CLI_NAME="EPHEMORA-TRACE_CLI_${VERSION}_macos_${{ matrix.asset-arch }}.tar.gz"
           EXPECTED_LIST="$(printf '%s\n' "$DMG_NAME" "$CLI_NAME" | sort)"
           ACTUAL="$(ls -A bundle-out | sort)"
           for name in "$DMG_NAME" "$CLI_NAME"; do
