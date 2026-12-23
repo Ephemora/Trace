@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Run the debug-only native Tauri smoke scenarios on macOS.
 
-This is deliberately a separate runner from tests/e2e: it starts the real
-``ephemora-trace`` binary, not the CLI server or a browser-only Vite page.
+This starts the real ``ephemora-trace`` binary, not the CLI server or a
+browser page.
 Only temporary profiles and process groups owned by this runner are used.
 """
 from __future__ import annotations

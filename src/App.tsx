@@ -86,7 +86,7 @@ function Routes() {
   );
 }
 
-/** Shown when the browser UI reaches a token-protected API without a token. */
+/** Shown when the UI reaches a token-protected API without an injected token. */
 function AuthHint() {
   const { connected } = useStore();
   const { t } = useI18n();

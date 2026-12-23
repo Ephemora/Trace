@@ -24,7 +24,7 @@
 TRACE by Ephemora is a local-first desktop application, CLI and loopback HTTP API for understanding and remediating vulnerabilities in software you control. It combines project inventories and SBOMs with vulnerability intelligence and optional scanners, then records evidence for fixes and verification.
 
 - **For developers and security/engineering teams** that want an auditable view of their exposure on their own machines.
-- **Local by default:** project data is stored in SQLite on your machine, with local browser/desktop preferences alongside it.
+- **Local by default:** project data is stored in SQLite on your machine, with local desktop preferences alongside it.
 - **Not a hosted service:** there is no mandatory account or telemetry, and no autonomous fixer. Scans and fixes start explicitly by default; scheduled rescans run only when you enable them.
 
 ## Features
@@ -38,7 +38,7 @@ TRACE by Ephemora is a local-first desktop application, CLI and loopback HTTP AP
 | **Reports and audit** | Generate HTML, PDF, JSON and CSV reports locally. Finding events can form a SHA-256 hash chain; `GET /api/projects/{id}/audit-verify` verifies the chain. |
 | **Graph, watchlists and notifications** | Explore the dependency graph, watch keywords/products/CVEs/ecosystems, and receive tray, dock and native notifications for relevant events. |
 | **AI and MCP** | Create a local AI brief with **Copy for AI**, or explicitly send it to a configured OpenAI-compatible endpoint. A read-only MCP server can query an existing local database over stdio. |
-| **CLI and local API** | Use the `trace` CLI or the authenticated loopback HTTP API with SSE for the desktop/browser UI. |
+| **CLI and local API** | Use the `trace` CLI or the authenticated loopback HTTP API (with SSE event stream) for the desktop UI. |
 
 Detailed behavior is documented in [docs/SCANNERS.md](docs/SCANNERS.md), [docs/CLI.md](docs/CLI.md) and [docs/API.md](docs/API.md).
 
@@ -96,24 +96,20 @@ Clone the public repository or copy the source, then run from its root:
 ```bash
 npm install
 
-# Desktop app (starts Vite and the Tauri shell)
+# Desktop app (builds the frontend into dist/ and starts the Tauri shell,
+# which serves that build in its webview — no dev server, no browser)
 npm run tauri dev
 ```
 
-Alternatively, run the engine and browser UI without the desktop shell. For API authentication, set `EPHEMORA_API_TOKEN` to a known local-only development value in the API process environment:
+TRACE is desktop-only: the UI runs inside the Tauri webview, which injects its per-launch API port and token before any page script runs. To run the engine API standalone for scripting, set `EPHEMORA_API_TOKEN` to a known local-only development value and use header authentication:
 
 ```bash
-# Terminal 1 — choose a local-only development token and start the API
 export EPHEMORA_API_TOKEN='<local-only-development-secret>'
 npm run api     # engine and HTTP API on http://127.0.0.1:47820
-
-# Terminal 2 — start the Vite UI
-npm run dev     # Vite UI on http://127.0.0.1:5178
+curl -s -H "X-Ephemora-Token: $EPHEMORA_API_TOKEN" http://127.0.0.1:47820/api/status
 ```
 
-`npm run api`/`trace serve` uses this value but does not print it or a token-bearing URL. There is no automatic browser token handoff. The desktop app is separate: it injects its per-launch token into the webview initialization script. Use the desktop app for automatic injection or header-based API clients for scripted access.
-
-Legacy `?token=`/`sessionStorage`/SSE query-token handling is an open beta compatibility/security gate, not a recommended flow. Do not put tokens in logs or URLs; API clients should use `X-Ephemora-Token` (see [docs/API.md](docs/API.md)). For `./scripts/dev.sh`, export the same variable first; it starts both processes, uses the configured token for its API readiness check, and does not print a token or create a token URL.
+`npm run api`/`trace serve` uses this value but does not print it or a token-bearing URL. API clients (including the desktop webview's event stream and downloads) authenticate exclusively with the `X-Ephemora-Token` header — never with a token in a URL (see [docs/API.md](docs/API.md)).
 
 Build the CLI and check the installation:
 
@@ -168,8 +164,8 @@ Relevant environment variables include `EPHEMORA_DATA_DIR`, `EPHEMORA_DB`, `EPHE
 ## Privacy and security
 
 - **Local data:** the default database is `~/.ephemora-trace/trace.db`; the cache is `~/.ephemora-trace/cache/`. Override the base directory with `EPHEMORA_DATA_DIR`, or select a database with `EPHEMORA_DB`/`--db`.
-- **Local preferences:** theme, language, onboarding and update preferences remain in local browser/desktop storage; they are not account state.
-- **Loopback API:** the desktop API uses a `127.0.0.1` listener, injects its per-launch token into the webview and rejects non-loopback addresses through `trace serve --addr`. For `trace serve`, `EPHEMORA_API_TOKEN` can provide a known local development token; no token is printed and there is no automatic browser handoff. Legacy `?token=`/`sessionStorage`/SSE handling is an open beta compatibility/security gate, not a recommended flow; use header authentication for API clients.
+- **Local preferences:** theme, language, onboarding and update preferences remain in local desktop storage; they are not account state.
+- **Loopback API:** the desktop API uses a `127.0.0.1` listener, injects its per-launch token into the webview and rejects non-loopback addresses through `trace serve --addr`. For `trace serve`, `EPHEMORA_API_TOKEN` can provide a known local development token; no token is printed. All API access uses header authentication (`X-Ephemora-Token`); tokens are never accepted in URLs.
 - **Explicit actions:** manifests and lockfiles are parsed, not executed. Scans start explicitly by default, and lockfile edits require preview plus **Apply**/`--apply`.
 - **Network egress:** enabled sources, registries, scanner databases, AI endpoint and update host can receive package names/versions. Review [docs/SECURITY.md](docs/SECURITY.md) before enabling sources.
 - **AI is opt-in:** **Copy for AI** only copies the brief to the clipboard. **Ask AI** or `trace finding advise` sends it only after explicit action with AI enabled; a cloud provider receives the finding pack and your question.
@@ -213,13 +209,7 @@ python3 -B scripts/check_version_sync.py
 python3 -B scripts/check_product_sync.py --strict-ui
 ```
 
-Optional end-to-end tests require Playwright/Chromium and free ports `47820` and `5178`:
-
-```bash
-npm run test:e2e
-```
-
-For a combined development environment, export `EPHEMORA_API_TOKEN` to a local-only value and use `./scripts/dev.sh`; it does not print a token or create a token URL. `./scripts/build.sh [--desktop]` builds the CLI/web UI and optionally the app bundle. These are local development commands; they do not constitute a release validation.
+`./scripts/build.sh [--desktop]` builds the CLI and frontend bundle (`dist/`) and optionally the app bundle. These are local development commands; they do not constitute a release validation.
 
 The `examples/` folder contains a deliberately outdated npm project and a CycloneDX SBOM for trying imports, scans and fixes without touching a real project — see [examples/README.md](examples/README.md). Architecture and UI conventions are described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/DESIGN.md](docs/DESIGN.md). Contribution guidelines are in [CONTRIBUTING.md](CONTRIBUTING.md).
 

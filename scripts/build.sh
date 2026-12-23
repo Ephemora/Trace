@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Build the CLI (release), the web UI and — with --desktop — the Tauri app bundle.
-#   ./scripts/build.sh            CLI + web UI bundle (dist/)
+# Build the CLI (release), the frontend bundle (dist/) and — with --desktop —
+# the Tauri app bundle.
+#   ./scripts/build.sh            CLI + frontend bundle (dist/)
 #   ./scripts/build.sh --desktop  also runs `tauri build`
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -19,5 +20,5 @@ fi
 echo
 echo "Artifacts:"
 echo "  CLI      target/release/trace"
-echo "  Web UI   dist/"
+echo "  Frontend dist/"
 if [[ "${1:-}" == "--desktop" ]]; then echo "  Bundle   target/release/bundle/"; fi

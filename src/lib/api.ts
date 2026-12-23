@@ -14,11 +14,8 @@ declare global {
   }
 }
 
-const DEV_PORT = 47820;
+const DEFAULT_PORT = 47820;
 const TOKEN_HEADER = "X-Ephemora-Token";
-// Legacy browser key: consumed once and deleted, never written again.
-const TOKEN_KEY = "ephemora.apiToken";
-const PORT_KEY = "ephemora.apiPort";
 export const MAX_FILE_BYTES = 64 * 1024 * 1024;
 export const MAX_API_RESPONSE_BYTES = 16 * 1024 * 1024;
 export interface FileRequestOptions {
@@ -27,7 +24,6 @@ export interface FileRequestOptions {
   maxBytes?: number;
 }
 let memoryToken: string | null = null;
-let memoryPort: number | null = null;
 let tokenListener: (() => void) | null = null;
 /** Set when the server answered 401 without a token: the UI then shows a hint instead of empty pages. */
 let authRequired = false;
@@ -37,7 +33,7 @@ export function authRequiredHint(): boolean { return authRequired; }
  *  Cleared by any successful response. */
 let originRejectedMsg: string | null = null;
 export function originRejectedMessage(): string | null { return originRejectedMsg; }
-/** A fresh token arrived (?token=… URL or desktop shell): clear the 401 latch so polling and the SSE stream resume. */
+/** A fresh token arrived from the desktop shell injection: clear the 401 latch so polling and the event stream resume. */
 export function resetAuthRequired() { authRequired = false; }
 
 declare global {
@@ -49,35 +45,23 @@ declare global {
 /** Registered by the store so a token change (desktop shell startup) re-runs queries. */
 export function onTokenChange(cb: () => void) { tokenListener = cb; }
 
+/**
+ * Header-only auth, desktop-only: the token comes solely from the Tauri
+ * window initialization script (`window.__EPHEMORA_API_TOKEN__`), cached in
+ * memory only. No URL query parsing, no web storage — a missing injection
+ * means no token, and the 401 latch (below) surfaces that state.
+ */
 export function apiToken(): string | null {
   if (typeof window === "undefined") return memoryToken;
-  // 1) desktop shell: token injected by the Tauri window initialization script
   const injected = window.__EPHEMORA_API_TOKEN__;
-  if (typeof injected === "string" && injected) { memoryToken = injected; return injected; }
-  // 2) CLI server: `trace serve` prints a URL with ?token=… — read once, remember for the tab.
-  // Always remove the query credential, even when it equals the in-memory token.
-  try {
-    const url = new URL(window.location.href);
-    const q = url.searchParams.get("token");
-    if (q) {
-      const changed = q !== memoryToken;
-      if (changed) {
-        memoryToken = q;
-        resetAuthRequired();
-        try { sessionStorage.setItem(TOKEN_KEY, q); } catch { /* private mode */ }
-      }
-      url.searchParams.delete("token");
-      const clean = url.pathname + (url.search ? url.search : "") + url.hash;
-      try { window.history?.replaceState(null, "", clean); } catch { /* restricted history */ }
-      if (changed) tokenListener?.();
-      return q;
+  if (typeof injected === "string" && injected) {
+    if (injected !== memoryToken) {
+      memoryToken = injected;
+      resetAuthRequired();
+      tokenListener?.();
     }
-  } catch { /* invalid URL or restricted history */ }
-  if (memoryToken) return memoryToken;
-  try {
-    const stored = sessionStorage.getItem(TOKEN_KEY);
-    if (stored) { memoryToken = stored; return stored; }
-  } catch { /* no storage */ }
+    return injected;
+  }
   return null;
 }
 
@@ -99,51 +83,16 @@ function apiBaseForPort(port: number): string {
   return `http://127.0.0.1:${port}`;
 }
 
-/**
- * Browser mode: read the engine port from the URL once (?api=<port> or ?port=<port>,
- * e.g. when dev.sh runs the API with API_PORT != 47820). A valid value is persisted
- * in sessionStorage under "ephemora.apiPort" (survives reloads within the tab) and
- * the parameter is then stripped from the address bar via history.replaceState —
- * the same pattern as ?token= in apiToken(). Returns the port, or null when none
- * (valid) was given. `?api=` wins when both parameters are present.
- */
-function apiPortFromUrl(): number | null {
-  if (typeof window === "undefined") return null;
-  try {
-    const url = new URL(window.location.href);
-    const raw = url.searchParams.get("api") ?? url.searchParams.get("port");
-    url.searchParams.delete("api");
-    url.searchParams.delete("port");
-    const clean = url.pathname + (url.search ? url.search : "") + url.hash;
-    try { window.history?.replaceState(null, "", clean); } catch { /* restricted history */ }
-    if (raw === null || !/^\d+$/.test(raw)) return null;
-    const port = Number(raw);
-    if (!validApiPort(port)) return null;
-    memoryPort = port;
-    try { sessionStorage.setItem(PORT_KEY, String(port)); } catch { /* private mode */ }
-    return port;
-  } catch { /* invalid URL or storage */ }
-  return null;
-}
-
 export function apiBase(): string {
-  // The API is always constructed on the numeric loopback host. Only the port
-  // is configurable, and every source must pass the same strict port check.
+  // Desktop-only: the port comes solely from the shell injection
+  // (`window.__EPHEMORA_API_PORT__`), falling back to the default loopback
+  // port. No URL parameters and no web storage. The API is always
+  // constructed on the numeric loopback host.
   if (typeof window !== "undefined") {
     const p = window.__EPHEMORA_API_PORT__;
     if (validApiPort(p)) return apiBaseForPort(p);
   }
-  const fromUrl = apiPortFromUrl();
-  if (fromUrl !== null) return apiBaseForPort(fromUrl);
-  if (validApiPort(memoryPort)) return apiBaseForPort(memoryPort);
-  try {
-    const stored = sessionStorage.getItem(PORT_KEY);
-    if (stored !== null && /^\d+$/.test(stored)) {
-      const n = Number(stored);
-      if (validApiPort(n)) { memoryPort = n; return apiBaseForPort(n); }
-    }
-  } catch { /* no storage */ }
-  return apiBaseForPort(DEV_PORT);
+  return apiBaseForPort(DEFAULT_PORT);
 }
 
 function authHeaders(extra?: Record<string, string>): Record<string, string> | undefined {
@@ -424,7 +373,7 @@ export async function initShellBridge() {
   try {
     const mod = await import("@tauri-apps/api/core");
     invokeFn = mod.invoke as unknown as InvokeFn;
-  } catch { /* plain browser */ }
+  } catch { /* no shell bridge */ }
 }
 export async function shell<T = any>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (!invokeFn) await initShellBridge();
@@ -775,8 +724,63 @@ export async function openApiUrl(
   return { status: "browser", bytes: bytes.byteLength };
 }
 
-/** EventSource cannot send custom headers: the token travels as a query parameter. */
-export function sseUrl(): string {
-  const t = apiToken();
-  return `${apiRequestUrl("/events")}${t ? `?token=${encodeURIComponent(t)}` : ""}`;
+/**
+ * Subscribe to the engine event stream (GET /api/events) with header auth.
+ * `fetch` + `ReadableStream` is used instead of the browser's
+ * event-source API, which cannot send the `X-Ephemora-Token` header. Resolves when the stream ends or the
+ * signal aborts; rejects on HTTP errors (a 401 sets the auth-required latch,
+ * mirroring `request()`). Callers own reconnect timing: re-call after a
+ * failure unless `authRequiredHint()` is set. `onData` receives the raw
+ * `data:` payload of each event (the stream emits plain kinds such as
+ * `status`/`ping`/`feed`, or a JSON object for scan progress).
+ */
+export async function subscribeEvents(
+  signal: AbortSignal,
+  onData: (data: string) => void,
+  onOpen?: () => void,
+): Promise<void> {
+  const res = await fetch(apiRequestUrl("/events"), {
+    headers: authHeaders({ Accept: "text/event-stream" }),
+    redirect: "error",
+    signal,
+  });
+  if (!res.ok) {
+    if (res.status === 401) authRequired = true;
+    throw new ApiError(res.status, res.statusText || `Event stream failed (${res.status})`);
+  }
+  if (!res.body || typeof res.body.getReader !== "function") {
+    throw new Error("Event stream response has no readable body");
+  }
+  onOpen?.();
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const dispatch = (block: string) => {
+    const dataLines: string[] = [];
+    for (const line of block.split(/\r?\n/)) {
+      if (line.startsWith("data:")) dataLines.push(line.slice(5).replace(/^ /, ""));
+    }
+    if (dataLines.length) onData(dataLines.join("\n"));
+  };
+  try {
+    while (true) {
+      throwIfAborted(signal);
+      const { done, value } = await reader.read();
+      throwIfAborted(signal);
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      buffer += decoder.decode(value, { stream: true });
+      // Events are separated by a blank line; keep the trailing partial
+      // block buffered until the next chunk completes it.
+      let sep: RegExpExecArray | null;
+      while ((sep = /\r\n\r\n|\n\n/.exec(buffer)) !== null) {
+        dispatch(buffer.slice(0, sep.index));
+        buffer = buffer.slice(sep.index + sep[0].length);
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) dispatch(buffer);
+  } finally {
+    try { reader.releaseLock(); } catch { /* already released */ }
+  }
 }

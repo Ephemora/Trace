@@ -4,8 +4,7 @@
   "version": "0.1.2-beta",
   "identifier": "com.ephemora.trace",
   "build": {
-    "beforeDevCommand": "npm run dev",
-    "devUrl": "http://127.0.0.1:5178",
+    "beforeDevCommand": "npm run build",
     "beforeBuildCommand": "npm run build",
     "frontendDist": "../dist"
   },

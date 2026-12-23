@@ -19,7 +19,7 @@ npm run tauri dev                   # run the desktop app
 
 Useful additional checks:
 
-- **E2E (optional, needs Playwright/Chromium):** `npm run test:e2e` (or `bash tests/e2e/run.sh`) starts the API and Vite UI against a throwaway database; ports `47820` and `5178` must be free. CI installs Playwright and runs this suite, see [tests/e2e/README.md](tests/e2e/README.md) and [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+- **Desktop app:** `npm run tauri dev` builds the frontend into `dist/` and runs the Tauri shell (no browser). API/CLI behaviour is covered by `npm test`, `cargo test -p ephemora-core` and `./scripts/smoke.sh`.
 - **Version metadata:** `python3 -B scripts/check_version_sync.py` verifies versions and names across `Cargo.toml`, `package.json`, `package-lock.json`, `src-tauri/tauri.conf.json` and `Cargo.lock`; `python3 -B scripts/check_product_sync.py --strict-ui` additionally checks branding, technical identifiers, channel, active docs and UI fallbacks.
 - **Documentation links:** `python3 -B scripts/check_docs_links.py` checks local Markdown targets without network access.
 - **Formatting/lints:** `cargo fmt --check`, `cargo clippy -p ephemora-core -- -D warnings`, and `npm run build` for TypeScript.

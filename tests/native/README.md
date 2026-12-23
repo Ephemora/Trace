@@ -1,8 +1,8 @@
 # Native Tauri E2E (local macOS)
 
-This directory contains a separate native test runner for the debug Tauri
-application. It does not reuse `tests/e2e/run.sh`, which starts the CLI server
-and a browser-only Vite page.
+This directory contains a native test runner for the debug Tauri
+application. It starts the real desktop app, not the CLI server or any
+browser page.
 
 ## Run
 

@@ -6,11 +6,13 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
 import {
   api,
   apiToken,
+  authRequiredHint,
   downloadUrl,
   initShellBridge,
   openApiUrl,
   openExternal,
   requestJson,
+  subscribeEvents,
 } from "./api";
 
 const API_URL = "http://127.0.0.1:47820/api/report";
@@ -96,19 +98,47 @@ describe("API token and browser isolation", () => {
     expect(init!.headers).toEqual({ "X-Ephemora-Token": "test-token" });
   });
 
-  it("strips an already remembered query token and validates URL builders", () => {
-    window.__EPHEMORA_API_TOKEN__ = undefined;
+  it("takes the token only from the desktop injection, never from the URL", () => {
     const replaceState = vi.fn();
     Object.defineProperty(window, "location", {
       configurable: true,
-      value: { href: "http://127.0.0.1:5178/?token=test-token&x=1" },
+      value: { href: "http://127.0.0.1:47820/?token=query-secret&x=1" },
     });
     Object.defineProperty(window, "history", { configurable: true, value: { replaceState } });
-    expect(apiToken()).toBe("test-token");
-    expect(replaceState).toHaveBeenCalledWith(null, "", "/?x=1");
+    expect(apiToken()).toBe("test-token"); // injected, not the query value
+    window.__EPHEMORA_API_TOKEN__ = undefined;
+    expect(apiToken()).toBeNull(); // no query / storage fallback
+    expect(replaceState).not.toHaveBeenCalled();
     expect(api.reportUrl("full", "html")).toBe("http://127.0.0.1:47820/api/reports/full/html");
     expect(api.sbomUrl("project/id", "raw")).toBe("http://127.0.0.1:47820/api/projects/project%2Fid/sbom?format=raw");
     expect(() => api.reportUrl("..", "html")).toThrow();
+  });
+
+  it("streams events with the token header and dispatches data payloads", async () => {
+    const read = vi.fn()
+      .mockResolvedValueOnce({ done: false, value: new TextEncoder().encode("data: ping\n\ndata: status\n\n") })
+      .mockResolvedValueOnce({ done: true, value: undefined });
+    const releaseLock = vi.fn();
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => ({
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      body: { getReader: () => ({ read, releaseLock }) },
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const seen: string[] = [];
+    await subscribeEvents(new AbortController().signal, (d) => seen.push(d));
+    expect(seen).toEqual(["ping", "status"]);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe("http://127.0.0.1:47820/api/events");
+    expect(init!.headers).toEqual({ "X-Ephemora-Token": "test-token", Accept: "text/event-stream" });
+    expect(init!.redirect).toBe("error");
+  });
+
+  it("latches auth-required on a 401 event stream", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: false, status: 401, statusText: "Unauthorized" })));
+    await expect(subscribeEvents(new AbortController().signal, () => {})).rejects.toMatchObject({ status: 401 });
+    expect(authRequiredHint()).toBe(true);
   });
 
   it("rejects a declared oversized response before buffering it", async () => {

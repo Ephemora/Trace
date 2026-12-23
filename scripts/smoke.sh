@@ -114,7 +114,7 @@ check "task created" '"Smoke task"' "$TASK"
 check "tasks list" '"Smoke task"' "$(get /tasks)"
 check "notifications list" '[' "$(get '/notifications?unread=true&limit=5')"
 check "engine tick" '"ok":true' "$(post /engine/tick)"
-SSE=$(curl -sN -m 2 "$API/events?token=${TOKEN}" || true)
+SSE=$(curl -sN -m 2 -H "X-Ephemora-Token: ${TOKEN}" "$API/events" || true)
 if grep -q '^data: ping' <<<"$SSE"; then pass=$((pass+1)); echo "  ok   SSE stream emits"; else fail=$((fail+1)); echo "  FAIL SSE stream"; fi
 check "404 unknown project" '404' "$(code /projects/does-not-exist)"
 check "404 unknown finding" '404' "$(code /findings/does-not-exist)"

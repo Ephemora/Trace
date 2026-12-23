@@ -586,24 +586,6 @@ jobs:
       - name: Smoke test (API + CLI on a fresh database)
         run: ./scripts/smoke.sh
 
-      - name: Install OSV-Scanner
-        run: |
-          curl -fL https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64 -o "$RUNNER_TEMP/osv-scanner"
-          chmod +x "$RUNNER_TEMP/osv-scanner"
-          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
-          # $GITHUB_PATH only takes effect from the next step, so verify by absolute path.
-          "$RUNNER_TEMP/osv-scanner" --version
-
-      - name: Install Playwright + Chromium
-        run: |
-          npm install -D playwright@1.49.0 --no-save
-          npx playwright install --with-deps chromium
-
-      - name: End-to-end tests (API + UI, fresh database)
-        env:
-          PLAYWRIGHT_MODULE: playwright
-        run: bash tests/e2e/run.sh
-
   security-gates:
     name: Tag security audits
     runs-on: ubuntu-22.04

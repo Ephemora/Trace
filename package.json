@@ -7,13 +7,10 @@
   "author": "Michael Soppa",
   "type": "module",
   "scripts": {
-    "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview",
     "api": "cargo run -p ephemora-core -- serve --addr 127.0.0.1:47820",
     "tauri": "tauri",
-    "test": "vitest run",
-    "test:e2e": "bash tests/e2e/run.sh"
+    "test": "vitest run"
   },
   "dependencies": {
     "graphology": "^0.26.0",

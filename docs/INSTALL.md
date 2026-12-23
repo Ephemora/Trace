@@ -58,16 +58,15 @@ npm install
 npm run tauri dev
 ```
 
-This starts Vite on `http://127.0.0.1:5178`, compiles the workspace and opens the app. The Rust engine starts in-process with the tray icon. Native startup reserves a loopback listener and transfers that socket directly to the core API without a drop/rebind window; it waits for authenticated positive and negative readiness probes before creating the main window. The initialization script then injects the API port and per-launch token before any page script runs, and the engine begins the first source backfill. Closing the window keeps the engine running in the tray; **Quit** from the tray menu exits fully.
+This builds the frontend into `dist/` (no dev server), compiles the workspace and opens the app; Tauri serves the `dist/` build in the webview. The Rust engine starts in-process with the tray icon. Native startup reserves a loopback listener and transfers that socket directly to the core API without a drop/rebind window; it waits for authenticated positive and negative readiness probes before creating the main window. The initialization script then injects the API port and per-launch token before any page script runs, and the engine begins the first source backfill. Closing the window keeps the engine running in the tray; **Quit** from the tray menu exits fully.
 
-### Engine + browser UI (no desktop shell)
+### Engine API only (scripting / headless)
 
 ```bash
-npm run api      # terminal 1  → http://127.0.0.1:47820  (HTTP API + SSE + background loop)
-npm run dev      # terminal 2  → http://127.0.0.1:5178  (Vite dev UI talking to the API)
+npm run api      # http://127.0.0.1:47820  (HTTP API + SSE + background loop)
 ```
 
-Useful when developing the UI or running on a headless box. `trace serve` accepts `--addr 127.0.0.1:PORT` and `--db PATH`; `--addr` must resolve to loopback and non-loopback addresses are rejected. At startup it uses `EPHEMORA_API_TOKEN` when set or generates a per-process session token. The token is not printed to the terminal; browser-based development and test harnesses must provide the same token through `EPHEMORA_API_TOKEN`.
+`trace serve` accepts `--addr 127.0.0.1:PORT` and `--db PATH`; `--addr` must resolve to loopback and non-loopback addresses are rejected. At startup it uses `EPHEMORA_API_TOKEN` when set or generates a per-process session token. The token is not printed to the terminal; API clients must send it in the `X-Ephemora-Token` header. There is no browser UI: the only UI is the desktop app above.
 
 ### CLI only
 
@@ -155,7 +154,7 @@ Environment variables read by the engine:
 
 ## 8. Updating
 
-For a prebuilt installation, the update card uses the authenticated local `GET /api/update-check` proxy and the SQLite setting `update_manifest_url`; it does not fetch an absolute manifest URL directly from the browser or localStorage. Install the newer maintainer-provided bundle, verify its checksums and replace the app bundle; the prebuilt update/download channel is maintained separately by the maintainer. Use **Later** or **Disable automatic checks** in the update card if you do not want to update now. For a source installation, pull the source and re-run `npm install && npm run tauri build`. The database schema migrates forward automatically on writable startup (`Db::open`); existing projects and findings are kept. The read-only MCP opener does not perform that migration. Source sync state is stored per adapter so restarts resume where they stopped.
+For a prebuilt installation, the update card uses the authenticated local `GET /api/update-check` proxy and the SQLite setting `update_manifest_url`; it does not fetch an absolute manifest URL directly or from localStorage. Install the newer maintainer-provided bundle, verify its checksums and replace the app bundle; the prebuilt update/download channel is maintained separately by the maintainer. Use **Later** or **Disable automatic checks** in the update card if you do not want to update now. For a source installation, pull the source and re-run `npm install && npm run tauri build`. The database schema migrates forward automatically on writable startup (`Db::open`); existing projects and findings are kept. The read-only MCP opener does not perform that migration. Source sync state is stored per adapter so restarts resume where they stopped.
 
 ## 9. Troubleshooting
 
@@ -163,13 +162,11 @@ For a prebuilt installation, the update card uses the authenticated local `GET /
 - **Feed empty right after install**: the first NVD backfill takes a few minutes (7 days of CVEs by default). Watch **System → Activity log** or `trace status`.
 - **GitHub advisories `403`**: anonymous API quota exhausted — set `GITHUB_TOKEN` in the environment that starts the app.
 - **Scanner not found**: install it on `PATH` or set `EPHEMORA_<NAME>_PATH`; verify with `trace tools`.
-- **Port 5178 already in use**: Vite is configured with `strictPort`; stop the other dev server.
 - **Port 47820 in use** (`trace serve`): pass `--addr 127.0.0.1:<port>`; the desktop app picks a free port automatically.
 
 ## Helper scripts
 
 | Script | Purpose |
 | --- | --- |
-| `./scripts/dev.sh` | Starts `trace serve` on `127.0.0.1:47820` (or `API_PORT`) and the Vite UI on `127.0.0.1:5178`. Use `SKIP_API=1` if you already run the API, `EPHEMORA_DB=/path/db` to pick a database. |
 | `./scripts/build.sh` | `npm run build` + release build of the CLI. `--desktop` additionally runs `tauri build`. |
 | `./scripts/smoke.sh` | End-to-end check of API + CLI on a throwaway database (no network needed). `REBUILD=1` builds the CLI first. |

@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { api, authRequiredHint, EXTERNAL_URL_ERROR_EVENT, isShell, onTokenChange, resetAuthRequired, sseUrl } from "./api";
+import { api, authRequiredHint, EXTERNAL_URL_ERROR_EVENT, isShell, onTokenChange, resetAuthRequired, subscribeEvents } from "./api";
 import { translate } from "./i18n";
 import type { Bootstrap, Exposure, Status, ToolCapability } from "./types";
 
@@ -123,7 +123,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return () => mq.removeEventListener("change", on);
   }, [theme]);
 
-  // a fresh token arrived (desktop shell startup / ?token= URL): clear the 401 latch,
+  // a fresh token arrived from the desktop shell injection: clear the 401 latch,
   // restart boot queries and let effects below re-subscribe with the new token
   useEffect(() => {
     onTokenChange(() => {
@@ -181,39 +181,36 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [session]);
 
   // engine event stream (SSE) — refresh bootstrap and bump pages on data changes.
-  // No reconnect while the stream 401s (token missing): EventSource retries on its
-  // own and would hammer the engine forever; onTokenChange re-runs this effect.
+  // fetch-based stream (header auth, see subscribeEvents): no reconnect while
+  // it 401s (token missing), which would hammer the engine; onTokenChange
+  // re-runs this effect when a fresh token arrives.
   useEffect(() => {
-    let es: EventSource | null = null;
+    const controller = new AbortController();
     let closed = false;
     let timer: number | undefined;
     const connect = () => {
       if (closed || authRequiredHint()) return;
-      try {
-        es = new EventSource(sseUrl());
-        es.onopen = () => { sseAlive.current = true; };
-        es.onmessage = (ev) => {
-          sseAlive.current = true;
-          let kind = ev.data;
-          try { kind = JSON.parse(ev.data).kind ?? ev.data; } catch { /* plain */ }
-          if (kind === "status") refreshStatus();
-          else if (kind === "ping") { /* keep-alive */ }
-          else {
-            refreshBoot();
-            refreshExposure();
-            bump();
-          }
-        };
-        es.onerror = () => {
-          es?.close();
-          es = null;
-          sseAlive.current = false; // poll takes over again until the stream is back
-          if (!closed && !authRequiredHint()) timer = window.setTimeout(connect, 3000);
-        };
-      } catch { /* no SSE in this env */ }
+      subscribeEvents(controller.signal, (data) => {
+        sseAlive.current = true;
+        let kind = data;
+        try { kind = JSON.parse(data).kind ?? data; } catch { /* plain */ }
+        if (kind === "status") refreshStatus();
+        else if (kind === "ping") { /* keep-alive */ }
+        else {
+          refreshBoot();
+          refreshExposure();
+          bump();
+        }
+      }, () => { sseAlive.current = true; }).catch(() => {
+        // Aborted (unmount) or stream failed: the poll takes over again;
+        // reconnect after 3s unless the engine rejected the token.
+        if (closed || controller.signal.aborted || authRequiredHint()) return;
+        sseAlive.current = false;
+        timer = window.setTimeout(connect, 3000);
+      });
     };
     connect();
-    return () => { closed = true; sseAlive.current = false; es?.close(); if (timer) clearTimeout(timer); };
+    return () => { closed = true; sseAlive.current = false; controller.abort(); if (timer) clearTimeout(timer); };
   }, [refreshBoot, refreshExposure, refreshStatus, bump, session]);
 
   // desktop shell events

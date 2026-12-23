@@ -45,11 +45,11 @@ impl AppState {
 }
 
 /// Origins allowed to make cross-origin calls to the API: the Tauri webview
-/// (`tauri://localhost`, `http://tauri.localhost`), the Vite dev server and
-/// the server itself (relative paths / `curl`). Single source of truth for
-/// both the allowlist and the 403 explanation (F8).
+/// (`tauri://localhost`, `http://tauri.localhost`) and the server itself
+/// (`127.0.0.1:47820`, relative paths / `curl`). Desktop-only: there is no
+/// separate dev-server origin. Single source of truth for both the
+/// allowlist and the 403 explanation (F8).
 pub const ALLOWED_ORIGINS: &[&str] = &[
-    "http://127.0.0.1:5178", "http://localhost:5178",
     "http://127.0.0.1:47820", "http://localhost:47820",
     "tauri://localhost", "http://tauri.localhost", "https://tauri.localhost",
 ];
@@ -113,30 +113,16 @@ fn is_secret_setting(key: &str) -> bool {
 /// The masked-placeholder prefix produced by `advisor::mask_secret`.
 const SECRET_MASK_PREFIX: &str = "••••";
 
-fn query_token_value(query: Option<&str>) -> Option<&str> {
-    query.and_then(|q| q.split('&').filter_map(|kv| kv.split_once('=')).find(|(k, _)| *k == "token").map(|(_, v)| v))
-}
-
-/// Query credentials are only usable for the two browser workflows that
-/// cannot set a custom header: SSE and GET downloads. Mutations always require
-/// the header, regardless of a valid-looking query token.
-fn query_token_route_allowed(method: &Method, path: &str) -> bool {
-    if method != Method::GET { return false; }
-    let route = path.strip_prefix("/api").unwrap_or(path);
-    route == "/events"
-        || route.starts_with("/reports/")
-        || (route.starts_with("/projects/") && route.ends_with("/sbom"))
-}
-
-fn token_ok(st: &AppState, headers: &HeaderMap, query: Option<&str>, allow_query: bool, allow_missing: bool) -> bool {
+/// Header-only auth: the token must arrive in `X-Ephemora-Token`. Query
+/// credentials (`?token=…`) are never accepted, on any route.
+fn token_ok(st: &AppState, headers: &HeaderMap, allow_missing: bool) -> bool {
     let Some(configured) = st.token.as_deref() else { return allow_missing; };
     // An explicitly configured but empty token is never a disabled check.
     if configured.trim().is_empty() { return false; }
     let token = headers
         .get(TOKEN_HEADER)
         .and_then(|v| v.to_str().ok())
-        .filter(|v| !v.is_empty())
-        .or_else(|| if allow_query { query_token_value(query) } else { None });
+        .filter(|v| !v.is_empty());
     let Some(got) = token else { return false };
     if got.is_empty() { return false; }
     expected_tokens(st).iter().any(|t| ct_eq(t, got))
@@ -195,7 +181,7 @@ fn origin_ok_with_policy(headers: &HeaderMap, allow_legacy_non_browser: bool) ->
     site.eq_ignore_ascii_case("none")
 }
 
-fn origin_ok(headers: &HeaderMap, _query: Option<&str>) -> bool {
+fn origin_ok(headers: &HeaderMap) -> bool {
     origin_ok_with_policy(headers, false)
 }
 
@@ -206,25 +192,22 @@ async fn gate(State(gate): State<GateState>, req: Request, next: Next) -> Respon
         return next.run(req).await;
     }
     let GateState { app: st, policy } = gate;
-    let method = req.method().clone();
-    let path = req.uri().path().to_string();
-    let allow_query_token = query_token_route_allowed(&method, &path);
     let (parts, body) = req.into_parts();
     let origin_allowed = if policy.allow_legacy_non_browser {
         origin_ok_with_policy(&parts.headers, true)
     } else {
-        origin_ok(&parts.headers, parts.uri.query())
+        origin_ok(&parts.headers)
     };
     if !origin_allowed {
         // F8 (Diana#11/Lena#3): the 403 body explains itself and names the
         // allowed UI origins, so the UI can build a real message from it.
         // The gate logic itself is unchanged — only the body got clearer.
         return ApiError(StatusCode::FORBIDDEN, format!(
-            "cross-origin request rejected — allowed UI origins: 127.0.0.1:5178, 127.0.0.1:47820, desktop app (allowlist: {})",
+            "cross-origin request rejected — allowed UI origins: 127.0.0.1:47820, desktop app (allowlist: {})",
             ALLOWED_ORIGINS.join(", ")
         )).into_response();
     }
-    if !token_ok(&st, &parts.headers, parts.uri.query(), allow_query_token, policy.allow_missing_token) {
+    if !token_ok(&st, &parts.headers, policy.allow_missing_token) {
         return ApiError(StatusCode::UNAUTHORIZED, "Missing or invalid API token. Use the desktop app or configure a non-empty token for `trace serve`.".into()).into_response();
     }
     next.run(Request::from_parts(parts, body)).await
@@ -479,7 +462,8 @@ mod tests {
 
     #[test]
     fn origin_allowlist() {
-        assert!(origin_allowed("http://127.0.0.1:5178"));
+        assert!(origin_allowed("http://127.0.0.1:47820"));
+        assert!(!origin_allowed("http://127.0.0.1:5178")); // no dev-server origin
         assert!(origin_allowed("tauri://localhost"));
         assert!(origin_allowed("http://tauri.localhost"));
         assert!(!origin_allowed("https://evil.example"));
@@ -544,10 +528,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accepts_query_token_for_sse() {
+    async fn accepts_header_token_for_sse() {
+        let app = test_router(test_state(Some("secret-token")));
+        let res = app.oneshot(HttpRequest::builder().uri("/api/events").header(TOKEN_HEADER, "secret-token").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn query_token_is_not_accepted_for_sse() {
         let app = test_router(test_state(Some("secret-token")));
         let res = app.oneshot(HttpRequest::builder().uri("/api/events?token=secret-token").body(Body::empty()).unwrap()).await.unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -740,15 +731,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn allows_dev_origin_with_token() {
+    async fn allows_loopback_origin_with_token() {
         let app = test_router(test_state(Some("secret-token")));
         let res = app.oneshot(
             HttpRequest::builder().uri("/api/status").header(TOKEN_HEADER, "secret-token")
-                .header("sec-fetch-site", "same-origin").header(header::ORIGIN, "http://127.0.0.1:5178")
+                .header("sec-fetch-site", "same-origin").header(header::ORIGIN, "http://127.0.0.1:47820")
                 .body(Body::empty()).unwrap(),
         ).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(), "http://127.0.0.1:5178");
+        assert_eq!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(), "http://127.0.0.1:47820");
     }
 
     #[tokio::test]
@@ -781,66 +772,66 @@ mod tests {
         h
     }
 
-    /// (a) UI port 5178 → API port 47820: same host, different port → "same-site";
-    /// the Origin is on the allowlist, so the request must pass.
+    /// (a) loopback API origin 47820 → "same-site" with an allowlisted
+    /// Origin, so the request must pass.
     #[test]
     fn origin_ok_same_site_allowed_origin() {
-        let h = headers_with(&[("sec-fetch-site", "same-site"), ("origin", "http://127.0.0.1:5178")]);
-        assert!(origin_ok(&h, None));
+        let h = headers_with(&[("sec-fetch-site", "same-site"), ("origin", "http://127.0.0.1:47820")]);
+        assert!(origin_ok(&h));
     }
 
     /// (b) same-site browser request from an unknown origin stays rejected.
     #[test]
     fn origin_ok_same_site_unknown_origin() {
         let h = headers_with(&[("sec-fetch-site", "same-site"), ("origin", "http://evil.example")]);
-        assert!(!origin_ok(&h, None));
+        assert!(!origin_ok(&h));
     }
 
     /// (c) Tauri webview: cross-site fetch, allowlisted origin → accepted.
     #[test]
     fn origin_ok_cross_site_tauri_origin() {
         let h = headers_with(&[("sec-fetch-site", "cross-site"), ("origin", "tauri://localhost")]);
-        assert!(origin_ok(&h, None));
+        assert!(origin_ok(&h));
     }
 
     /// (d) browser metadata without Origin cannot be attributed.
     #[test]
     fn origin_ok_same_origin_without_origin_rejected() {
         let h = headers_with(&[("sec-fetch-site", "same-origin")]);
-        assert!(!origin_ok(&h, None));
+        assert!(!origin_ok(&h));
     }
 
     /// (e) empty metadata is not an implicit non-browser allow rule.
     #[test]
     fn origin_ok_no_headers_rejected_without_non_browser_signal() {
         let h = headers_with(&[]);
-        assert!(!origin_ok(&h, None));
+        assert!(!origin_ok(&h));
     }
 
     #[test]
     fn origin_ok_explicit_non_browser_and_conflicting_metadata() {
         let non_browser = headers_with(&[("sec-fetch-site", "none")]);
-        assert!(origin_ok(&non_browser, None));
+        assert!(origin_ok(&non_browser));
         let curl = headers_with(&[("user-agent", "curl/8.0")]);
-        assert!(origin_ok(&curl, None));
+        assert!(origin_ok(&curl));
         let startup_probe = headers_with(&[("user-agent", "trace/startup-probe")]);
-        assert!(origin_ok(&startup_probe, None));
+        assert!(origin_ok(&startup_probe));
         let generic = headers_with(&[("user-agent", "Mozilla/5.0")]);
-        assert!(!origin_ok(&generic, None));
+        assert!(!origin_ok(&generic));
 
         let conflict = headers_with(&[("sec-fetch-site", "none"), ("origin", "tauri://localhost")]);
-        assert!(!origin_ok(&conflict, None));
+        assert!(!origin_ok(&conflict));
         let unknown = headers_with(&[("sec-fetch-site", "garbage"), ("origin", "tauri://localhost")]);
-        assert!(!origin_ok(&unknown, None));
+        assert!(!origin_ok(&unknown));
         let evil = headers_with(&[("sec-fetch-site", "same-origin"), ("origin", "https://evil.example")]);
-        assert!(!origin_ok(&evil, None));
+        assert!(!origin_ok(&evil));
     }
 
     /// Browser request without an Origin header cannot be attributed → rejected.
     #[test]
     fn origin_ok_same_site_without_origin_rejected() {
         let h = headers_with(&[("sec-fetch-site", "same-site")]);
-        assert!(!origin_ok(&h, None));
+        assert!(!origin_ok(&h));
     }
 
     // ---------------- AI pack & advisor routes ----------------
@@ -1773,12 +1764,12 @@ mod tests {
         let body = body_json(res).await;
         let msg = body["error"].as_str().unwrap_or_default();
         assert!(msg.contains("cross-origin request rejected"), "got: {msg}");
-        assert!(msg.contains("allowed UI origins: 127.0.0.1:5178, 127.0.0.1:47820, desktop app"), "got: {msg}");
+        assert!(msg.contains("allowed UI origins: 127.0.0.1:47820, desktop app"), "got: {msg}");
         // guard: the gate logic is untouched — an allowlisted origin passes
         let app = test_router(test_state(Some("secret-token")));
         let res = app.oneshot(
             HttpRequest::builder().uri("/api/status").header(TOKEN_HEADER, "secret-token")
-                .header("sec-fetch-site", "same-origin").header(header::ORIGIN, "http://127.0.0.1:5178")
+                .header("sec-fetch-site", "same-origin").header(header::ORIGIN, "http://127.0.0.1:47820")
                 .body(Body::empty()).unwrap(),
         ).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
