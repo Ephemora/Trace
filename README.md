@@ -11,7 +11,7 @@
 
 **Public beta · `0.1.1-beta.1`**
 
-[License: FSL-1.1-ALv2](LICENSE.md) · [Installation](docs/INSTALL.md) · [Security](docs/SECURITY.md)
+[License: FSL-1.1-ALv2](LICENSE.md) · [Installation](docs/INSTALL.md) · [Security](docs/SECURITY.md) · [Product Hunt](https://www.producthunt.com/posts/trace-by-ephemora)
 
 > **Beta status:** TRACE by Ephemora is currently a **public beta**. The source repository is public and the current source version is `0.1.1-beta.1`. This is not a stable release. The `v0.1.1-beta.1` prerelease is the beta download channel; prebuilt bundles are distributed separately from source builds. See [docs/INSTALL.md](docs/INSTALL.md) for download, source and bundle instructions.
 
