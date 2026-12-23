@@ -310,8 +310,9 @@ pub fn log_event(c: &Connection, finding_id: &str, action: &str, detail: &str, a
     let id = c.last_insert_rowid();
     // P1.7 tamper-evidence: link the row into its finding's hash chain. The
     // previous hash is the last *chained* event of this finding (`""` marks
-    // the chain genesis); rows written without a hash — the legacy prefix and
-    // engine events from scan.rs — stay outside the chain as pass-throughs.
+    // the chain genesis); rows written without a hash — the legacy prefix
+    // written before P1.7 — stay outside the chain as pass-throughs. Since
+    // D1 the engine events from scan.rs go through here too and are chained.
     let prev_hash: String = c
         .query_row(
             "SELECT hash FROM finding_events WHERE finding_id = ?1 AND hash IS NOT NULL ORDER BY id DESC LIMIT 1",
@@ -355,8 +356,8 @@ pub struct ChainVerification {
     pub broken_at: Option<i64>,
     /// Every event row in scope, chained or not (`checked + unchained == total_events`).
     pub total_events: u64,
-    /// Rows without a hash — the legacy prefix and engine events written
-    /// directly by scan.rs. They pass unchecked by design.
+    /// Rows without a hash — the legacy prefix written before P1.7. They pass
+    /// unchecked by design.
     pub unchained: u64,
 }
 
@@ -367,9 +368,10 @@ pub struct ChainVerification {
 /// same finding (`""` for the first one — the chain genesis) and a `hash`
 /// that matches [`event_hash`] over its own fields.
 ///
-/// Rows with a NULL `hash` — the legacy prefix written before P1.7 and engine
-/// events written directly by scan.rs — are outside the chain: they pass
-/// unchecked and the chain continues across them with the last known hash.
+/// Rows with a NULL `hash` — the legacy prefix written before P1.7 — are
+/// outside the chain: they pass unchecked and the chain continues across
+/// them with the last known hash. Since D1 every engine event written by
+/// scan.rs goes through `log_event` and is chained.
 /// The legacy segment start is therefore valid by definition. Deleting a
 /// chained middle row breaks the next row's link and is detected; deleting
 /// trailing rows or whole unchained rows is not — a hash chain cannot prove

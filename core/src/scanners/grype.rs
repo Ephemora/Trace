@@ -82,7 +82,9 @@ pub async fn run_on_sbom(sbom_path: &str, auto_update: bool, timeout_secs: u64) 
     ];
     let envs = if auto_update { vec![] } else { vec![("GRYPE_DB_AUTO_UPDATE".to_string(), "false".to_string())] };
     let res = run_cmd(ENGINE_GRYPE, &args, timeout_secs, &envs).await?;
-    if !res.success && !out.exists() {
+    // D3: any non-zero exit is incomplete — a report left behind by a failed
+    // run is not evidence the scan completed.
+    if !res.success {
         return Err(anyhow!("grype exited with {:?}: {}", res.code, res.stderr.trim()));
     }
     let text = std::fs::read_to_string(&out).unwrap_or_default();
@@ -212,6 +214,7 @@ pub fn osv_to_raw(v: &Value, pkg: &Value) -> Option<RawFinding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn db_check_parser_detects_required_download() {
@@ -264,5 +267,60 @@ mod tests {
         assert!(entries.iter().any(|(key, value)| key == "install_path" && value == "/opt/demo"));
         assert!(entries.iter().all(|(key, _)| crate::scanners::metadata::logical_field_for_key(key) != Some("affected_range")), "advisory constraints must not be component metadata");
         assert!(matches[0].raw.matched_rule.as_deref().unwrap_or_default().contains("affected by < 2.0"));
+    }
+
+    // --- D3: any non-zero exit is incomplete, whatever the output file holds -
+
+    /// A test double for `grype`: behaviour comes from a `.fake-grype` marker
+    /// next to the script (first line = exit code, rest = body written to the
+    /// `--file` target). Without a marker it answers a valid empty report.
+    #[cfg(unix)]
+    fn fake_grype(dir: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("fake-grype");
+        std::fs::write(&script, "#!/bin/sh\n\
+if [ \"$1\" = \"version\" ]; then echo \"Grype 0.0.0-testdouble\"; exit 0; fi\n\
+out=\"\"; prev=\"\"\nfor a in \"$@\"; do if [ \"$prev\" = \"--file\" ]; then out=\"$a\"; fi; prev=\"$a\"; done\n\
+marker=\"$(dirname \"$0\")/.fake-grype\"\n\
+if [ -f \"$marker\" ]; then code=$(head -n 1 \"$marker\"); if [ -n \"$out\" ]; then tail -n +2 \"$marker\" > \"$out\"; fi; exit \"$code\"; fi\n\
+printf '{\"matches\":[]}' > \"$out\"; exit 0\n").unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        script.to_string_lossy().to_string()
+    }
+
+    static GRYPE_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct GrypeOverrideGuard;
+    impl Drop for GrypeOverrideGuard { fn drop(&mut self) { std::env::remove_var("EPHEMORA_GRYPE_PATH"); } }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grype_nonzero_exit_is_incomplete_regardless_of_output_file() {
+        let _lock = GRYPE_OVERRIDE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // exit 0 + valid report: complete.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            std::env::set_var("EPHEMORA_GRYPE_PATH", fake_grype(dir.path()));
+            let _guard = GrypeOverrideGuard;
+            assert_eq!(run_on_sbom("sbom.cdx.json", false, 30).await.unwrap().len(), 0, "exit 0 + valid report is complete");
+        }
+        // exit 0 + unparsable output: incomplete.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            std::env::set_var("EPHEMORA_GRYPE_PATH", fake_grype(dir.path()));
+            let _guard = GrypeOverrideGuard;
+            std::fs::write(dir.path().join(".fake-grype"), "0\nnot json").unwrap();
+            assert!(run_on_sbom("sbom.cdx.json", false, 30).await.is_err(), "exit 0 + unparsable output is incomplete");
+        }
+        // Non-zero exits with a perfectly valid output file: still incomplete.
+        // Before D3 the `!res.success && !out.exists()` gate accepted them.
+        for code in [1, 2, 100] {
+            let dir = tempfile::tempdir().unwrap();
+            std::env::set_var("EPHEMORA_GRYPE_PATH", fake_grype(dir.path()));
+            let _guard = GrypeOverrideGuard;
+            std::fs::write(dir.path().join(".fake-grype"), format!("{code}\n{{\"matches\":[]}}")).unwrap();
+            assert!(run_on_sbom("sbom.cdx.json", false, 30).await.is_err(), "exit {code} with a valid output file is incomplete");
+        }
     }
 }

@@ -1168,9 +1168,28 @@ fn condense_stderr(stderr: &str) -> String {
 /// Exit `1` next to an empty or result-less document contradicts itself and
 /// proves nothing. Everything else fails closed, so engine silence cannot close
 /// findings. A signal-killed process reports `code: None` and also fails closed.
+///
+/// D3: a non-empty `results` array whose entries carry no `packages` at all
+/// (`results:[{}]`) proves nothing either — the scan examined no package, so
+/// its silence is not evidence. The same package-less shape on an exit-0
+/// report is incomplete as well (see [`osv_report_carries_no_packages`]); a
+/// clean exit-0 scan still reports `results: []` or entries with packages.
 fn osv_nonzero_exit_is_complete_report(code: Option<i32>, report: &Value) -> bool {
     if code != Some(1) { return false; }
-    report.get("results").and_then(|r| r.as_array()).is_some_and(|a| !a.is_empty())
+    report.get("results").and_then(|r| r.as_array()).is_some_and(|a| !a.is_empty()) && !osv_report_carries_no_packages(report)
+}
+
+/// D3: a non-empty `results` array in which *no* entry carries a non-empty
+/// `packages` array (`results:[{}]`, or `packages: []` everywhere) means the
+/// report examined no package. A missing or empty `results` array is not
+/// this case — that is a clean "nothing matched" report.
+fn osv_report_carries_no_packages(report: &Value) -> bool {
+    match report.get("results").and_then(|r| r.as_array()) {
+        Some(results) if !results.is_empty() => results.iter().all(|r| {
+            r.get("packages").and_then(|p| p.as_array()).map(|p| p.is_empty()).unwrap_or(true)
+        }),
+        _ => false,
+    }
 }
 
 async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRequest, owner_id: &str, owner_pid: u32) -> Result<ScanRun, (ScanRun, anyhow::Error)> {
@@ -1225,12 +1244,20 @@ async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRe
                             // findings*. With a findings-shaped report that is a
                             // complete result, not an error; every other non-zero
                             // exit (including the documented error band above 1)
-                            // stays fail closed and may not close findings.
-                            let complete = res.success || osv_nonzero_exit_is_complete_report(res.code, &v);
+                            // stays fail closed and may not close findings. D3:
+                            // an exit-0 report that is package-less
+                            // (`results:[{}]`) is incomplete too.
+                            let complete = (res.success && !osv_report_carries_no_packages(&v)) || osv_nonzero_exit_is_complete_report(res.code, &v);
                             if !complete { incomplete.push(ENGINE_OSV.to_string()); }
                             run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: "ok".into(), version: scanners::tool_version(ENGINE_OSV), detail: format!("{n} package vulnerabilities matched (source scan, {})", if complete {"complete"} else {"partial"}), findings: n, duration_ms: t0.elapsed().as_millis() as i64 });
                         }
-                        Err(_) => run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: if res.success { "ok".into() } else { "error".into() }, version: scanners::tool_version(ENGINE_OSV), detail: if res.stderr.trim().is_empty() { "No OSV output (no supported lockfiles found)".into() } else { format!("OSV-Scanner: {}", condense_stderr(&res.stderr)) }, findings: 0, duration_ms: t0.elapsed().as_millis() as i64 }),
+                        Err(_) => {
+                            // D3: unparsable output is no complete report,
+                            // whatever the exit code — never let it close
+                            // findings through the ran_complete gate.
+                            incomplete.push(ENGINE_OSV.to_string());
+                            run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: "error".into(), version: scanners::tool_version(ENGINE_OSV), detail: if res.stderr.trim().is_empty() { "No OSV output (no supported lockfiles found)".into() } else { format!("OSV-Scanner: {}", condense_stderr(&res.stderr)) }, findings: 0, duration_ms: t0.elapsed().as_millis() as i64 });
+                        }
                     }
                 }
                 Err(e) => run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: "error".into(), version: scanners::tool_version(ENGINE_OSV), detail: format!("{e:#}"), findings: 0, duration_ms: t0.elapsed().as_millis() as i64 }),
@@ -1249,15 +1276,20 @@ async fn run_scan_inner(db: &Db, project: &Project, run_id: String, req: &ScanRe
                             // Issue #17, SBOM branch: same exit semantics as the
                             // source-scan branch above — exit 1 with a findings-
                             // shaped report is complete, everything else fails
-                            // closed and may not close findings.
-                            let complete = res.success || osv_nonzero_exit_is_complete_report(res.code, &v);
+                            // closed and may not close findings. D3: same
+                            // package-less exit-0 rule as the source branch.
+                            let complete = (res.success && !osv_report_carries_no_packages(&v)) || osv_nonzero_exit_is_complete_report(res.code, &v);
                             if !complete { incomplete.push(ENGINE_OSV.to_string()); }
                             run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: "ok".into(), version: scanners::tool_version(ENGINE_OSV), detail: format!("{n} package vulnerabilities matched (SBOM scan{})", if complete {""} else {", partial"}), findings: n, duration_ms: t0.elapsed().as_millis() as i64 });
                         }
                         // Bug B1: a failed engine run (osv-scanner exits non-zero,
                         // e.g. on a tree with no package sources) must never
-                        // disappear silently from the engine list.
-                        Err(_) => run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: "error".into(), version: scanners::tool_version(ENGINE_OSV), detail: if res.stderr.trim().is_empty() { "No OSV output".into() } else { format!("OSV-Scanner: {}", condense_stderr(&res.stderr)) }, findings: 0, duration_ms: t0.elapsed().as_millis() as i64 }),
+                        // disappear silently from the engine list. D3: unparsable
+                        // output is incomplete even on exit 0.
+                        Err(_) => {
+                            incomplete.push(ENGINE_OSV.to_string());
+                            run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: "error".into(), version: scanners::tool_version(ENGINE_OSV), detail: if res.stderr.trim().is_empty() { "No OSV output".into() } else { format!("OSV-Scanner: {}", condense_stderr(&res.stderr)) }, findings: 0, duration_ms: t0.elapsed().as_millis() as i64 });
+                        }
                     }
                 }
                 Err(e) => run.engines.push(EngineOutcome { engine: ENGINE_OSV.into(), status: "error".into(), version: scanners::tool_version(ENGINE_OSV), detail: format!("{e:#}"), findings: 0, duration_ms: t0.elapsed().as_millis() as i64 }),
@@ -1811,8 +1843,9 @@ fn strict_satisfied_fixes(ecosystem: &str, installed: Option<&str>, fixes: &[Str
 /// Apply scan results to the findings table:
 /// - new findings become `open`;
 /// - existing open/in-progress findings are kept;
-/// - existing `resolved` findings that are still reported are always reopened —
-///   presence and `fix_state == "fixed"` are not verification evidence;
+/// - existing `resolved` **and** `verified` findings that are still reported
+///   are always reopened — presence and `fix_state == "fixed"` are not
+///   verification evidence;
 /// - findings absent from this scan are closed **only when the engine that
 ///   reported them ran to completion in this scan** (`ran_complete`). Closed
 ///   means `resolved`, or `verified` when the installed version strictly
@@ -1886,8 +1919,10 @@ pub fn reconcile_findings(db: &Db, project_id: &str, run_id: &str, correlated: &
                         params![id, project_id, cor.component_id, raw.vuln_id, raw.primary_cve(), raw.engine, sev, score, epss, kev as i64, fix_json, fix_state, raw.matched_rule, to_json(&finding_aliases(raw)), ts],
                     )?;
                     // Diana#10: the UI titles this action "Detected by scan" — the detail must
-                    // not repeat "Detected", only name scanner + severity.
-                    tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'detected', ?2, 'engine', ?3)", params![id, format!("{} · severity {}", raw.engine, sev), ts])?;
+                    // not repeat "Detected", only name scanner + severity. D1: chained
+                    // through log_event like every other engine event; no audit
+                    // snapshot, matching the pre-D1 detected behaviour.
+                    crate::findings::log_event(tx, &id, "detected", &format!("{} · severity {}", raw.engine, sev), "engine")?;
                     new_finding_ids.push(id.clone());
                     stats.new += 1;
                     if kev || sev == "critical" || sev == "high" {
@@ -1925,7 +1960,18 @@ pub fn reconcile_findings(db: &Db, project_id: &str, run_id: &str, correlated: &
                         // `verified`; the existing resolved row is reopened.
                         tx.execute("UPDATE findings SET status = 'open', resolved_at = NULL, verified_at = NULL, resolved_in_scan = NULL, verified_in_scan = NULL, status_changed_at = ?2, last_seen = ?2, severity = ?3, score = COALESCE(?4, score) WHERE id = ?1", params![fid, ts, sev, score])?;
                         let detail = format!("Still present in scan by {}; a previously resolved finding was reopened because presence alone does not verify a fix", raw.engine);
-                        tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'reopened', ?2, 'engine', ?3)", params![fid, detail.clone(), ts])?;
+                        crate::findings::log_event(tx, fid, "reopened", &detail, "engine")?;
+                        crate::findings::audit_for_finding(tx, fid, "reopened", "engine", Some(&detail))?;
+                        stats.reopened += 1;
+                    } else if status == "verified" {
+                        // D2: a verified finding that is reported again was
+                        // not fixed after all — presence is evidence against
+                        // the verification, exactly like a still-reported
+                        // `resolved` finding. Reopen it; the next complete
+                        // silent report must re-earn `verified`.
+                        tx.execute("UPDATE findings SET status = 'open', resolved_at = NULL, verified_at = NULL, resolved_in_scan = NULL, verified_in_scan = NULL, status_changed_at = ?2, last_seen = ?2, severity = ?3, score = COALESCE(?4, score) WHERE id = ?1", params![fid, ts, sev, score])?;
+                        let detail = format!("Still present in scan by {}; a previously verified finding was reopened because presence alone does not verify a fix", raw.engine);
+                        crate::findings::log_event(tx, fid, "reopened", &detail, "engine")?;
                         crate::findings::audit_for_finding(tx, fid, "reopened", "engine", Some(&detail))?;
                         stats.reopened += 1;
                     } else if status != "ignored" {
@@ -1971,7 +2017,7 @@ pub fn reconcile_findings(db: &Db, project_id: &str, run_id: &str, correlated: &
                 let already: i64 = tx.query_row("SELECT COUNT(*) FROM finding_events WHERE finding_id = ?1 AND action = 'carried_over'", params![fid], |r| r.get(0))?;
                 if already == 0 {
                     let detail = format!("Kept open by scan {run_id}: {eng} did not run to completion in this scan. A finding is closed only when the engine that reported it ran and stayed silent — an engine that errored, was skipped, is disabled or is not installed proves nothing");
-                    tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'carried_over', ?2, 'engine', ?3)", params![fid, detail.clone(), ts])?;
+                    crate::findings::log_event(tx, fid, "carried_over", &detail, "engine")?;
                     crate::findings::audit_for_finding(tx, fid, "carried_over", "engine", Some(&detail))?;
                 }
                 stats.carried_over += 1;
@@ -1995,7 +2041,7 @@ pub fn reconcile_findings(db: &Db, project_id: &str, run_id: &str, correlated: &
                 // the scan-diff fallback read these columns. For an `open`
                 // finding both are NULL, so this is unchanged from before.
                 tx.execute("UPDATE findings SET status = 'verified', resolved_at = COALESCE(resolved_at, ?2), verified_at = ?2, resolved_in_scan = COALESCE(resolved_in_scan, ?3), verified_in_scan = ?3, status_changed_at = ?2 WHERE id = ?1", params![fid, ts, run_id])?;
-                tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'verified', ?2, 'engine', ?3)", params![fid, detail.clone(), ts])?;
+                crate::findings::log_event(tx, fid, "verified", &detail, "engine")?;
                 crate::findings::audit_for_finding(tx, fid, "verified", "engine", Some(&detail))?;
                 // Evidence is captured separately (capture_after) from the recorded "before" state.
                 stats.verified += 1;
@@ -2012,7 +2058,7 @@ pub fn reconcile_findings(db: &Db, project_id: &str, run_id: &str, correlated: &
                 let detail = format!("No longer reported by {eng} after rescan. Installed version {installed} satisfies no recorded fix version — verification needs a rescan that confirms a fix version from the vendor.");
                 // Not independently verifiable: keep it as resolved but clearly unverified.
                 tx.execute("UPDATE findings SET status = 'resolved', resolved_at = COALESCE(resolved_at, ?2), verified_at = NULL, verified_in_scan = NULL, resolved_in_scan = ?3, status_changed_at = ?2 WHERE id = ?1", params![fid, ts, run_id])?;
-                tx.execute("INSERT INTO finding_events (finding_id, action, detail, actor, created_at) VALUES (?1, 'resolved', ?2, 'engine', ?3)", params![fid, detail.clone(), ts])?;
+                crate::findings::log_event(tx, fid, "resolved", &detail, "engine")?;
                 crate::findings::audit_for_finding(tx, fid, "resolved", "engine", Some(&detail))?;
                 stats.resolved += 1;
             }
@@ -3318,6 +3364,145 @@ mod tests {
         assert!(!detail.contains("Detected"), "no Doppler with the UI title, got: {detail}");
     }
 
+    // --- D1: every engine event is chained (gapless audit chain) -------------
+
+    /// One reconcile that produces all five engine actions at once: a new
+    /// `detected`, a still-reported `resolved` reopened, and three absent
+    /// findings — one verified, one resolved, one carried over because its
+    /// engine (trivy) was not complete. Every one of the five events must be
+    /// chained (`hash IS NOT NULL`), counted in `verify_event_chain`'s
+    /// `checked`, and the chain must verify; tampering with a chained engine
+    /// event must break it. The audit-snapshot policy is pinned as it is
+    /// today: the four actions that already snapshot keep their `finding_audit`
+    /// row, `detected` (which never snapshotted) stays snapshot-free — D1
+    /// routes events through `log_event` without inventing a new policy.
+    #[test]
+    fn reconcile_engine_events_are_all_chained_and_verify() {
+        let db = Db::open_in_memory().unwrap();
+        let ts = now();
+        let comp = |db: &Db, name: &str| -> (String, String) {
+            let c = db.lock();
+            let pid = new_id();
+            let cid = new_id();
+            c.execute("INSERT INTO projects (id, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)", params![pid, name, ts, ts]).unwrap();
+            c.execute("INSERT INTO components (id, project_id, name, version, ecosystem, created_at, updated_at) VALUES (?1, ?2, ?3, '4.17.20', 'npm', ?4, ?4)", params![cid, pid, name, ts]).unwrap();
+            (pid, cid)
+        };
+        let (pid, _) = comp(&db, "host");
+        // One project row hosts all five components; the helper makes a
+        // project per call, so re-point each new component onto `pid`.
+        let mut cids = std::collections::HashMap::new();
+        for name in ["reopen", "ver", "res", "carry", "new"] {
+            let (_, cid) = comp(&db, name);
+            cids.insert(name, cid.clone());
+            let c = db.lock();
+            c.execute("UPDATE components SET project_id = ?1 WHERE id = ?2", params![pid, cid]).unwrap();
+        }
+        let seed = |db: &Db, fid: &str, comp: &str, vuln: &str, engine: &str, status: &str, fixes: &str| {
+            let c = db.lock();
+            c.execute("INSERT INTO findings (id, project_id, component_id, vuln_id, cve_id, engine, severity, status, fix_versions, first_seen, last_seen, status_changed_at) VALUES (?1, ?2, ?3, ?4, ?4, ?5, 'high', ?6, ?7, ?8, ?8, ?8)", params![fid, pid, cids[comp], vuln, engine, status, fixes, ts]).unwrap();
+        };
+        seed(&db, "f-reopen", "reopen", "CVE-reopen", "grype", "resolved", "[]");
+        seed(&db, "f-ver", "ver", "CVE-ver", "osv-scanner", "open", r#"["4.17.19"]"#);
+        seed(&db, "f-res", "res", "CVE-res", "osv-scanner", "open", r#"["4.17.21"]"#);
+        seed(&db, "f-carry", "carry", "CVE-carry", "trivy", "open", "[]");
+        let correlated = vec![
+            Correlated {
+                component_id: cids["new"].clone(),
+                raw: RawFinding { engine: "osv-scanner".into(), vuln_id: "GHSA-new-1".into(), cve_id: Some("CVE-new-1".into()), severity: "high".into(), ..Default::default() },
+            },
+            Correlated {
+                component_id: cids["reopen"].clone(),
+                raw: RawFinding { engine: "grype".into(), vuln_id: "CVE-reopen".into(), cve_id: Some("CVE-reopen".into()), severity: "high".into(), ..Default::default() },
+            },
+        ];
+        let stats = reconcile_findings(&db, &pid, &new_id(), &correlated, &["osv-scanner", "grype"]).unwrap();
+        // `resolved` is 2: the verified promotion also counts as a closure
+        // (pre-existing semantics — verified ⊆ resolved), one per action row.
+        assert_eq!((stats.new, stats.reopened, stats.verified, stats.resolved, stats.carried_over), (1, 1, 1, 2, 1),
+            "the scenario must produce exactly one event of each of the five actions");
+
+        let new_fid: String = {
+            let c = db.lock();
+            c.query_row("SELECT id FROM findings WHERE vuln_id = 'GHSA-new-1'", [], |r| r.get(0)).unwrap()
+        };
+        for (fid, action) in [
+            (new_fid.as_str(), "detected"),
+            ("f-reopen", "reopened"),
+            ("f-ver", "verified"),
+            ("f-res", "resolved"),
+            ("f-carry", "carried_over"),
+        ] {
+            let c = db.lock();
+            let (hash, prev, actor, detail): (Option<String>, Option<String>, String, String) = c
+                .query_row("SELECT hash, prev_hash, actor, detail FROM finding_events WHERE finding_id = ?1 AND action = ?2", params![fid, action], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
+            assert!(hash.is_some(), "{action} event for {fid} must be chained (hash IS NOT NULL)");
+            assert!(prev.is_some(), "{action} event for {fid} must carry a prev_hash link");
+            assert_eq!(actor, "engine", "{action} keeps the engine actor");
+            assert!(!detail.is_empty(), "{action} keeps its detail text");
+        }
+        // Snapshot policy preserved: the four snapshotting actions wrote an
+        // audit row, `detected` wrote none (unchanged from before D1).
+        for (fid, action, expected) in [("f-reopen", "reopened", 1), ("f-ver", "verified", 1), ("f-res", "resolved", 1), ("f-carry", "carried_over", 1), (new_fid.as_str(), "detected", 0)] {
+            let c = db.lock();
+            let n: i64 = c.query_row("SELECT COUNT(*) FROM finding_audit WHERE finding_id = ?1 AND action = ?2", params![fid, action], |r| r.get(0)).unwrap();
+            assert_eq!(n, expected, "{action} audit snapshot count for {fid}");
+        }
+        let v = crate::findings::verify_event_chain(&db, Some(&pid)).unwrap();
+        assert!(v.ok, "chain must verify: {v:?}");
+        assert_eq!((v.checked, v.unchained, v.total_events), (5, 0, 5), "all five engine events are checked, none unchained");
+        assert_eq!(v.checked + v.unchained, v.total_events, "invariant: checked + unchained == total_events");
+
+        // Tampering with a chained engine event breaks the chain at that row.
+        let victim: i64 = {
+            let c = db.lock();
+            c.query_row("SELECT id FROM finding_events WHERE finding_id = 'f-ver' AND action = 'verified'", [], |r| r.get(0)).unwrap()
+        };
+        db.lock().execute("UPDATE finding_events SET detail = 'forged' WHERE id = ?1", params![victim]).unwrap();
+        let v = crate::findings::verify_event_chain(&db, Some(&pid)).unwrap();
+        assert!(!v.ok, "a rewritten engine event must break the chain");
+        assert_eq!(v.broken_at, Some(victim));
+    }
+
+    // --- D2: verified + re-reported = reopen ---------------------------------
+
+    /// A `verified` finding that shows up again in a scan is presence
+    /// evidence against the fix: reopen it to `open` with a `reopened`
+    /// event, exactly like a still-reported `resolved` finding. Before D2
+    /// the present-loop fell through to the keep-open branch and the
+    /// finding silently stayed `verified` (this test pins the fixed
+    /// behaviour; it was red before the fix).
+    #[test]
+    fn verified_finding_still_reported_is_reopened() {
+        let db = Db::open_in_memory().unwrap();
+        let (pid, cid) = textlab(&db);
+        let ts = now();
+        db.lock().execute(
+            "INSERT INTO findings (id, project_id, component_id, vuln_id, cve_id, engine, status, fix_versions, fix_state, verified_at, first_seen, last_seen, status_changed_at) VALUES ('f-verified',?1,?2,'CVE-verified','CVE-verified','grype','verified','[\"4.17.19\"]','fixed',?3,?3,?3,?3)",
+            params![pid, cid, ts],
+        ).unwrap();
+        let correlated = vec![Correlated {
+            component_id: cid,
+            raw: RawFinding {
+                engine: "grype".into(), vuln_id: "CVE-verified".into(), cve_id: Some("CVE-verified".into()),
+                fixed_versions: vec!["4.17.19".into()], fix_state: Some("fixed".into()), ..Default::default()
+            },
+        }];
+        let stats = reconcile_findings(&db, &pid, &new_id(), &correlated, &["grype"]).unwrap();
+        assert_eq!(stats.reopened, 1, "a re-reported verified finding counts as reopened");
+        let c = db.lock();
+        let (status, verified_at): (String, Option<String>) = c
+            .query_row("SELECT status, verified_at FROM findings WHERE id = 'f-verified'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(status, "open", "presence after verification reopens the finding");
+        assert!(verified_at.is_none(), "the stale verification stamp is cleared on reopen");
+        let (events, hash): (i64, Option<String>) = c
+            .query_row("SELECT COUNT(*), MAX(hash) FROM finding_events WHERE finding_id = 'f-verified' AND action = 'reopened'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(events, 1, "exactly one reopened event is written");
+        assert!(hash.is_some(), "the reopened event is chained");
+        let audit: i64 = c.query_row("SELECT COUNT(*) FROM finding_audit WHERE finding_id = 'f-verified' AND action = 'reopened'", [], |r| r.get(0)).unwrap();
+        assert_eq!(audit, 1, "the reopen keeps the audit snapshot the resolved-reopen path writes");
+    }
+
     // --- absence is evidence only from an engine that ran -------------------
 
     /// One open finding reported by `engine` on the textlab component
@@ -4055,5 +4240,46 @@ code=$(head -n 1 \"$marker\")\nif [ -n \"$out\" ]; then tail -n +2 \"$marker\" >
         assert_eq!(status, "open", "the finding survives a scanner that never ran");
         let carried: i64 = c.query_row("SELECT COUNT(*) FROM finding_events WHERE finding_id = 'f-trans' AND action = 'carried_over'", [], |r| r.get(0)).unwrap();
         assert_eq!(carried, 1, "the carry-over is explained once");
+    }
+
+    /// D3 completeness contract for OSV: a report only counts when it is
+    /// parseable and actually examined packages. Exit 0 with unparsable JSON
+    /// and a non-empty but package-less `results:[{}]` are incomplete —
+    /// exactly like exit 1 with `results:[{}]` and exit 100 with a
+    /// well-formed report — so the finding stays open and is carried over.
+    /// Before D3 the exit-0 cases verified (parse error read as `ok`, and
+    /// `res.success` trusted the package-less document): this test was red.
+    #[tokio::test]
+    async fn osv_incomplete_reports_never_close_findings() {
+        let cases: [(&str, &str); 4] = [
+            ("0", "not json at all"),
+            ("0", r#"{"results":[{}]}"#),
+            ("1", r#"{"results":[{}]}"#),
+            ("100", FAKE_OSV_PILLOW_REPORT),
+        ];
+        for (code, body) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let run = scan_with_fake_osv(dir.path(), &format!("{code}\n{body}\n"), None).await;
+            assert_eq!(run.verified_now, 0, "exit {code} with `{body}` must never verify");
+            assert_eq!(run.resolved_now, 0, "exit {code} with `{body}` must never resolve");
+            let db = Db::open(&dir.path().join("t.db")).unwrap();
+            let c = db.lock();
+            let status: String = c.query_row("SELECT status FROM findings WHERE id = 'f-trans'", [], |r| r.get(0)).unwrap();
+            assert_eq!(status, "open", "exit {code} with `{body}` stays fail closed");
+            let carried: i64 = c.query_row("SELECT COUNT(*) FROM finding_events WHERE finding_id = 'f-trans' AND action = 'carried_over'", [], |r| r.get(0)).unwrap();
+            assert_eq!(carried, 1, "exit {code} with `{body}` is explained as carried over");
+        }
+    }
+
+    /// D3 counterpart: exit 0 with a package-bearing report (packages
+    /// examined, no vulnerabilities) is still complete and reconciles.
+    #[tokio::test]
+    async fn osv_exit_zero_with_package_bearing_report_is_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = scan_with_fake_osv(dir.path(), "0\n{\"results\":[{\"source\":{\"path\":\"/fake/requirements.txt\"},\"packages\":[{\"package\":{\"name\":\"pillow\",\"version\":\"10.0.1\",\"ecosystem\":\"PyPI\"},\"vulnerabilities\":[]}]}]}\n", None).await;
+        assert_eq!(run.verified_now, 1, "exit 0 + packages examined must reconcile like the empty-results case");
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let status: String = db.lock().query_row("SELECT status FROM findings WHERE id = 'f-trans'", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "verified");
     }
 }

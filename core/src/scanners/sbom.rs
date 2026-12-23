@@ -42,8 +42,12 @@ pub async fn generate_with_syft(target: &str, is_image: bool, timeout_secs: u64,
     args.push("--".to_string());
     args.push(spec);
     let res = run_cmd(ENGINE_SYFT, &args, timeout_secs, &[]).await?;
-    let text = std::fs::read_to_string(&out).map_err(|_| anyhow!("syft did not produce an SBOM. {} {}", res.stderr.trim(), res.stdout.trim()));
-    let text = text?;
+    // D3: only exit 0 counts — a file left behind by a failed run is not a
+    // complete report, and an unparsable one never was.
+    if !res.success {
+        return Err(anyhow!("syft exited with {:?}: {} {}", res.code, res.stderr.trim(), res.stdout.trim()));
+    }
+    let text = std::fs::read_to_string(&out).map_err(|_| anyhow!("syft did not produce an SBOM. {} {}", res.stderr.trim(), res.stdout.trim()))?;
     // sanity-check JSON
     let _: Value = serde_json::from_str(&text).map_err(|e| anyhow!("syft produced invalid JSON: {e}"))?;
     Ok(text)
@@ -641,6 +645,7 @@ pub fn engine_name_for_syft() -> &'static str { ENGINE_SYFT }
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::path::Path;
 
     #[test]
     fn cyclonedx_parser_maps_ecosystem_purl_and_license() {
@@ -754,6 +759,60 @@ mod tests {
         assert!(!entries[0].metadata.contains_key("owner"), "conflicting owners stay unknown");
         assert!(!entries[0].metadata.contains_key("upgrade_blocked"), "NOASSERTION is not a boolean");
         assert!(!entries[0].metadata.contains_key("purl"), "identity references are not metadata");
+    }
+
+    /// A test double for `syft`: behaviour comes from a `.fake-syft` marker
+    /// next to the script (first line = exit code, rest = body written to the
+    /// `cyclonedx-json=<path>` target). Without a marker it answers a valid
+    /// empty CycloneDX document.
+    #[cfg(unix)]
+    fn fake_syft(dir: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("fake-syft");
+        std::fs::write(&script, "#!/bin/sh\n\
+if [ \"$1\" = \"version\" ]; then echo \"syft 0.0.0-testdouble\"; exit 0; fi\n\
+out=\"\"\nfor a in \"$@\"; do case \"$a\" in cyclonedx-json=*) out=\"${a#cyclonedx-json=}\";; esac; done\n\
+marker=\"$(dirname \"$0\")/.fake-syft\"\n\
+if [ -f \"$marker\" ]; then code=$(head -n 1 \"$marker\"); if [ -n \"$out\" ]; then tail -n +2 \"$marker\" > \"$out\"; fi; exit \"$code\"; fi\n\
+printf '{\"bomFormat\":\"CycloneDX\",\"specVersion\":\"1.5\",\"version\":1,\"components\":[]}' > \"$out\"; exit 0\n").unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        script.to_string_lossy().to_string()
+    }
+
+    static SYFT_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct SyftOverrideGuard;
+    impl Drop for SyftOverrideGuard { fn drop(&mut self) { std::env::remove_var("EPHEMORA_SYFT_PATH"); } }
+
+    /// D3: syft only counts when it exits 0 AND produced a parseable report.
+    /// Before D3 the exit code was ignored entirely — a non-zero exit with a
+    /// valid-looking file in place returned `Ok` (this test was red).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn syft_only_exit_zero_with_parseable_report_is_complete() {
+        let _lock = SYFT_OVERRIDE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const VALID: &str = r#"{"bomFormat":"CycloneDX","specVersion":"1.5","version":1,"components":[]}"#;
+        {
+            let dir = tempfile::tempdir().unwrap();
+            std::env::set_var("EPHEMORA_SYFT_PATH", fake_syft(dir.path()));
+            let _guard = SyftOverrideGuard;
+            assert!(generate_with_syft("dir:/tmp/x", false, 30, &[]).await.is_ok(), "exit 0 + parseable report is complete");
+        }
+        {
+            let dir = tempfile::tempdir().unwrap();
+            std::env::set_var("EPHEMORA_SYFT_PATH", fake_syft(dir.path()));
+            let _guard = SyftOverrideGuard;
+            std::fs::write(dir.path().join(".fake-syft"), "0\nnot json").unwrap();
+            assert!(generate_with_syft("dir:/tmp/x", false, 30, &[]).await.is_err(), "exit 0 + unparsable report is incomplete");
+        }
+        for code in [1, 2, 100] {
+            let dir = tempfile::tempdir().unwrap();
+            std::env::set_var("EPHEMORA_SYFT_PATH", fake_syft(dir.path()));
+            let _guard = SyftOverrideGuard;
+            std::fs::write(dir.path().join(".fake-syft"), format!("{code}\n{VALID}")).unwrap();
+            assert!(generate_with_syft("dir:/tmp/x", false, 30, &[]).await.is_err(), "exit {code} with a parseable report is incomplete");
+        }
     }
 
     #[test]

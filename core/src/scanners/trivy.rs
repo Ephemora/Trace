@@ -7,6 +7,66 @@ use super::{run_cmd, RawFinding, ENGINE_TRIVY};
 use anyhow::{anyhow, Result};
 use serde_json::Value;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    /// A test double for `trivy`: behaviour comes from a `.fake-trivy` marker
+    /// next to the script (first line = exit code, rest = body written to the
+    /// `--output` target). Without a marker it answers a valid empty report.
+    #[cfg(unix)]
+    fn fake_trivy(dir: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("fake-trivy");
+        std::fs::write(&script, "#!/bin/sh\n\
+if [ \"$1\" = \"version\" ]; then echo \"0.0.0-testdouble\"; exit 0; fi\n\
+out=\"\"; prev=\"\"\nfor a in \"$@\"; do if [ \"$prev\" = \"--output\" ]; then out=\"$a\"; fi; prev=\"$a\"; done\n\
+marker=\"$(dirname \"$0\")/.fake-trivy\"\n\
+if [ -f \"$marker\" ]; then code=$(head -n 1 \"$marker\"); if [ -n \"$out\" ]; then tail -n +2 \"$marker\" > \"$out\"; fi; exit \"$code\"; fi\n\
+printf '{\"Results\":[]}' > \"$out\"; exit 0\n").unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        script.to_string_lossy().to_string()
+    }
+
+    static TRIVY_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct TrivyOverrideGuard;
+    impl Drop for TrivyOverrideGuard { fn drop(&mut self) { std::env::remove_var("EPHEMORA_TRIVY_PATH"); } }
+
+    /// D3: any non-zero exit is incomplete, whatever the output file holds —
+    /// for `run_fs` and `run_image` alike. Before D3 the
+    /// `!res.success && !out.exists()` gate accepted non-zero exits with a
+    /// valid file present.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn trivy_nonzero_exit_is_incomplete_regardless_of_output_file() {
+        let _lock = TRIVY_OVERRIDE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let dir = tempfile::tempdir().unwrap();
+            std::env::set_var("EPHEMORA_TRIVY_PATH", fake_trivy(dir.path()));
+            let _guard = TrivyOverrideGuard;
+            assert_eq!(run_fs("dir:/tmp", 30).await.unwrap().len(), 0, "exit 0 + valid report is complete");
+        }
+        {
+            let dir = tempfile::tempdir().unwrap();
+            std::env::set_var("EPHEMORA_TRIVY_PATH", fake_trivy(dir.path()));
+            let _guard = TrivyOverrideGuard;
+            std::fs::write(dir.path().join(".fake-trivy"), "0\nnot json").unwrap();
+            assert!(run_fs("dir:/tmp", 30).await.is_err(), "exit 0 + unparsable output is incomplete");
+        }
+        for code in [1, 2, 100] {
+            let dir = tempfile::tempdir().unwrap();
+            std::env::set_var("EPHEMORA_TRIVY_PATH", fake_trivy(dir.path()));
+            let _guard = TrivyOverrideGuard;
+            std::fs::write(dir.path().join(".fake-trivy"), format!("{code}\n{{\"Results\":[]}}")).unwrap();
+            assert!(run_fs("dir:/tmp", 30).await.is_err(), "exit {code} with a valid output file is incomplete");
+            assert!(run_image("localhost/img:test", 30).await.is_err(), "exit {code} (image) with a valid output file is incomplete");
+        }
+    }
+}
+
 pub struct TrivyMatch {
     pub raw: RawFinding,
     pub package: String,
@@ -22,7 +82,9 @@ pub async fn run_fs(path: &str, timeout_secs: u64) -> Result<Vec<TrivyMatch>> {
     ];
     let res = run_cmd(ENGINE_TRIVY, &args, timeout_secs, &[]).await?;
     let out = dir.join("trivy.json");
-    if !res.success && !out.exists() {
+    // D3: any non-zero exit is incomplete — a report left behind by a failed
+    // run is not evidence the scan completed.
+    if !res.success {
         return Err(anyhow!("trivy exited with {:?}: {}", res.code, res.stderr.trim()));
     }
     let text = std::fs::read_to_string(&out).unwrap_or_default();
@@ -39,7 +101,9 @@ pub async fn run_image(image: &str, timeout_secs: u64) -> Result<Vec<TrivyMatch>
         "--scanners".to_string(), "vuln".to_string(), "--output".to_string(), out.display().to_string(), "--".to_string(), image.to_string(),
     ];
     let res = run_cmd(ENGINE_TRIVY, &args, timeout_secs, &[]).await?;
-    if !res.success && !out.exists() {
+    // D3: any non-zero exit is incomplete — a report left behind by a failed
+    // run is not evidence the scan completed.
+    if !res.success {
         return Err(anyhow!("trivy exited with {:?}: {}", res.code, res.stderr.trim()));
     }
     let text = std::fs::read_to_string(&out).unwrap_or_default();
