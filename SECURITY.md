@@ -22,4 +22,4 @@ The threat model, network egress, local data storage and safety boundaries are d
 
 Only test against your own installation and data. Do not access other users' systems or data, and do not run denial-of-service or resource-exhaustion tests against public infrastructure.
 
-Supported versions: security fixes target the current beta/prerelease line (`0.1.1-beta.1`); no stable release is implied.
+Supported versions: security fixes target the current beta/prerelease line (`0.1.2-beta`); no stable release is implied.

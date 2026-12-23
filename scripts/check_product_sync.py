@@ -144,6 +144,19 @@ def main(argv: list[str] | None = None) -> int:
     if desktop_manifest.get("package", {}).get("name") != EXPECTED_NPM_NAME:
         errors.append(f"src-tauri/Cargo.toml package name: expected {EXPECTED_NPM_NAME!r}")
 
+    # Current-release docs must name the current version, and only that one:
+    # a version bump that updates metadata but not prose is how the README
+    # stayed on 0.1.1-beta.1 while the workspace was already 0.1.2-beta.
+    # Historical versions stay legal in CHANGELOG.md, so it is not checked here.
+    if workspace_version_valid:
+        for rel in ("README.md", "docs/INSTALL.md", "SECURITY.md"):
+            text = read(rel)
+            if workspace_version not in text:
+                errors.append(f"{rel}: missing current version {workspace_version!r}")
+            for found in set(re.findall(r"(?<![\d.])0\.\d+\.\d+(?:-beta(?:\.\d+)?)?(?![\d.])", text)):
+                if found != workspace_version:
+                    errors.append(f"{rel}: stale version {found!r} (current: {workspace_version!r})")
+
     # License and shared UI constants remain connected to the central facts.
     for rel in ("LICENSE.md", "README.md"):
         if license_id not in read(rel):

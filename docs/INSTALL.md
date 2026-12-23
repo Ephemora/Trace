@@ -12,15 +12,15 @@ All three read the same SQLite database, so you can scan from the CLI, fix from 
 
 ## 0. Beta distribution
 
-The source repository and the `v0.1.1-beta.1` prerelease are public. The working-tree metadata is `0.1.1-beta.1` (beta/prerelease); this is not a stable release. Prebuilt bundles are distributed through that prerelease, separately from source builds.
+The source repository and the `v0.1.2-beta` prerelease are public. The working-tree metadata is `0.1.2-beta` (beta/prerelease); this is not a stable release. Prebuilt bundles are distributed through that prerelease, separately from source builds.
 
-Download the assets from [the beta prerelease](https://github.com/Ephemora/Trace/releases/tag/v0.1.1-beta.1). No toolchain is needed for a maintainer-provided bundle. Use the asset names and verification steps below; otherwise continue with the source installation.
+Download the assets from [the beta prerelease](https://github.com/Ephemora/Trace/releases/tag/v0.1.2-beta). No toolchain is needed for a maintainer-provided bundle. Use the asset names and verification steps below; otherwise continue with the source installation.
 
 - **Assets:** `EPHEMORA-TRACE_<version>_aarch64.dmg` (macOS Apple Silicon), `…_x64.dmg` (macOS Intel), `…_x64-setup.exe` / `…_x64.msi` (Windows 10+), `…_amd64.AppImage` / `…_amd64.deb` (Linux x86_64), plus `SHA256SUMS.txt`
 - **Verify before opening (macOS/Linux):** `cd` to the download folder and run `shasum -a 256 -c SHA256SUMS.txt` — every line should report `OK`. Do this before bypassing Gatekeeper.
 - **Verify before opening (Windows PowerShell):** compare each asset with the checksum file, for example `Get-FileHash .\EPHEMORA-TRACE_<version>_x64-setup.exe -Algorithm SHA256`; the `Hash` value must equal the corresponding entry in `SHA256SUMS.txt`. Repeat for every downloaded asset.
 - **macOS beta:** prerelease bundles are unsigned/ad-hoc and are not notarized. Gatekeeper may block them or ask for explicit approval. Verify `SHA256SUMS.txt` first, and only use *System Settings → Privacy & Security* → **"Open Anyway"** for a download you trust. Stable releases require codesign, notarization, stapling and Gatekeeper verification.
-- **Windows beta MSI:** WiX requires a numeric installer version. This beta uses the internal MSI version `0.1.1.1` through `bundle.windows.wix.version`; the app version and download asset name remain `0.1.1-beta.1`. This setting affects MSI installer metadata only.
+- **Windows beta MSI:** WiX requires a numeric installer version. This beta uses the internal MSI version `0.1.2.1` through `bundle.windows.wix.version`; the app version and download asset name remain `0.1.2-beta`. This setting affects MSI installer metadata only.
 
 Prebuilt users can diagnose the installation without a separate CLI: open **System → Diagnostics** for the actual database path, engine status, source errors, scanner availability and recent errors. The update card offers **Later** and **Disable automatic checks**. To update, install the newer maintainer-provided bundle, verify `SHA256SUMS.txt`, and replace the app bundle; the prebuilt update channel is maintained separately by the maintainer. Your database is migrated forward automatically. Everything below describes building from source.
 

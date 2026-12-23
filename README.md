@@ -9,11 +9,11 @@
 **Local-first vulnerability intelligence for developers.**  
 **Discover. Correlate. Remediate. Verify.**
 
-**Public beta · `0.1.1-beta.1`**
+**Public beta · `0.1.2-beta`**
 
 [License: FSL-1.1-ALv2](LICENSE.md) · [Installation](docs/INSTALL.md) · [Security](docs/SECURITY.md) · [Product Hunt](https://www.producthunt.com/posts/trace-by-ephemora)
 
-> **Beta status:** TRACE by Ephemora is currently a **public beta**. The source repository is public and the current source version is `0.1.1-beta.1`. This is not a stable release. The `v0.1.1-beta.1` prerelease is the beta download channel; prebuilt bundles are distributed separately from source builds. See [docs/INSTALL.md](docs/INSTALL.md) for download, source and bundle instructions.
+> **Beta status:** TRACE by Ephemora is currently a **public beta**. The source repository is public and the current source version is `0.1.2-beta`. This is not a stable release. The `v0.1.2-beta` prerelease is the beta download channel; prebuilt bundles are distributed separately from source builds. See [docs/INSTALL.md](docs/INSTALL.md) for download, source and bundle instructions.
 
 > **Know which vulnerabilities affect your projects — and verify fixes locally.**
 >
@@ -35,7 +35,7 @@ TRACE by Ephemora is a local-first desktop application, CLI and loopback HTTP AP
 | **Vulnerability feed and correlation** | NVD CVE 2.0, CISA KEV, FIRST EPSS, OSV, GitHub Security Advisories, vendor advisories, exploit intelligence and patch/version updates are correlated into deduplicated findings per component and vulnerability. |
 | **Scanners and SBOMs** | A built-in inventory/advisory engine works without external tools. Optional `syft`, `grype`, `osv-scanner` and `trivy` engines add coverage. SBOMs can be imported, recorded and exported as CycloneDX, SPDX, VEX or raw data. |
 | **Remediation and verification** | Preview supported lockfile fixes, apply them explicitly, and run a rescan to record before/after evidence. A finding is marked verified only when the rescan confirms the fix. |
-| **Reports and audit** | Generate HTML, PDF, JSON and CSV reports locally. Finding events can form a SHA-256 hash chain; `GET /api/projects/{id}/audit-verify` verifies the chain. |
+| **Reports and audit** | Generate HTML, PDF, JSON and CSV reports locally, and compare two scan runs with the scan diff. Finding events are chained with SHA-256 hashes (legacy events stay unchained); `GET /api/projects/{id}/audit-verify` verifies the chain. |
 | **Graph, watchlists and notifications** | Explore the dependency graph, watch keywords/products/CVEs/ecosystems, and receive tray, dock and native notifications for relevant events. |
 | **AI and MCP** | Create a local AI brief with **Copy for AI**, or explicitly send it to a configured OpenAI-compatible endpoint. A read-only MCP server can query an existing local database over stdio. |
 | **CLI and local API** | Use the `trace` CLI or the authenticated loopback HTTP API (with SSE event stream) for the desktop UI. |
@@ -44,7 +44,7 @@ Detailed behavior is documented in [docs/SCANNERS.md](docs/SCANNERS.md), [docs/C
 
 ## Screenshots
 
-*Current beta UI (`0.1.1-beta.1`) with local demo data, in both color themes.*
+*Beta UI with local demo data, in both color themes. Screenshots predate the current beta; re-shoots are tracked internally.*
 
 ### Light
 
@@ -85,7 +85,7 @@ Source builds target macOS, Windows and Linux. The built-in engine works without
 
 ### Beta distribution
 
-Download the [`v0.1.1-beta.1` prerelease](https://github.com/Ephemora/Trace/releases/tag/v0.1.1-beta.1) and choose the bundle for your platform. Verify the downloaded asset against `SHA256SUMS.txt` before opening it. For bundle names, checksum verification and platform notes, see [docs/INSTALL.md](docs/INSTALL.md).
+Download the [`v0.1.2-beta` prerelease](https://github.com/Ephemora/Trace/releases/tag/v0.1.2-beta) and choose the bundle for your platform. Verify the downloaded asset against `SHA256SUMS.txt` before opening it. For bundle names, checksum verification and platform notes, see [docs/INSTALL.md](docs/INSTALL.md).
 
 **macOS beta:** the prerelease bundles are unsigned/ad-hoc and are not notarized. Gatekeeper may ask for explicit approval when you open one. Only open downloads you trust; if macOS offers **Open Anyway** under *System Settings → Privacy & Security*, use it only for this trusted beta download. Stable releases require codesign, notarization, stapling and Gatekeeper checks.
 
@@ -215,7 +215,7 @@ The `examples/` folder contains a deliberately outdated npm project and a Cyclon
 
 ## Known beta limitations
 
-- **Beta distribution:** prebuilt downloads are provided through the `v0.1.1-beta.1` prerelease; automatic update channels are maintained separately. No stable release is claimed.
+- **Beta distribution:** prebuilt downloads are provided through the `v0.1.2-beta` prerelease; automatic update channels are maintained separately. No stable release is claimed.
 - **macOS beta signing:** prerelease macOS bundles are unsigned/ad-hoc and not notarized, so Gatekeeper may require explicit approval. Stable releases retain the signed and notarized release path.
 - **Coverage depends on setup:** external scanners are optional, and feed results depend on enabled sources and network access. The first `grype` run can download a large vulnerability database and take considerable time; partial scans are reported explicitly.
 - **Evidence is not exploitability proof:** inventory, reachability and other metadata can be incomplete. Unknown values remain unknown, and a finding does not by itself prove that a vulnerability is exploitable.
