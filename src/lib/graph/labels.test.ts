@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { badgeText, cveSubLine, lodBand, placeLabels, shouldLabel, shouldShowCveIds, type LabelCandidate } from "./labels";
+import { badgeText, cveSubLine, labelAnchorOffset, lodBand, placeLabels, shouldLabel, shouldShowCveIds, type LabelCandidate } from "./labels";
 
 const rect = (x0: number, y0: number, w: number, h: number) => ({ x0, y0, x1: x0 + w, y1: y0 + h });
 const cand = (id: string, x0: number, y0: number, w = 60, h = 14): LabelCandidate => ({ id, rect: rect(x0, y0, w, h) });
@@ -81,6 +81,26 @@ describe("CVE id visibility", () => {
     expect(cveSubLine(["CVE-1", "CVE-2"])).toBe("CVE-1, CVE-2");
     expect(cveSubLine(["CVE-1", "CVE-2", "CVE-3", "CVE-4"])).toBe("CVE-1, CVE-2 +2");
     expect(cveSubLine([])).toBeNull();
+  });
+});
+
+describe("labelAnchorOffset", () => {
+  it("offsets by the projected sphere radius, not a fixed centre offset", () => {
+    // radius 10 at distance 500, 558px tall view, fov 45:
+    // screen radius = 10 * 279 / (500 * tan(22.5°)) ≈ 13.5px → offset ≈ 18.5.
+    const offset = labelAnchorOffset(10, 500, 558, 45);
+    expect(offset).toBeCloseTo(18.5, 0);
+    expect(offset).toBeGreaterThan(8); // the old fixed x+8 hid the first char
+  });
+
+  it("grows when the camera zooms in (distance halves, radius doubles)", () => {
+    expect(labelAnchorOffset(10, 250, 558, 45)).toBeCloseTo(2 * labelAnchorOffset(10, 500, 558, 45) - 5, 5);
+    expect(labelAnchorOffset(16, 250, 558, 45)).toBeGreaterThan(labelAnchorOffset(4, 250, 558, 45));
+  });
+
+  it("degrades to a small gap for degenerate inputs", () => {
+    expect(labelAnchorOffset(10, 0, 558, 45)).toBe(7);
+    expect(labelAnchorOffset(10, 500, 0, 45)).toBe(7);
   });
 });
 

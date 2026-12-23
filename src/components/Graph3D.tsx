@@ -4,11 +4,11 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import type Graph from "graphology";
 import { fillFor, resolveGraphColors, type GraphColors } from "../lib/graph/colors";
 import { sizeForImportance } from "../lib/graph/importance";
-import { badgeText, cveSubLine, lodBand, placeLabels, shouldLabel, shouldShowCveIds, type LabelCandidate, type LodBand } from "../lib/graph/labels";
+import { badgeText, cveSubLine, labelAnchorOffset, lodBand, placeLabels, shouldLabel, shouldShowCveIds, type LabelCandidate, type LodBand } from "../lib/graph/labels";
 import type { GraphModel } from "../lib/graph/model";
 import type { Point3 } from "../lib/graph/layout3d";
 import { dragOffset3d, dragThresholdExceeded, positionOnPlane3d } from "../lib/graph/drag3d";
-import { createSceneEdgeGeometry, visibleSceneEdges, visibleSceneNodeIds } from "../lib/graph/scene3d";
+import { computeProjectedFit, createSceneEdgeGeometry, visibleSceneEdges, visibleSceneNodeIds } from "../lib/graph/scene3d";
 
 export interface Graph3DHandle {
   fit(animate?: boolean): void;
@@ -288,7 +288,11 @@ export const Graph3D = forwardRef<Graph3DHandle, Graph3DProps>(function Graph3D(
         const font = focusedNode ? "600 11px sans-serif" : "500 10px sans-serif";
         labelContext.font = font;
         const widthNeeded = labelContext.measureText(name).width + (badge ? labelContext.measureText(` ${badge}`).width : 0) + 8;
-        candidates.push({ id: record.id, record, name, badge, sub, rect: { x0: x + 7, y0: y - 12, x1: x + 7 + widthNeeded, y1: y + (sub ? 17 : 4) } });
+        // Anchor past the projected sphere edge, not a fixed offset from the
+        // centre: at high zoom a fixed offset leaves the first characters
+        // hidden behind the sphere.
+        const labelX = x + labelAnchorOffset(record.radius, record.position.distanceTo(camera.position), height, camera.fov);
+        candidates.push({ id: record.id, record, name, badge, sub, rect: { x0: labelX, y0: y - 12, x1: labelX + widthNeeded, y1: y + (sub ? 17 : 4) } });
       }
       candidates.sort((a, b) => {
         const af = a.record.id === selected || a.record.id === focused || a.record.id === hovered ? 0 : 1;
@@ -310,16 +314,17 @@ export const Graph3D = forwardRef<Graph3DHandle, Graph3DProps>(function Graph3D(
         const focusedNode = candidate.record.id === selected || candidate.record.id === focused || candidate.record.id === hovered;
         labelContext.font = focusedNode ? "600 11px sans-serif" : "500 10px sans-serif";
         labelContext.fillStyle = focusedNode ? colors.amber : colors.ink2;
-        labelContext.fillText(candidate.name, x + 8, y - 3);
+        const labelX = x + labelAnchorOffset(candidate.record.radius, candidate.record.position.distanceTo(camera.position), height, camera.fov);
+        labelContext.fillText(candidate.name, labelX, y - 3);
         if (candidate.badge) {
           const nameWidth = labelContext.measureText(candidate.name).width;
           labelContext.fillStyle = colors.red;
-          labelContext.fillText(candidate.badge, x + 12 + nameWidth, y - 3);
+          labelContext.fillText(candidate.badge, labelX + nameWidth + 4, y - 3);
         }
         if (candidate.sub) {
           labelContext.fillStyle = colors.ink3;
           labelContext.font = "400 9px monospace";
-          labelContext.fillText(candidate.sub, x + 8, y + 10);
+          labelContext.fillText(candidate.sub, labelX, y + 10);
         }
       }
       labelsDirty = false;
@@ -352,36 +357,31 @@ export const Graph3D = forwardRef<Graph3DHandle, Graph3DProps>(function Graph3D(
 
     const fit = (animate = true) => {
       if (!visibleRecords.length) return;
-      const box = new THREE.Box3();
-      let radiusPadding = 0;
-      for (const record of visibleRecords) {
-        box.expandByPoint(record.position);
-        radiusPadding = Math.max(radiusPadding, record.radius);
-      }
-      // Fit the spheres, not only their centres; otherwise an edge node can be
-      // clipped even though its centre is inside the computed box.
-      box.expandByScalar(radiusPadding * 1.2);
-      const center = box.getCenter(new THREE.Vector3());
-      const size = box.getSize(new THREE.Vector3());
-      const maxDimension = Math.max(1, size.x, size.y, size.z);
-      const aspect = camera.aspect || 1;
-      const distance = Math.max(45, (maxDimension / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)))) * 1.3 / Math.min(1, aspect));
+      // Fit the projected 2D footprint (width AND height, spheres included),
+      // not the raw 3D box: z-depth the camera cannot see must not push the
+      // graph small into the centre of a wide stage.
+      const fitted = computeProjectedFit(
+        visibleRecords.map((record) => ({ position: record.position, radius: record.radius })),
+        camera,
+        { w: stage.clientWidth || 1, h: stage.clientHeight || 560 },
+        undefined,
+        controls.target,
+      );
+      if (!fitted) return;
+      const { distance, direction, target, shift } = fitted;
       fitDistance = distance;
       // Large graphs must be able to fit and then zoom out below 100%. A fixed
       // maxDistance would clamp all three operations at the initial fit distance.
       controls.maxDistance = Math.max(2500, distance * 4);
       camera.far = Math.max(5000, controls.maxDistance * 1.5);
       camera.updateProjectionMatrix();
-      const direction = camera.position.clone().sub(controls.target);
-      if (direction.lengthSq() < 1e-6) direction.set(0, 0, 1);
-      direction.normalize();
-      const destination = center.clone().add(direction.multiplyScalar(distance));
+      const destination = target.clone().addScaledVector(direction, distance).add(shift);
       if (animate) {
-        transition = { fromPosition: camera.position.clone(), toPosition: destination, fromTarget: controls.target.clone(), toTarget: center, started: performance.now(), duration: 220 };
+        transition = { fromPosition: camera.position.clone(), toPosition: destination, fromTarget: controls.target.clone(), toTarget: target, started: performance.now(), duration: 220 };
       } else {
         transition = null;
         camera.position.copy(destination);
-        controls.target.copy(center);
+        controls.target.copy(target);
         controls.update();
       }
       updateZoom();

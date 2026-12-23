@@ -25,6 +25,25 @@ export function lodBand(zoom: number): LodBand {
   return "near";
 }
 
+/**
+ * Horizontal gap between a node's projected sphere edge and its label's first
+ * character. A fixed x+8 offset from the node *centre* used to push the first
+ * character(s) behind the sphere whenever the camera zoomed in, because the
+ * sphere's screen radius grows with zoom while the offset did not.
+ */
+export function labelAnchorOffset(
+  radiusWorld: number,
+  distanceToCamera: number,
+  viewportHeight: number,
+  fovDeg: number,
+  gap = 5,
+): number {
+  if (!(distanceToCamera > 0) || !(viewportHeight > 0) || !(fovDeg > 0)) return gap + 2;
+  const screenRadius =
+    (radiusWorld * (viewportHeight / 2)) / (distanceToCamera * Math.tan((fovDeg * Math.PI) / 360));
+  return Math.max(2, screenRadius + gap);
+}
+
 export interface LabelRect {
   x0: number;
   y0: number;

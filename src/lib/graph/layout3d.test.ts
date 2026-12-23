@@ -46,6 +46,26 @@ describe("deterministicLayout3d", () => {
       expect((Math.min(...values) + Math.max(...values)) / 2).toBeCloseTo(0, 8);
     }
   });
+
+  it("spreads z comparably to x/y instead of collapsing into depth planes", () => {
+    // Many nodes are unreachable from the project root, so a depth-only z
+    // used to pile them into a single thin band (z range ~9% of x/y).
+    const graph = new Graph({ multi: true, type: "directed" });
+    graph.addNode("project:root", { kind: "project" });
+    for (const id of ["a", "b", ...Array.from({ length: 40 }, (_, i) => `n${i}`)]) {
+      graph.addNode(`comp:${id}`, { kind: "component" });
+    }
+    graph.addEdge("project:root", "comp:a", { kind: "direct" });
+    graph.addEdge("comp:a", "comp:b", { kind: "dependency" });
+    const positions = [...deterministicLayout3d(graph).values()];
+    const range = (axis: "x" | "y" | "z") => {
+      const values = positions.map((p) => p[axis]);
+      return Math.max(...values) - Math.min(...values);
+    };
+    expect(range("z")).toBeGreaterThanOrEqual(0.6 * Math.max(range("x"), range("y")));
+    // Hash spread: most nodes get distinct z, not a handful of planes.
+    expect(new Set(positions.map((p) => Math.round(p.z))).size).toBeGreaterThan(positions.length / 2);
+  });
 });
 
 describe("3D drag offset", () => {
